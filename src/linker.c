@@ -4,9 +4,11 @@
 
 #include "linker.h"
 
+static const char default_output[] = "63.out";
+
 void link_assembly(char *input_filename, char *output_filename) {
     char command[1024];
-    char *final_output_name = output_filename ? output_filename : "cless.out";
+    const char *final_output_name = output_filename ? output_filename : default_output;
 
     snprintf(command, sizeof(command), "gcc %s -o %s", input_filename, final_output_name);
 
@@ -36,7 +38,7 @@ void assemble_and_link(char *asm_filename, char *final_output_name, int output_a
     } else {
         // Assemble and link the .s file
         char command[1024];
-        char *output_name = final_output_name ? final_output_name : "cless.out";
+        const char *output_name = final_output_name ? final_output_name : default_output;
         snprintf(command, sizeof(command), "gcc %s -o %s", asm_filename, output_name);
         
         int ret = system(command);

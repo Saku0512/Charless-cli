@@ -4,7 +4,7 @@ CFLAGS = -Wall -Wextra -std=c11 -g
 # --- Main Compiler ---
 SRCS_COMPILER = src/compiler.c src/tokenizer.c src/vm.c src/linker.c src/utils.c src/codegen/codegen.c src/codegen/asm_header.c $(wildcard src/codegen/opecodes/ope*x/*.c)
 OBJS_COMPILER = $(SRCS_COMPILER:.c=.o)
-TARGET_COMPILER = clessc
+TARGET_COMPILER = 63
 
 # --- Test Configuration ---
 # Add new test runners here

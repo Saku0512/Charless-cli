@@ -43,8 +43,8 @@ void run_test(const char* test_name, const char* cless_code, const char* expecte
     // Setup filenames and commands
     sprintf(cless_filename, "%s.63", test_name);
     sprintf(output_filename, "%s.txt", test_name);
-    sprintf(compile_command, "./clessc %s", cless_filename);
-    sprintf(run_command_str, "./cless.out > %s", output_filename);
+    sprintf(compile_command, "./63 %s", cless_filename);
+    sprintf(run_command_str, "./63.out > %s", output_filename);
 
     // 1. Create .63 file
     FILE* f = fopen(cless_filename, "w");
@@ -68,7 +68,7 @@ void run_test(const char* test_name, const char* cless_code, const char* expecte
 
     // 5. Cleanup
     remove(cless_filename);
-    remove("cless.out");
+    remove("63.out");
     remove(output_filename);
 
     printf("✅ Test %s PASSED\n\n", test_name);
