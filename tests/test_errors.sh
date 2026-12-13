@@ -76,4 +76,9 @@ runtime_error 500260014 5002009901200600200
 runtime_error 660360327 50020099012005002009900200603200
 runtime_error 660460427 50020099012005002009900200604200
 
+printf "101200020200" > read.63
+"$compiler" read.63 >/dev/null
+expect_error 61011011 ./63.out </dev/null
+printf "abc" | expect_error 61011011 ./63.out
+
 echo "All numeric diagnostic tests passed!"

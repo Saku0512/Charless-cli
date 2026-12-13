@@ -29,6 +29,7 @@ test: all $(TEST_RUNNERS)
 	@./tests/test_tokenizer_runner
 	@echo ""
 	@sh tests/test_files.sh
+	@sh tests/test_input.sh
 	@sh tests/test_errors.sh
 	@echo "--- All Tests Finished ---\n"
 
