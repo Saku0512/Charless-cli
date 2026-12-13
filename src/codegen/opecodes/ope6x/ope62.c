@@ -5,10 +5,7 @@
 #include "ope62.h"
 
 void opecode_62(FILE *out_file) {
-    if (!consume_separator()) {
-        fprintf(stderr, "Error: Expected '200' after 601\n");
-        exit(1);
-    }
+    require_separator();
     fprintf(out_file, "    # SUB\n");
     // pop right into rbx, pop left into rax, compute rax = rax - rbx
     fprintf(out_file, "    pop rbx\n");

@@ -1,0 +1,45 @@
+#ifndef DIAGNOSTIC_H
+#define DIAGNOSTIC_H
+
+#include <stdio.h>
+#include <stdlib.h>
+
+// Public numbers are documented in docs/errors.md.
+enum ErrorCode {
+    ERR_NO_INPUT = 1001,
+    ERR_MULTIPLE_INPUTS = 1002,
+    ERR_MISSING_OUTPUT = 1003,
+    ERR_EXTENSION = 1063,
+    ERR_OPEN_INPUT = 2001,
+    ERR_OPEN_OUTPUT = 2002,
+    ERR_RENAME = 2003,
+    ERR_READ = 2004,
+    ERR_WRITE = 2005,
+    ERR_DIGIT = 3001,
+    ERR_CHAR_LENGTH = 3002,
+    ERR_OPCODE_LENGTH = 3003,
+    ERR_LITERAL_LENGTH = 3063,
+    ERR_SEPARATOR = 3200,
+    ERR_COMMENT = 3900,
+    ERR_PREFIX = 3990,
+    ERR_UNKNOWN_OPCODE = 4000,
+    ERR_EQS = 4800,
+    ERR_STACK_OVERFLOW = 5001,
+    ERR_STACK_UNDERFLOW = 5002,
+    ERR_DIV_ZERO = 6603,
+    ERR_MOD_ZERO = 6604,
+    ERR_LINK = 7001,
+    ERR_MEMORY = 8001
+};
+
+// Four digits, three digits, then a one-based byte position. Zero means unavailable.
+static inline _Noreturn void fail_at(enum ErrorCode code, int opcode, size_t position) {
+    fprintf(stderr, "%04d%03d%zu\n", (int)code, opcode, position);
+    exit(EXIT_FAILURE);
+}
+
+static inline _Noreturn void fail(enum ErrorCode code) {
+    fail_at(code, 0, 0);
+}
+
+#endif

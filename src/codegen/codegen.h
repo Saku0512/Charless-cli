@@ -3,7 +3,7 @@
 
 #include <stdio.h>
 
-// Function to generate assembly code from .cless code
+// Function to generate assembly code from .63 code
 void generate_code(FILE *out_file, char *code);
 
 #endif // CODEGEN_H

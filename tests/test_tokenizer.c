@@ -10,7 +10,7 @@
 // declarations in vm.h
 
 // --- Test Utilities ---
-void setup_ip(const char *source) { ip = (char *)source; }
+void setup_ip(const char *source) { init_tokenizer((char *)source); }
 
 // --- Helper for testing crashes ---
 void expect_crash(void (*test_function)(), const char *test_name) {

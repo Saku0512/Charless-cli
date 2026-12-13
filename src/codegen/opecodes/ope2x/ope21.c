@@ -5,10 +5,7 @@
 #include "ope21.h"
 
 void opecode_21(FILE *out_file){
-    if (!consume_separator()) {
-        fprintf(stderr, "Error: Expected '200' after 210\n");
-        exit(1);
-    }
+    require_separator();
     fprintf(out_file, "    # PRINT_NEWLINE\n");
     fprintf(out_file, "    lea rdi, newline[rip]\n");
     fprintf(out_file, "    mov al, 0\n");

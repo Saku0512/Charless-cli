@@ -1,0 +1,67 @@
+#!/bin/sh
+set -eu
+compiler="$PWD/63"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+
+# Check the complete byte stream, including leading zeroes and a single LF.
+expect_error() {
+    expected=$1
+    shift
+    status=0
+    "$@" >stdout 2>stderr || status=$?
+    printf '%s\n' "$expected" >expected
+    if [ "$status" -ne 1 ] || [ -s stdout ] || ! cmp -s expected stderr; then
+        echo "Expected $expected from $*, got status $status" >&2
+        cat stdout stderr >&2
+        exit 1
+    fi
+}
+
+source_error() {
+    printf '%s' "$2" >bad.63
+    expect_error "$1" "$compiler" bad.63
+}
+
+runtime_error() {
+    printf '%s' "$2" >run.63
+    "$compiler" run.63 -o run >/dev/null
+    expect_error "$1" ./run
+}
+
+expect_error 10010000 "$compiler"
+expect_error 10020000 "$compiler" a.63 b.63
+expect_error 10030000 "$compiler" a.63 -o
+expect_error 10630000 "$compiler" old.cless
+expect_error 20010000 "$compiler" missing.63
+printf '000200' >ok.63
+mkdir ok.s
+expect_error 20020000 "$compiler" ok.63
+rmdir ok.s
+expect_error 20030000 "$compiler" -s ok.63 -o missing/out.s
+printf 'invalid assembly' >broken.s
+expect_error 70010000 "$compiler" broken.s
+
+source_error 32005004 5009901200
+source_error 32000204 020
+source_error 320050012 50020099012
+source_error 39905107 5102001
+source_error 30030003 01200
+source_error 39000003 01900200
+source_error 300150010 500200990x200
+source_error 30020107 0102000
+source_error 30010109 01020026
+source_error 306350073 "500200990$(printf '%064d' 0)200"
+source_error 40001231 123200
+source_error 48008001 800200
+source_error 320050013 '900200 x
+500'
+source_error 30010007 '000200x'
+
+runtime_error 50025011 501200
+runtime_error 500260014 5002009901200600200
+runtime_error 660360327 50020099012005002009900200603200
+runtime_error 660460427 50020099012005002009900200604200
+
+echo "All numeric diagnostic tests passed!"
