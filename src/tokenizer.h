@@ -1,14 +1,19 @@
 #ifndef TOKENIZER_H
 #define TOKENIZER_H
 
-#include <stdio.h>
+#include "diagnostic.h"
 #include <stdlib.h> // for atol()
 #include <string.h> // for strncmp()
 #include <ctype.h>  // for isdigit()
 
 // --- 字句解析 (トークナイザ) ---
 
-int consume_separator();
+void init_tokenizer(char *source);
+size_t opcode_position(void);
+_Noreturn void syntax_error(enum ErrorCode code);
+void require_separator(void);
+void require_number_prefix(void);
+int consume_separator(void);
 long get_number_literal();
 long get_opcode();
 

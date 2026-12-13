@@ -27,6 +27,7 @@ test: all $(TEST_RUNNERS)
 	@./tests/test_tokenizer_runner
 	@echo ""
 	@./tests/test_codegen_runner
+	@sh tests/test_errors.sh
 	@echo "--- All Tests Finished ---\n"
 
 # Rule for the tokenizer unit test runner

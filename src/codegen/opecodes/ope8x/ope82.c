@@ -4,10 +4,7 @@
 #include "../../../tokenizer.h"
 
 void opecode_82(FILE *out_file) {
-    if (!consume_separator()) {
-        fprintf(stderr, "Error: Expected '200' after 801\n");
-        exit(1);
-    }
+    require_separator();
     fprintf(out_file, "    # EQN (Not Equal Number)\n");
     fprintf(out_file, "    pop rbx      # Pop second operand\n");
     fprintf(out_file, "    pop rax      # Pop first operand\n");

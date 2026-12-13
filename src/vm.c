@@ -1,3 +1,4 @@
+#include "diagnostic.h"
 #include "vm.h"
 
 // --- 仮想マシン(VM)の定義 ---
@@ -9,16 +10,14 @@ char *ip; // 命令ポインタ (Charlessコードを指す)
 // --- スタック操作 ---
 void push(long value) {
     if (sp >= STACK_SIZE - 1) {
-        fprintf(stderr, "Error: Stack overflow\n");
-        exit(1);
+        fail_at(ERR_STACK_OVERFLOW, 0, 0);
     }
     stack[++sp] = value;
 }
 
 long pop() {
     if (sp < 0) {
-        fprintf(stderr, "Error: Stack underflow\n");
-        exit(1);
+        fail_at(ERR_STACK_UNDERFLOW, 0, 0);
     }
     return stack[sp--];
 }
@@ -45,8 +44,7 @@ void mul_op() {
 void div_op() {
     long b = pop();
     if (b == 0) {
-        fprintf(stderr, "Error: Division by zero\n");
-        exit(1);
+        fail_at(ERR_DIV_ZERO, 603, 0);
     }
     long a = pop();
     push(a / b);
@@ -55,8 +53,7 @@ void div_op() {
 void mod_op() {
     long b = pop();
     if (b == 0) {
-        fprintf(stderr, "Error: Division by zero (mod)\n");
-        exit(1);
+        fail_at(ERR_MOD_ZERO, 604, 0);
     }
     long a = pop();
     push(a % b);

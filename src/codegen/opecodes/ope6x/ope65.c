@@ -5,10 +5,7 @@
 #include "ope65.h"
 
 void opecode_65(FILE *out_file) {
-    if (!consume_separator()) {
-        fprintf(stderr, "Error: Expected '200' after 604\n");
-        exit(1);
-    }
+    require_separator();
     fprintf(out_file, "    # MOD\n");
     // pop divisor into rbx, pop dividend into rax, perform idiv -> remainder in rdx
     fprintf(out_file, "    pop rbx\n");

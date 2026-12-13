@@ -5,10 +5,7 @@
 #include "ope12.h"
 
 void opecode_12(FILE *out_file){
-    if (!consume_separator()) {
-        fprintf(stderr, "Error: Expected '200' after 101\n");
-        exit(1);
-    }
+    require_separator();
     fprintf(out_file, "    # INPUT_NUM\n");
     fprintf(out_file, "    lea rsi, input_buffer[rip]\n");
     fprintf(out_file, "    lea rdi, input_format_num[rip]\n");

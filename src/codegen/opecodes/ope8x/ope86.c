@@ -4,10 +4,7 @@
 #include "../../../tokenizer.h"
 
 void opecode_86(FILE *out_file) {
-    if (!consume_separator()) {
-        fprintf(stderr, "Error: Expected '200' after 805\n");
-        exit(1);
-    }
+    require_separator();
     fprintf(out_file, "    # LTE (Less Than or Equal)\n");
     fprintf(out_file, "    pop rax      # Pop right operand\n");
     fprintf(out_file, "    pop rbx      # Pop left operand\n");

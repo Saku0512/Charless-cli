@@ -5,10 +5,7 @@
 #include "ope02.h"
 
 void opecode_02(FILE *out_file){
-    if (!consume_separator()) {
-        fprintf(stderr, "Error: Expected '200' after 020\n");
-        exit(1);
-    }
+    require_separator();
     fprintf(out_file, "    # PRINT\n");
     fprintf(out_file, "    pop rsi\n");
     fprintf(out_file, "    lea rdi, output_format[rip]\n");

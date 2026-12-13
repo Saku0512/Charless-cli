@@ -2,7 +2,36 @@
 #include "vm.h"
 #include <ctype.h>
 
-// --- 字句解析 (トークナイザ) ---
+static const char *source_start;
+static int current_opcode;
+static size_t opcode_start;
+
+void init_tokenizer(char *source) {
+    source_start = ip = source;
+    current_opcode = 0;
+    opcode_start = 0;
+}
+
+static size_t position(void) {
+    return source_start ? (size_t)(ip - source_start) + 1 : 0;
+}
+
+size_t opcode_position(void) {
+    return opcode_start;
+}
+
+_Noreturn void syntax_error(enum ErrorCode code) {
+    fail_at(code, current_opcode, position());
+}
+
+void require_separator(void) {
+    if (!consume_separator()) syntax_error(ERR_SEPARATOR);
+}
+
+void require_number_prefix(void) {
+    if (strncmp(ip, "990", 3) != 0) syntax_error(ERR_PREFIX);
+    ip += 3;
+}
 
 // '200' セパレータを消費する (v3)
 // セパレータがあれば 1 を、なければ 0 を返す
@@ -23,12 +52,10 @@ long get_number_literal() {
     // '200' が来るまで数字を読み込む
     while (*ip != '\0' && strncmp(ip, "200", 3) != 0) {
         if (!isdigit((unsigned char)*ip)) {
-            fprintf(stderr, "Error: Expected digit in number literal, but got '%c'\n", *ip);
-            exit(1);
+            syntax_error(ERR_DIGIT);
         }
         if (i >= 63) {
-            fprintf(stderr, "Error: Number literal too long (max 63 digits)\n");
-            exit(1);
+            syntax_error(ERR_LITERAL_LENGTH);
         }
         buffer[i++] = *ip;
         ip++;
@@ -36,10 +63,7 @@ long get_number_literal() {
     buffer[i] = '\0';
 
     // 末尾の '200' を消費する
-    if (!consume_separator()) {
-        fprintf(stderr, "Error: Expected '200' after number literal\n");
-        exit(1);
-    }
+    require_separator();
 
     return atol(buffer); // C言語の long 型に変換
 }
@@ -80,6 +104,10 @@ long get_opcode() {
         break; // 空白・コメントのスキップ完了
     }
 
+    opcode_start = position();
+    current_opcode = 0;
+    if (!*ip) return -1;
+
     // オペコードの数字部分を読み込む（3桁固定）
     // v3では命令は必ず3桁
     while (*ip != '\0' && i < 3) {
@@ -87,8 +115,7 @@ long get_opcode() {
         if (strncmp(ip, "900200", 6) == 0 || strncmp(ip, "901200", 6) == 0) {
             if (i > 0) {
                 // バッファに既に数字が入っているのにコメントが始まったらエラー
-                fprintf(stderr, "Error: Comments are not allowed within an instruction. Please remove the comment here.\n");
-                exit(1);
+                syntax_error(ERR_COMMENT);
             }
             // i == 0 の場合は、get_opcode冒頭のスキップループで処理されるべき。
             // ここに到達するのは想定外だが、ループを抜けて後続に任せる。
@@ -100,7 +127,7 @@ long get_opcode() {
             break;
         }
 
-        if (!isdigit(*ip)) {
+        if (!isdigit((unsigned char)*ip)) {
             // 数字でない文字（空白など）ならオペコードの終わり
             break;
         }
@@ -110,19 +137,8 @@ long get_opcode() {
     }
     buffer[i] = '\0';
 
-    if (i == 0) return -1; // コードの終端
-    
-    // v3: 命令は必ず3桁でなければならない
-    if (i < 3) {
-        fprintf(stderr, "Error: Opcode must be 3 digits (v3). Found %d-digit opcode: %s\n", i, buffer);
-        fprintf(stderr, "Please use 3-digit opcodes (e.g., 000, 010, 020, etc.)\n");
-        exit(1);
-    }
-    
-    if (i > 3) {
-        fprintf(stderr, "Error: Opcode must be exactly 3 digits. Found %d-digit opcode: %s\n", i, buffer);
-        exit(1);
-    }
-    
-    return atol(buffer);
+    if (i == 0 && !isdigit((unsigned char)*ip)) syntax_error(ERR_DIGIT);
+    if (i != 3) syntax_error(ERR_OPCODE_LENGTH);
+    current_opcode = atoi(buffer);
+    return current_opcode;
 }

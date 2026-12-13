@@ -6,10 +6,7 @@
 #include "../../../vm.h"
 
 void opecode_71(FILE *out_file) {
-    if (!consume_separator()) {
-        fprintf(stderr, "Error: Expected '200' after 700\n");
-        exit(1);
-    }
+    require_separator();
     if (strncmp(ip, "990", 3) == 0) {
         ip += 3;
     }

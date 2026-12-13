@@ -7,29 +7,17 @@
 #include "ope01.h"
 
 void opecode_01(FILE *out_file){
-    if (!consume_separator()) {
-        fprintf(stderr, "Error: Expected '200' after 010\n");
-        exit(1);
-    }
+    require_separator();
     fprintf(out_file, "    # PRINT_STRING\n");
 
     while (strncmp(ip, "200", 3) != 0 && *ip != '\0') {
-        char len_str[2] = {*ip, '\0'};
-        ip++;
-        int len = atoi(len_str);
-
-        if (len <= 0 || len > 10) { // Basic validation
-            fprintf(stderr, "Error: Invalid length for character code\n");
-            exit(1);
+        if (*ip < '1' || *ip > '9') syntax_error(ERR_CHAR_LENGTH);
+        int len = *ip++ - '0';
+        long val = 0;
+        for (int i = 0; i < len; i++) {
+            if (!isdigit((unsigned char)*ip)) syntax_error(ERR_DIGIT);
+            val = val * 10 + (*ip++ - '0');
         }
-
-        char* code_str = malloc(len + 1);
-        strncpy(code_str, ip, len);
-        code_str[len] = '\0';
-        ip += len;
-
-        long val = atol(code_str);
-        free(code_str);
 
         fprintf(out_file, "    mov rsi, %ld\n", val);
         fprintf(out_file, "    lea rdi, char_format[rip]\n");
@@ -37,8 +25,5 @@ void opecode_01(FILE *out_file){
         fprintf(out_file, "    call printf\n");
     }
 
-    if (!consume_separator()) {
-        fprintf(stderr, "Error: Expected '200' after string data\n");
-        exit(1);
-    }
+    require_separator();
 }

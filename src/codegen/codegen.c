@@ -33,6 +33,31 @@
 #include "opecodes/ope8x/ope85.h"
 #include "opecodes/ope8x/ope86.h"
 
+// The native operand stack grows down from rbp. Check it before popping.
+// The shared handler takes the error, opcode and source position in the
+// three integer argument registers following dprintf's fd and format.
+static void emit_runtime_checks(FILE *out, int opcode) {
+    int operands;
+    switch (opcode) {
+        case 20: case 30: case 40: case 501: case 510: case 701: case 702:
+            operands = 1;
+            break;
+        case 600: case 601: case 602: case 603: case 604:
+        case 801: case 802: case 803: case 804: case 805:
+            operands = 2;
+            break;
+        default:
+            return;
+    }
+    fprintf(out, "    mov ecx, %d\n    mov r8, %zu\n", opcode, opcode_position());
+    fprintf(out, "    mov edx, %d\n", ERR_STACK_UNDERFLOW);
+    fprintf(out, "    lea rax, [rbp - %d]\n    cmp rsp, rax\n    ja .Lerror\n", operands * 8);
+    if (opcode == 603 || opcode == 604) {
+        fprintf(out, "    mov edx, %d\n", opcode == 603 ? ERR_DIV_ZERO : ERR_MOD_ZERO);
+        fprintf(out, "    cmp QWORD PTR [rsp], 0\n    je .Lerror\n");
+    }
+}
+
 void generate_code(FILE *out_file, char *code) {
     // --- Pass 1: ジャンプ先アドレスをすべて収集する (v3) ---
     long *jump_targets = NULL;
@@ -63,6 +88,7 @@ void generate_code(FILE *out_file, char *code) {
                     }
                     if (!found) {
                         jump_targets = realloc(jump_targets, (targets_count + 1) * sizeof(long));
+                        if (!jump_targets) fail(ERR_MEMORY);
                         jump_targets[targets_count++] = addr;
                     }
                 }
@@ -72,7 +98,7 @@ void generate_code(FILE *out_file, char *code) {
     }
 
     // --- Pass 2: Generate Code ---
-    ip = code;
+    init_tokenizer(code);
     asm_header(out_file);
 
     while (1) {
@@ -86,6 +112,7 @@ void generate_code(FILE *out_file, char *code) {
         long opcode = get_opcode();
         if (opcode == -1) break;
 
+        emit_runtime_checks(out_file, opcode);
         switch (opcode) {
             case 0: // HALT (000 in v3, but parsed as 0)
                 opecode_00(out_file);
@@ -169,11 +196,8 @@ void generate_code(FILE *out_file, char *code) {
                 opecode_73(out_file);
                 break;
             
-            case 800: // EQS (v3, 旧81) - 未実装の可能性あり
-                // opecode_81(out_file); // 実装されていない場合はコメントアウト
-                fprintf(stderr, "Error: EQS (800) is not yet implemented\n");
-                exit(1);
-                break;
+            case 800:
+                fail_at(ERR_EQS, opcode, opcode_position());
             case 801: // EQN (v3, 旧82)
                 opecode_82(out_file);
                 break;
@@ -191,8 +215,7 @@ void generate_code(FILE *out_file, char *code) {
                 break;
 
             default:
-                fprintf(stderr, "Error: Unknown opcode %ld\n", opcode);
-                exit(1);
+                fail_at(ERR_UNKNOWN_OPCODE, opcode, opcode_position());
         }
         fprintf(out_file, "\n");
     }
@@ -204,5 +227,18 @@ void generate_code(FILE *out_file, char *code) {
     fprintf(out_file, "    pop rbp\n");
     fprintf(out_file, "    ret\n");
     
+    // Restore stack alignment before calling libc, even with operands left.
+    fputs(".Lerror:\n"
+          "    mov rsp, rbp\n"
+          "    mov edi, 2\n"
+          "    lea rsi, .Lerror_format[rip]\n"
+          "    xor eax, eax\n"
+          "    call dprintf@PLT\n"
+          "    mov eax, 1\n"
+          "    pop rbp\n"
+          "    ret\n"
+          ".section .rodata\n"
+          ".Lerror_format: .asciz \"%04d%03d%zu\\n\"\n", out_file);
+
     free(jump_targets);
 }

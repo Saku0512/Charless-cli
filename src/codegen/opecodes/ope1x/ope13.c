@@ -5,10 +5,7 @@
 #include "ope13.h"
 
 void opecode_13(FILE *out_file){
-    if (!consume_separator()) {
-        fprintf(stderr, "Error: Expected '200' after 102\n");
-        exit(1);
-    }
+    require_separator();
     fprintf(out_file, "    # INPUT_STRING_AND_PARSE\n");
     fprintf(out_file, "    # Step 1: Call scanf to get user input\n");
     fprintf(out_file, "    lea rdi, input_format_str[rip]\n");
