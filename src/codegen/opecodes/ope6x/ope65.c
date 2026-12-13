@@ -6,7 +6,7 @@
 
 void opecode_65(FILE *out_file) {
     require_separator();
-    fprintf(out_file, "    # MOD\n");
+    fprintf(out_file, "    ; # MOD\n");
     // pop divisor into rbx, pop dividend into rax, perform idiv -> remainder in rdx
     fprintf(out_file, "    pop rbx\n");
     fprintf(out_file, "    pop rax\n");

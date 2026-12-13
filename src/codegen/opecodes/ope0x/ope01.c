@@ -8,7 +8,7 @@
 
 void opecode_01(FILE *out_file){
     require_separator();
-    fprintf(out_file, "    # PRINT_STRING\n");
+    fprintf(out_file, "    ; # PRINT_STRING\n");
 
     while (strncmp(ip, "200", 3) != 0 && *ip != '\0') {
         if (*ip < '1' || *ip > '9') syntax_error(ERR_CHAR_LENGTH);
@@ -20,7 +20,7 @@ void opecode_01(FILE *out_file){
         }
 
         fprintf(out_file, "    mov rsi, %ld\n", val);
-        fprintf(out_file, "    lea rdi, char_format[rip]\n");
+        fprintf(out_file, "    lea rdi, [rip + char_format]\n");
         fprintf(out_file, "    call .Lprintf\n");
     }
 

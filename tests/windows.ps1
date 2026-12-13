@@ -1,0 +1,61 @@
+# Run on a clean Windows x64 runner with PowerShell 7.
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+$setup = (Resolve-Path "$PSScriptRoot\..\dist\Charless-Setup.exe").Path
+$dir = "$env:LOCALAPPDATA\Programs\Charless"
+if (Test-Path $dir) { throw "Refusing to modify an existing installation" }
+$before = [Environment]::GetEnvironmentVariable('Path', 'User')
+$work = Join-Path $env:TEMP ("Charless テスト " + [guid]::NewGuid())
+New-Item -ItemType Directory $work | Out-Null
+Push-Location $work
+try {
+    1..2 | ForEach-Object {
+        $run = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+        if ($run.ExitCode) { throw "Setup failed with $($run.ExitCode)" }
+    }
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (@($userPath.Split(';') | Where-Object { $_ -eq $dir }).Count -ne 1) { throw 'PATH' }
+    $env:Path = "$userPath;$env:Path"
+    $cc = (Get-Command '63.exe' -CommandType Application).Source
+    if ($cc -ne "$dir\63.exe") { throw 'Incorrect compiler path' }
+    function Test-Program($code, $expected, $stdinText = '') {
+        Set-Content '例 1.63' $code -Encoding ascii
+        & $cc '例 1.63'
+        if ($LASTEXITCODE) { throw "Compile failed for $code" }
+        $actual = $stdinText | & .\63.out.exe
+        if ($LASTEXITCODE -or $actual -cne $expected) { throw "$code produced [$actual]" }
+    }
+    Test-Program '01020027231013108310831112442322873111311431083100233200' 'Hello, World!'
+    Test-Program '5002009904294967296200020200' '4294967296'
+    Test-Program '500200990102005002009909920050120050020099032200600200020200000200' '42'
+    Test-Program '50020099010200500200990102008012007012009907420001020026520070020099086200010200266200000200' 'B'
+    Test-Program '101200020200' '-12345678901' '-12345678901'
+    Test-Program '102200030200' 'ab' '297298'
+    Test-Program '100200040200' 'A' '265'
+    & $cc -s '例 1.63'
+    if ($LASTEXITCODE) { throw 'Assembly output failed' }
+    & $cc '例 1.s' -o '別 名.exe'
+    if ($LASTEXITCODE -or ('266' | & '.\別 名.exe') -cne 'B') { throw 'Round trip' }
+    & $cc '例 1.63' -o '例 1.63' 2>err
+    if (!$LASTEXITCODE -or (Get-Content err) -ne '20060000') { throw 'Source overwrite' }
+    Set-Content bad.63 '5009901200' -Encoding ascii
+    $hash = (Get-FileHash .\63.out.exe).Hash
+    & $cc bad.63 2>err
+    if (!$LASTEXITCODE -or (Get-Content err) -ne '32005004') { throw 'Syntax diagnostic' }
+    if ((Get-FileHash .\63.out.exe).Hash -ne $hash) { throw 'Output overwritten' }
+    Set-Content bad.63 '020200' -Encoding ascii
+    & $cc bad.63
+    if ($LASTEXITCODE) { throw 'Runtime test did not compile' }
+    & .\63.out.exe 2>err
+    if (!$LASTEXITCODE -or (Get-Content err) -ne '50020201') { throw 'Runtime diagnostic' }
+    if (Get-ChildItem -Force -Filter '.63-*') { throw 'Staging directory left behind' }
+} finally {
+    Pop-Location
+    Remove-Item $work -Recurse -Force
+    if (Test-Path "$dir\Uninstall.exe") {
+        $run = Start-Process "$dir\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+        if ($run.ExitCode -or (Test-Path "$dir\63.exe")) { throw 'Uninstall failed' }
+    }
+    if ([string][Environment]::GetEnvironmentVariable('Path', 'User') -ne [string]$before) { throw 'PATH changed' }
+}
+exit 0

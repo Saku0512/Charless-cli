@@ -13,6 +13,31 @@ Charless は数字でプログラムを書くスタック型言語です。ソ�
 
 [言語仕様と命令セット](command-set.md) · [エラーコード一覧](docs/errors.md)
 
+## インストール
+
+### Windows x64
+
+[Releases](https://github.com/Saku0512/Charless-cli/releases) の **Charless-Setup.exe** をダブルクリックします。インストーラーを含むリリースがまだない場合は、[Native builds](https://github.com/Saku0512/Charless-cli/actions/workflows/native.yml) の成功した実行から成果物 **Charless-Setup** をダウンロードし、ZIP を展開してください。
+
+現在のユーザーの %LOCALAPPDATA%\Programs\Charless に 63.exe とアセンブラを配置し、ユーザーの PATH に追加します。管理者権限、WSL、GCC、winget は不要です。更新時はセットアップを再実行してください。削除は Windows の「インストールされているアプリ」から行えます。
+
+最新リリースにインストーラーと SHA-256 ファイルがある場合は、コマンドプロンプトからのサイレントインストールも可能です。
+
+```bat
+curl.exe -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/install.bat -o install.bat && call install.bat
+```
+
+### Linux x86-64
+
+curl、tar、make、GCC と標準の開発用ヘッダーが必要です。GCC はインストール後もリンクに使います。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+既定のインストール先は ~/.local/bin/63 です。再実行で更新できます。シェルの設定ファイルは変更しません。保存したスクリプトを実行する場合は CHARLESS_PREFIX で配置先の親ディレクトリ、CHARLESS_REF で取得元のタグまたはコミットを指定できます。
+
 ## Hello, World!
 
 以下のコードを `hello.63` に保存します。
@@ -21,7 +46,20 @@ Charless は数字でプログラムを書くスタック型言語です。ソ�
 01020027231013108310831112442322873111311431083100233200
 ```
 
-コンパイラのコマンドは `63` です。リポジトリ直下で `make` した場合は `./63 hello.63` でコンパイルできます。
+### Windows
+
+新しく開いた PowerShell で実行します。数字だけのコマンド名は数値と解釈されるため、実行ファイル名を指定します。
+
+```powershell
+& '63.exe' hello.63
+.\63.out.exe
+```
+
+コマンドプロンプトでは `63 hello.63` でコンパイルできます。既定の出力は `63.out.exe` です。`63.exe hello.63 -o hello.exe` で出力名を変更できます。生成したプログラムは Windows x64 上で単体で実行できます。
+
+### Linux
+
+リポジトリ直下で `make` した場合は `./63 hello.63` でコンパイルできます。
 
 ```console
 $ 63 hello.63
@@ -31,7 +69,9 @@ Hello, World!
 
 出力ファイル名は既定で `63.out` です。`63 hello.63 -o hello` のように指定すると、`./hello` で実行できます。
 
-### アセンブリの出力とリンク
+## アセンブリの出力とリンク
+
+Linux は GNU アセンブラ用、Windows は FASM 用のコードを出力します。`.s` は生成した OS と同じ環境で使ってください。Windows のコマンド例は `63.exe -s hello.63` と `63.exe hello.s -o hello.exe` です。
 
 `63 -s hello.63` は作業ディレクトリの `hello.s` にアセンブリを保存します。同名のファイルを残したい場合は `63 -s hello.63 -o other.s` で別名を指定してください。通常のコンパイルでは中間ファイルを一時領域に作成します。
 
@@ -42,6 +82,15 @@ Hello, World!
 エラー出力は、先頭4桁のエラーコード、続く3桁の命令番号、残りの位置情報を区切りなしでつないだ数字列です。位置はファイルの先頭を1バイト目として数えます。
 
 例えば `5009901200` をコンパイルすると `32005004` が返ります。`3200` は区切り不足、`500` は対象の命令、`4` は検出位置です。4バイト目の手前に `200` を挿入し、`5002009901200` に直します。
+
+## Windows 版をソースからビルドする
+
+Ubuntu x86-64 で以下を実行すると `dist/Charless-Setup.exe` と SHA-256 ファイルが生成されます。ビルド時に [FASM](https://github.com/tgrysztar/fasm) のソースを取得し、固定した SHA-256 と照合します。ライセンスはインストール先の `FASM-LICENSE.txt` に同梱します。
+
+```sh
+sudo apt-get install gcc-mingw-w64-x86-64 fasm libc6-i386 nsis curl unzip
+bash windows/build.sh
+```
 
 ## Debianパッケージの署名確認
 

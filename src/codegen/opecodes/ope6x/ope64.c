@@ -6,7 +6,7 @@
 
 void opecode_64(FILE *out_file) {
     require_separator();
-    fprintf(out_file, "    # DIV\n");
+    fprintf(out_file, "    ; # DIV\n");
     // pop divisor into rbx, pop dividend into rax, perform signed divide
     fprintf(out_file, "    pop rbx\n");
     fprintf(out_file, "    pop rax\n");
