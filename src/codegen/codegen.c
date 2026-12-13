@@ -58,58 +58,28 @@ static void emit_runtime_checks(FILE *out, int opcode) {
     }
 }
 
+typedef struct {
+    int opcode;
+    size_t source;
+    size_t target;
+} Jump;
+
 void generate_code(FILE *out_file, char *code) {
-    // --- Pass 1: ジャンプ先アドレスをすべて収集する (v3) ---
-    long *jump_targets = NULL;
-    int targets_count = 0;
-    char *scanner = code;
-    while (*scanner != '\0') {
-        if ((strncmp(scanner, "700200990", 9) == 0) ||
-            (strncmp(scanner, "701200990", 9) == 0) ||
-            (strncmp(scanner, "702200990", 9) == 0))
-        {
-            char *num_start = scanner + 9; // "XXX200990" の直後へ進める
-            char *num_end = strstr(num_start, "200");
-            if (num_end) {
-                char addr_buf[20];
-                long len = num_end - num_start;
-                if (len > 0 && len < 20) {
-                    strncpy(addr_buf, num_start, len);
-                    addr_buf[len] = '\0';
-                    long addr = atol(addr_buf);
-
-                    // Add to jump_targets, avoiding duplicates
-                    int found = 0;
-                    for (int i = 0; i < targets_count; i++) {
-                        if (jump_targets[i] == addr) {
-                            found = 1;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        jump_targets = realloc(jump_targets, (targets_count + 1) * sizeof(long));
-                        if (!jump_targets) fail(ERR_MEMORY);
-                        jump_targets[targets_count++] = addr;
-                    }
-                }
-            }
-        }
-        scanner++;
-    }
-
-    // --- Pass 2: Generate Code ---
+    // Resolve branches against the same tokens that generate the assembly.
+    // Keep a byte map for instruction boundaries, including the implicit HALT.
+    size_t length = strlen(code);
+    unsigned char *boundary = calloc(length + 1, 1);
+    if (!boundary) fail(ERR_MEMORY);
+    Jump *jumps = NULL;
+    size_t count = 0, capacity = 0;
     init_tokenizer(code);
     asm_header(out_file);
 
     while (1) {
-        long current_pos = ip - code;
-        for (int i = 0; i < targets_count; i++) {
-            if (jump_targets[i] == current_pos) {
-                fprintf(out_file, "L%ld:\n", current_pos);
-            }
-        }
-
         long opcode = get_opcode();
+        size_t offset = opcode_position() - 1;
+        boundary[offset] = 1;
+        fprintf(out_file, ".Lop%zu:\n", offset);
         if (opcode == -1) break;
 
         emit_runtime_checks(out_file, opcode);
@@ -186,16 +156,24 @@ void generate_code(FILE *out_file, char *code) {
                 opecode_65(out_file);
                 break;
 
-            case 700: // JUMP (v3, 旧71)
-                opecode_71(out_file);
+            case 700:
+            case 701:
+            case 702: {
+                require_separator();
+                require_number_prefix();
+                long address = get_number_literal();
+                if (count == capacity) {
+                    capacity = capacity ? capacity * 2 : 8;
+                    jumps = realloc(jumps, capacity * sizeof(*jumps));
+                    if (!jumps) fail(ERR_MEMORY);
+                }
+                jumps[count++] = (Jump){opcode, opcode_position(), address};
+                if (opcode == 700) opecode_71(out_file, address);
+                if (opcode == 701) opecode_72(out_file, address);
+                if (opcode == 702) opecode_73(out_file, address);
                 break;
-            case 701: // JZ (v3, 旧72)
-                opecode_72(out_file);
-                break;
-            case 702: // JNZ (v3, 旧73)
-                opecode_73(out_file);
-                break;
-            
+            }
+
             case 800:
                 fail_at(ERR_EQS, opcode, opcode_position());
             case 801: // EQN (v3, 旧82)
@@ -220,6 +198,14 @@ void generate_code(FILE *out_file, char *code) {
         fprintf(out_file, "\n");
     }
 
+    for (size_t i = 0; i < count; ++i) {
+        Jump jump = jumps[i];
+        if (jump.target > length || !boundary[jump.target])
+            fail_at(ERR_JUMP_TARGET, jump.opcode, jump.source);
+    }
+    free(jumps);
+    free(boundary);
+
     // --- Assembly Footer ---
     fprintf(out_file, "    # Implicit HALT\n");
     fprintf(out_file, "    mov rax, 0\n");
@@ -240,5 +226,4 @@ void generate_code(FILE *out_file, char *code) {
           ".section .rodata\n"
           ".Lerror_format: .asciz \"%04d%03d%zu\\n\"\n", out_file);
 
-    free(jump_targets);
 }

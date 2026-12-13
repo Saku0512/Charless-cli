@@ -105,6 +105,15 @@ int main() {
         "A"
     );
 
+    // Offsets include whitespace and comments. Targets point to instructions.
+    run_test("jump_newline", "70020099015200\n010200265200", "A");
+    run_test("jump_comment", "70020099023200900200 x\n010200265200", "A");
+    run_test("jump_padded", "70020099000000000000000000032200010200265200", "A");
+    run_test("jz_space", "500200990020070120099028200 010200265200", "A");
+    run_test("jnz_space", "500200990120070220099028200 010200265200", "A");
+    run_test("jump_eof", "70020099014200", "");
+    run_test("untaken_backward", "50020099012007012009900200010200265200", "A");
+
     printf("\nAll codegen tests passed!\n");
     return 0;
 }

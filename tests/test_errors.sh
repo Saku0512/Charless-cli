@@ -75,6 +75,14 @@ done
 for op in 510 511; do
     source_error "5256${op}10" "${op}200990256200"
 done
+for op in 700 701 702; do
+    source_error "3990${op}7" "${op}20011200000200"
+    for address in 1 999; do
+        printf '%s' "${op}200990${address}200000200" >jump.63
+        expect_error "4700${op}1" "$compiler" -s jump.63
+        expect_error "4700${op}1" "$compiler" jump.63
+    done
+done
 source_error 40001231 123200
 source_error 48008001 800200
 source_error 320050013 '900200 x
