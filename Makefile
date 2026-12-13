@@ -9,6 +9,8 @@ TARGET_COMPILER = 63
 # --- Test Configuration ---
 # Add new test runners here
 TEST_RUNNERS = tests/test_tokenizer_runner tests/test_codegen_runner
+TEST_OBJS = tests/test_tokenizer.o tests/test_codegen.o
+DEPS = $(OBJS_COMPILER:.o=.d) $(TEST_OBJS:.o=.d)
 
 .PHONY: all clean test
 
@@ -19,25 +21,27 @@ $(TARGET_COMPILER): $(OBJS_COMPILER)
 
 # Generic rule for object files
 %.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 # --- Test Targets ---
 test: all $(TEST_RUNNERS)
 	@echo "\n--- Running All Tests ---"
 	@./tests/test_tokenizer_runner
 	@echo ""
-	@./tests/test_codegen_runner
+	@sh tests/test_files.sh
 	@sh tests/test_errors.sh
 	@echo "--- All Tests Finished ---\n"
 
 # Rule for the tokenizer unit test runner
-tests/test_tokenizer_runner: tests/test_tokenizer.c src/tokenizer.c src/vm.c
+tests/test_tokenizer_runner: tests/test_tokenizer.o src/tokenizer.o src/vm.o
 	$(CC) $(CFLAGS) -o $@ $^
 
 # Rule for the codegen E2E test runner
-tests/test_codegen_runner: tests/test_codegen.c
+tests/test_codegen_runner: tests/test_codegen.o
 	$(CC) $(CFLAGS) -o $@ $<
 
 # --- Clean Target ---
 clean:
-	rm -f $(OBJS_COMPILER) $(TARGET_COMPILER) $(TEST_RUNNERS) *.s *.out *.txt
+	rm -f $(OBJS_COMPILER) $(TARGET_COMPILER) $(TEST_RUNNERS) $(TEST_OBJS) $(DEPS)
+
+-include $(DEPS)

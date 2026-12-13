@@ -37,8 +37,20 @@ expect_error 10630000 "$compiler" old.cless
 expect_error 20010000 "$compiler" missing.63
 printf '000200' >ok.63
 mkdir ok.s
-expect_error 20020000 "$compiler" ok.63
+"$compiler" ok.63 >/dev/null
+expect_error 20020000 "$compiler" -s ok.63
 rmdir ok.s
+ln ok.63 alias.63
+ln -s ok.63 sym.63
+for name in ok.63 ./ok.63 alias.63 sym.63; do
+    expect_error 20060000 "$compiler" ok.63 -o "$name"
+    expect_error 20060000 "$compiler" -s ok.63 -o "$name"
+    test "$(cat ok.63)" = 000200
+done
+"$compiler" -s ok.63 >/dev/null
+expect_error 20060000 "$compiler" ok.s -o ./ok.s
+expect_error 10040000 "$compiler" -s ok.s -o result.s
+test ! -e result.s
 expect_error 20030000 "$compiler" -s ok.63 -o missing/out.s
 printf 'invalid assembly' >broken.s
 expect_error 70010000 "$compiler" broken.s

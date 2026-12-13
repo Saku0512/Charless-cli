@@ -1,7 +1,6 @@
 #ifndef LINKER_H
 #define LINKER_H
 
-void link_assembly(char *input_filename, char *output_filename);
-void assemble_and_link(char *asm_filename, char *output_filename, int output_asm);
+void link_assembly(const char *input_filename, const char *output);
 
 #endif // LINKER_H

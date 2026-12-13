@@ -6,6 +6,7 @@ cless_compiler
 test.63
 examples
 *.o
+*.d
 # 実行ファイル
 /63
 *.out
