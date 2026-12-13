@@ -41,12 +41,12 @@ void run_test(const char* test_name, const char* cless_code, const char* expecte
     char run_command_str[100];
 
     // Setup filenames and commands
-    sprintf(cless_filename, "%s.cless", test_name);
+    sprintf(cless_filename, "%s.63", test_name);
     sprintf(output_filename, "%s.txt", test_name);
     sprintf(compile_command, "./clessc %s", cless_filename);
     sprintf(run_command_str, "./cless.out > %s", output_filename);
 
-    // 1. Create .cless file
+    // 1. Create .63 file
     FILE* f = fopen(cless_filename, "w");
     assert(f != NULL);
     fprintf(f, "%s", cless_code);

@@ -39,4 +39,4 @@ tests/test_codegen_runner: tests/test_codegen.c
 
 # --- Clean Target ---
 clean:
-	rm -f $(OBJS_COMPILER) $(TARGET_COMPILER) $(TEST_RUNNERS) *.s *.out *.cless *.txt
+	rm -f $(OBJS_COMPILER) $(TARGET_COMPILER) $(TEST_RUNNERS) *.s *.out *.txt

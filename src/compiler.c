@@ -36,7 +36,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (input_filename == NULL) {
-        fprintf(stderr, "Usage: %s <filename.cless | filename.s> [-o <output_filename>]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <filename.63 | filename.s> [-o <output_filename>]\n", argv[0]);
         exit(1);
     }
 
@@ -46,8 +46,8 @@ int main(int argc, char *argv[]) {
         return 0;
     }
 
-    // If input is a .cless file, compile it
-    if (ends_with(input_filename, ".cless")) {
+    // If input is a .63 file, compile it
+    if (ends_with(input_filename, ".63")) {
         FILE *file = fopen(input_filename, "r");
         if (file == NULL) {
             fprintf(stderr, "Error: Could not open file %s\n", input_filename);
@@ -98,6 +98,6 @@ int main(int argc, char *argv[]) {
     }
 
     // If we reach here, the input file is not supported
-    fprintf(stderr, "Error: Unsupported input file type. Please provide a .cless or .s file.\n");
+    fprintf(stderr, "Error: Unsupported input file type. Please provide a .63 or .s file.\n");
     exit(1);
 }

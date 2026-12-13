@@ -3,7 +3,7 @@ src/*
 !src/*.*
 !src/codegen/
 cless_compiler
-test.cless
+test.63
 examples
 *.o
 # 実行ファイル
