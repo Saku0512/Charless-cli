@@ -8,6 +8,6 @@ Homepage: https://github.com/Saku0512/charless
 
 Package: charless
 Architecture: any
-Depends: ${misc:Depends}
+Depends: ${shlibs:Depends}, ${misc:Depends}, gcc, libc6-dev
 Description: A short description of charless
  A longer description of charless.
