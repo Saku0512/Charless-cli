@@ -5,7 +5,8 @@
 
 // Self-contained FASM source. Only the system CRT is needed at run time.
 static void pe_header(FILE *out) {
-    fputs("format PE64 console\n"
+    fputs("format PE64 console 6.0 NX\n"
+          "stack 1048576,4096\n"
           "entry main\n"
           "section '.idata' import data readable writeable\n"
           "dd 0,0,0,rva crt_name,rva imports\n"
@@ -34,6 +35,7 @@ static void pe_header(FILE *out) {
     fputs("input_buffer rb 1024\n"
           "string_build_buffer rb 1024\n"
           "error_buffer rb 64\n"
+          "error_format_ptr dq error_format\n"
           "error_format db '%04d%03d%I64u',10,0\n"
           "output_format db '%I64d',10,0\n"
           "input_format_num db '%I64d',0\n"
@@ -63,6 +65,8 @@ static void pe_header(FILE *out) {
     }
 }
 
+// The format pointer gives FASM an absolute address to relocate. An empty
+// final fixups section can cause the Windows image loader to reject the PE.
 static void pe_footer(FILE *out) {
     // .Lerror receives the numeric code in edx, opcode in ecx and offset in r8.
     fputs(".Lhalt:\n"
@@ -76,7 +80,7 @@ static void pe_footer(FILE *out) {
           "    mov [rsp+32], r8\n"
           "    mov r9d, ecx\n"
           "    mov r8d, edx\n"
-          "    lea rdx, [error_format]\n"
+          "    mov rdx, [error_format_ptr]\n"
           "    lea rcx, [error_buffer]\n"
           "    call [crt_sprintf]\n"
           "    mov r8d, eax\n"

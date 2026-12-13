@@ -18,12 +18,30 @@ try {
     $env:Path = "$userPath;$env:Path"
     $cc = (Get-Command '63.exe' -CommandType Application).Source
     if ($cc -ne "$dir\63.exe") { throw 'Incorrect compiler path' }
+    function Invoke-Program($file, $stdinText) {
+        # Report CreateProcess errors directly, without shell fallback.
+        $process = [System.Diagnostics.Process]::new()
+        $process.StartInfo.FileName = (Resolve-Path $file).Path
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.RedirectStandardInput = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        try {
+            $null = $process.Start()
+            if ($stdinText) { $process.StandardInput.WriteLine($stdinText) }
+            $process.StandardInput.Close()
+            $pending = $process.StandardOutput.ReadToEndAsync()
+            if (!$process.WaitForExit(10000) -or $process.ExitCode) {
+                throw "Program failed with $($process.ExitCode)"
+            }
+            return $pending.Result.TrimEnd([char[]]@(13,10))
+        } finally { $process.Dispose() }
+    }
     function Test-Program($code, $expected, $stdinText = '') {
         Set-Content '例 1.63' $code -Encoding ascii
         & $cc '例 1.63'
         if ($LASTEXITCODE) { throw "Compile failed for $code" }
-        $actual = $stdinText | & .\63.out.exe
-        if ($LASTEXITCODE -or $actual -cne $expected) { throw "$code produced [$actual]" }
+        $actual = Invoke-Program .\63.out.exe $stdinText
+        if ($actual -cne $expected) { throw "$code produced [$actual]" }
     }
     Test-Program '01020027231013108310831112442322873111311431083100233200' 'Hello, World!'
     Test-Program '5002009904294967296200020200' '4294967296'
@@ -35,7 +53,7 @@ try {
     & $cc -s '例 1.63'
     if ($LASTEXITCODE) { throw 'Assembly output failed' }
     & $cc '例 1.s' -o '別 名.exe'
-    if ($LASTEXITCODE -or ('266' | & '.\別 名.exe') -cne 'B') { throw 'Round trip' }
+    if ($LASTEXITCODE -or (Invoke-Program '.\別 名.exe' '266') -cne 'B') { throw 'Round trip' }
     & $cc '例 1.63' -o '例 1.63' 2>err
     if (!$LASTEXITCODE -or (Get-Content err) -ne '20060000') { throw 'Source overwrite' }
     Set-Content bad.63 '5009901200' -Encoding ascii
