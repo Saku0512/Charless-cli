@@ -12,9 +12,13 @@ TEST_RUNNERS = tests/test_tokenizer_runner tests/test_codegen_runner
 TEST_OBJS = tests/test_tokenizer.o tests/test_codegen.o
 DEPS = $(OBJS_COMPILER:.o=.d) $(TEST_OBJS:.o=.d)
 
-.PHONY: all clean test
+.PHONY: all clean test windows-setup
 
 all: $(TARGET_COMPILER)
+
+windows-setup:
+	bash windows/build.sh
+	cd dist && sha256sum --check Charless-Setup.exe.sha256
 
 $(TARGET_COMPILER): $(OBJS_COMPILER)
 	$(CC) $(CFLAGS) -o $@ $(OBJS_COMPILER)

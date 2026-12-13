@@ -2,6 +2,11 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $setup = (Resolve-Path "$PSScriptRoot\..\dist\Charless-Setup.exe").Path
+$checksum = (Get-Content -LiteralPath "$setup.sha256" -Raw).Trim()
+$hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+if ($checksum -ne "$hash  Charless-Setup.exe") {
+    throw 'Installer SHA-256 verification failed'
+}
 $dir = "$env:LOCALAPPDATA\Programs\Charless"
 if (Test-Path $dir) { throw "Refusing to modify an existing installation" }
 $before = [Environment]::GetEnvironmentVariable('Path', 'User')

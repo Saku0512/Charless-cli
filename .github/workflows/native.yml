@@ -26,11 +26,14 @@ jobs:
           "$CHARLESS_PREFIX/bin/63" sample.63
           test "$(./63.out)" = 42
       - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 fasm nsis libc6-i386
-      - run: bash windows/build.sh
+      - name: Build Windows installer with NSIS
+        run: make windows-setup
       - uses: actions/upload-artifact@v4
         with:
           name: Charless-Setup
-          path: dist/Charless-Setup.exe*
+          path: |
+            dist/Charless-Setup.exe
+            dist/Charless-Setup.exe.sha256
           if-no-files-found: error
   windows:
     runs-on: windows-latest
@@ -53,12 +56,23 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: Charless-Setup
-      - name: Attach verified installer to the tag
+      - name: Publish and verify Windows release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
-          sha256sum -c Charless-Setup.exe.sha256
-          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY"
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          assets=(Charless-Setup.exe Charless-Setup.exe.sha256)
+          sha256sum --check Charless-Setup.exe.sha256
+          if gh release view "$tag" >/dev/null; then
+            gh release upload "$tag" "${assets[@]}"
+          else
+            gh release create "$tag" --verify-tag --generate-notes "${assets[@]}"
           fi
-          gh release upload "$GITHUB_REF_NAME" Charless-Setup.exe Charless-Setup.exe.sha256 --repo "$GITHUB_REPOSITORY"
+          gh release download "$tag" --dir published \
+            --pattern Charless-Setup.exe --pattern Charless-Setup.exe.sha256
+          for file in "${assets[@]}"; do
+            cmp "$file" "published/$file"
+          done
