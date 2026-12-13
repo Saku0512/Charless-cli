@@ -19,6 +19,12 @@ check 100200040200 '3101\n' 'e'
 check 102200030200102200030200 '265 297298\n' 'A\nab\n'
 check 101200020200101200020200 '0 -42\n' '0\n-42\n'
 
+check 5002009909223372036854775807200020200 '' '9223372036854775807\n'
+check "500200990$(printf '%063d' 7)200020200" '' '7\n'
+for id in 0 255; do
+    check "50020099076200510200990${id}200511200990${id}200020200" '' '76\n'
+done
+
 # Stack depth at a libc call depends on the path taken at runtime.
 push=''
 print=''

@@ -65,6 +65,16 @@ source_error 300150010 500200990x200
 source_error 30020107 0102000
 source_error 30010109 01020026
 source_error 306350073 "500200990$(printf '%064d' 0)200"
+source_error 306450010 5002009909223372036854775808200
+source_error 306450010 "500200990$(printf '%063d' 0 | tr 0 9)200"
+source_error 39019011 '901200 unclosed'
+source_error 39019017 '000200901200'
+for op in 500 510 511; do
+    source_error "3001${op}10" "${op}200990200"
+done
+for op in 510 511; do
+    source_error "5256${op}10" "${op}200990256200"
+done
 source_error 40001231 123200
 source_error 48008001 800200
 source_error 320050013 '900200 x
