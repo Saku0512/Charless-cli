@@ -37,8 +37,20 @@ expect_error 10630000 "$compiler" old.cless
 expect_error 20010000 "$compiler" missing.63
 printf '000200' >ok.63
 mkdir ok.s
-expect_error 20020000 "$compiler" ok.63
+"$compiler" ok.63 >/dev/null
+expect_error 20020000 "$compiler" -s ok.63
 rmdir ok.s
+ln ok.63 alias.63
+ln -s ok.63 sym.63
+for name in ok.63 ./ok.63 alias.63 sym.63; do
+    expect_error 20060000 "$compiler" ok.63 -o "$name"
+    expect_error 20060000 "$compiler" -s ok.63 -o "$name"
+    test "$(cat ok.63)" = 000200
+done
+"$compiler" -s ok.63 >/dev/null
+expect_error 20060000 "$compiler" ok.s -o ./ok.s
+expect_error 10040000 "$compiler" -s ok.s -o result.s
+test ! -e result.s
 expect_error 20030000 "$compiler" -s ok.63 -o missing/out.s
 printf 'invalid assembly' >broken.s
 expect_error 70010000 "$compiler" broken.s
@@ -53,6 +65,24 @@ source_error 300150010 500200990x200
 source_error 30020107 0102000
 source_error 30010109 01020026
 source_error 306350073 "500200990$(printf '%064d' 0)200"
+source_error 306450010 5002009909223372036854775808200
+source_error 306450010 "500200990$(printf '%063d' 0 | tr 0 9)200"
+source_error 39019011 '901200 unclosed'
+source_error 39019017 '000200901200'
+for op in 500 510 511; do
+    source_error "3001${op}10" "${op}200990200"
+done
+for op in 510 511; do
+    source_error "5256${op}10" "${op}200990256200"
+done
+for op in 700 701 702; do
+    source_error "3990${op}7" "${op}20011200000200"
+    for address in 1 999; do
+        printf '%s' "${op}200990${address}200000200" >jump.63
+        expect_error "4700${op}1" "$compiler" -s jump.63
+        expect_error "4700${op}1" "$compiler" jump.63
+    done
+done
 source_error 40001231 123200
 source_error 48008001 800200
 source_error 320050013 '900200 x
@@ -63,5 +93,10 @@ runtime_error 50025011 501200
 runtime_error 500260014 5002009901200600200
 runtime_error 660360327 50020099012005002009900200603200
 runtime_error 660460427 50020099012005002009900200604200
+
+printf "101200020200" > read.63
+"$compiler" read.63 >/dev/null
+expect_error 61011011 ./63.out </dev/null
+printf "abc" | expect_error 61011011 ./63.out
 
 echo "All numeric diagnostic tests passed!"

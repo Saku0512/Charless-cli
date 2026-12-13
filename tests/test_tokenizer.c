@@ -23,7 +23,7 @@ void expect_crash(void (*test_function)(), const char *test_name) {
 
   if (pid == 0) { // Child process
     // Suppress stderr from the child to keep test output clean
-    freopen("/dev/null", "w", stderr);
+    if (!freopen("/dev/null", "w", stderr)) _exit(2);
     test_function();
     exit(0); // Should not be reached if crash occurs
   } else {   // Parent process

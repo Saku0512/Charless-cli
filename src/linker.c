@@ -6,10 +6,7 @@
 #include "diagnostic.h"
 #include "linker.h"
 
-static const char default_output[] = "63.out";
-
-void link_assembly(char *input_filename, char *output_filename) {
-    const char *output = output_filename ? output_filename : default_output;
+void link_assembly(const char *input_filename, const char *output) {
     if (access(input_filename, R_OK) != 0) fail(ERR_OPEN_INPUT);
 
     // Keep external tool messages out of the numeric diagnostic stream.
@@ -30,16 +27,4 @@ void link_assembly(char *input_filename, char *output_filename) {
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail(ERR_LINK);
     printf("Linking successful. Executable created: %s\n", output);
-}
-
-void assemble_and_link(char *asm_filename, char *final_output_name, int output_asm) {
-    if (output_asm) {
-        if (final_output_name && rename(asm_filename, final_output_name) != 0)
-            fail(ERR_RENAME);
-        printf("Compilation successful. Assembly code written to %s\n",
-               final_output_name ? final_output_name : asm_filename);
-        return;
-    }
-    link_assembly(asm_filename, final_output_name);
-    remove(asm_filename);
 }

@@ -21,8 +21,7 @@ void opecode_01(FILE *out_file){
 
         fprintf(out_file, "    mov rsi, %ld\n", val);
         fprintf(out_file, "    lea rdi, char_format[rip]\n");
-        fprintf(out_file, "    mov al, 0\n");
-        fprintf(out_file, "    call printf\n");
+        fprintf(out_file, "    call .Lprintf\n");
     }
 
     require_separator();

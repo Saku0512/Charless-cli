@@ -8,8 +8,7 @@
 
 void opecode_53(FILE *out_file) {
     require_separator();
-    require_number_prefix();
-    long var_id = get_number_literal();
+    long var_id = get_variable_id();
     fprintf(out_file, "    # STORE %ld\n", var_id);
     fprintf(out_file, "    pop rax\n");
     fprintf(out_file, "    lea rbx, memory[rip]\n");
