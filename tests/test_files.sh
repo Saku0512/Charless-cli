@@ -7,7 +7,7 @@ cd "$work"
 ln -s "$root/63" ./63
 
 # The C runner creates fixed names. Run it entirely outside the source tree.
-"$root/tests/test_codegen_runner"
+"$root/tests/test_codegen_runner" --isolated
 
 mkdir tmp
 export TMPDIR="$PWD/tmp"

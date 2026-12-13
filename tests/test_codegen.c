@@ -25,7 +25,11 @@ char* read_output_file(const char* filename) {
     fseek(f, 0, SEEK_SET);
     char *buffer = malloc(len + 1);
     if (buffer) {
-        fread(buffer, 1, len, f);
+        if (fread(buffer, 1, len, f) != (size_t)len) {
+            free(buffer);
+            fclose(f);
+            return NULL;
+        }
         buffer[len] = '\0';
     }
     fclose(f);
@@ -74,7 +78,12 @@ void run_test(const char* test_name, const char* cless_code, const char* expecte
     printf("✅ Test %s PASSED\n\n", test_name);
 }
 
-int main() {
+int main(int argc, char **argv) {
+    // The wrapper creates a private directory before any fixed names are used.
+    if (argc != 2 || strcmp(argv[1], "--isolated") != 0) {
+        fprintf(stderr, "Run sh tests/test_files.sh from the repository root.\n");
+        return 1;
+    }
     printf("===== Running Codegen E2E Tests (v3) =====\n");
 
     // 10 != 20 -> EQN(801) が 1 -> JZ(701) はジャンプせず "A" を出力して HALT へジャンプ
