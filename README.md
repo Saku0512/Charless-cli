@@ -2,16 +2,40 @@
 
 Charless は数字でプログラムを書くスタック型言語です。ソースファイルの拡張子は `.63`、コンパイラのコマンドは `63` です。`63` は小文字の `c` の ASCII コード `0x63` に由来します。
 
-## 命令とエラーコードの桁数
+Windows x64 ではコンパイラも生成したプログラムもネイティブで動作します。WSL、GCC、winget は不要です。Linux x86-64 にも対応しています。
 
-| 桁数 | 用途 | 例 |
-| --- | --- | --- |
-| **3桁固定** | ソースコードに書く命令・予約語 | `500`（PUSH）、`200`（区切り）、`990`（数値の開始） |
-| **4桁固定** | コンパイル時や実行時に出力するエラーコード | `3200`（区切り不足）、`6603`（ゼロ除算） |
+[Windows へのインストール](#windows-x64) · [Linux へのインストール](#linux-x86-64) · [Hello, World!](#hello-world) · [言語仕様](command-set.md) · [エラーコード](docs/errors.md)
 
-エラーコードはエラーの種類を識別する番号で、命令として実行できません。数値や文字列のデータは可変長です。例えば `5002009906603200020200` は数値 `6603` をスタックに積んで表示します。
+## インストール
 
-[言語仕様と命令セット](command-set.md) · [エラーコード一覧](docs/errors.md)
+### Windows x64
+
+1. [GitHub Releases](https://github.com/Saku0512/Charless-cli/releases) の **Assets** から `Charless-Setup.exe` をダウンロードします。
+2. ダブルクリックしてセットアップを完了します。管理者権限は不要です。
+3. ターミナルを開き直して、[Hello, World!](#hello-world) の例を実行します。
+
+セットアップは `%LOCALAPPDATA%\Programs\Charless` に `63.exe` とアセンブラを配置し、ユーザーの `PATH` に追加します。更新には新しいセットアップを実行します。削除は Windows の「インストールされているアプリ」から行えます。
+
+**初回リリース前や開発版を使う場合**は、GitHub にログインし、[Native builds](https://github.com/Saku0512/Charless-cli/actions/workflows/native.yml) の成功した実行を開きます。**Artifacts** の `Charless-Setup` をダウンロードし、ZIP を展開してからセットアップを実行してください。
+
+#### コマンドプロンプトからインストールする
+
+最新リリースにセットアップと SHA-256 ファイルがある場合、以下のコマンドで `install.bat` が両方を取得し、ハッシュを照合してからサイレントインストールします。ダウンロード済みのセットアップは `Charless-Setup.exe /S` で実行できます。
+
+```bat
+curl.exe -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/install.bat -o install.bat && call install.bat
+```
+
+### Linux x86-64
+
+curl、tar、make、GCC と標準の開発用ヘッダーが必要です。GCC はインストール後もリンクに使います。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+既定のインストール先は `~/.local/bin/63` です。再実行で更新できます。シェルの設定ファイルは変更しません。保存したスクリプトを実行する場合は `CHARLESS_PREFIX` で配置先の親ディレクトリ、`CHARLESS_REF` で取得元のタグまたはコミットを指定できます。
 
 ## Hello, World!
 
@@ -21,7 +45,20 @@ Charless は数字でプログラムを書くスタック型言語です。ソ�
 01020027231013108310831112442322873111311431083100233200
 ```
 
-コンパイラのコマンドは `63` です。リポジトリ直下で `make` した場合は `./63 hello.63` でコンパイルできます。
+### Windows
+
+新しく開いた PowerShell で実行します。数字だけのコマンド名は数値と解釈されるため、実行ファイル名を指定します。
+
+```powershell
+& '63.exe' hello.63
+.\63.out.exe
+```
+
+コマンドプロンプトでは `63 hello.63` でコンパイルできます。既定の出力は `63.out.exe` です。`63.exe hello.63 -o hello.exe` で出力名を変更できます。生成したプログラムは Windows x64 上で単体で実行できます。
+
+### Linux
+
+リポジトリ直下で `make` した場合は `./63 hello.63` でコンパイルできます。
 
 ```console
 $ 63 hello.63
@@ -31,17 +68,55 @@ Hello, World!
 
 出力ファイル名は既定で `63.out` です。`63 hello.63 -o hello` のように指定すると、`./hello` で実行できます。
 
-### アセンブリの出力とリンク
+## アセンブリの出力とリンク
+
+Linux は GNU アセンブラ用、Windows は FASM 用のコードを出力します。`.s` は生成した OS と同じ環境で使ってください。Windows のコマンド例は `63.exe -s hello.63` と `63.exe hello.s -o hello.exe` です。
 
 `63 -s hello.63` は作業ディレクトリの `hello.s` にアセンブリを保存します。同名のファイルを残したい場合は `63 -s hello.63 -o other.s` で別名を指定してください。通常のコンパイルでは中間ファイルを一時領域に作成します。
 
 `63 hello.s -o hello` はアセンブリをリンクします。`.s` 入力には `-s` を指定できません。いずれの形式でも入力と同じファイルを出力先に指定するとエラーになります。
+
+## 命令とエラーコードの桁数
+
+| 桁数 | 用途 | 例 |
+| --- | --- | --- |
+| **3桁固定** | ソースコードに書く命令・予約語 | `500`（PUSH）、`200`（区切り）、`990`（数値の開始） |
+| **4桁固定** | コンパイル時や実行時に出力するエラーコード | `3200`（区切り不足）、`6603`（ゼロ除算） |
+
+エラーコードはエラーの種類を識別する番号で、命令として実行できません。数値や文字列のデータは可変長です。例えば `5002009906603200020200` は数値 `6603` をスタックに積んで表示します。
 
 ## エラーの読み方
 
 エラー出力は、先頭4桁のエラーコード、続く3桁の命令番号、残りの位置情報を区切りなしでつないだ数字列です。位置はファイルの先頭を1バイト目として数えます。
 
 例えば `5009901200` をコンパイルすると `32005004` が返ります。`3200` は区切り不足、`500` は対象の命令、`4` は検出位置です。4バイト目の手前に `200` を挿入し、`5002009901200` に直します。
+
+## Windows 用セットアップの作成と配布
+
+### 手元で作成する
+
+Ubuntu x86-64 で初回のみビルド用のツールをインストールします。
+
+```sh
+sudo apt-get install make gcc-mingw-w64-x86-64 fasm libc6-i386 nsis curl unzip
+```
+
+リポジトリ直下で次のコマンドを実行します。
+
+```sh
+make windows-setup
+```
+
+[NSIS](https://nsis.sourceforge.io/) が [windows/setup.nsi](windows/setup.nsi) を使って GUI インストーラーを作成します。生成物は `dist/Charless-Setup.exe` と `dist/Charless-Setup.exe.sha256` です。ビルド時に [FASM](https://github.com/tgrysztar/fasm) のソースを取得し、固定した SHA-256 と照合します。ライセンスは `FASM-LICENSE.txt` として同梱します。
+
+### GitHub Actions で配布する
+
+[Native builds](.github/workflows/native.yml) は Linux のテスト後に同じ `make windows-setup` を実行します。Windows ランナーでチェックサムを検証し、インストール、再インストール、コンパイル、生成したプログラムの実行、アンインストールをテストします。
+
+- **PR、main への push、手動実行**では、Actions の成果物 `Charless-Setup` から ZIP を取得できます。
+- **`v` で始まるタグの push** では、テストに合格した `Charless-Setup.exe` と `Charless-Setup.exe.sha256` を GitHub Releases に添付します。新規リリースは両方を添付してから公開します。既存のリリースでは同名のファイルを上書きしません。アップロード後に両方を再取得して、テストに使ったファイルとの一致を確認します。
+
+Windows 版セットアップは未署名です。SHA-256 ファイルはダウンロードした内容の照合に使えます。
 
 ## Debianパッケージの署名確認
 

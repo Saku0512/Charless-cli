@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out="$PWD/dist"
+mkdir -p "$out"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Build the Windows console assembler from a pinned, verified source archive.
+rev=225ce90e81e69877ab42505f7713e3d3fd531d42
+hash=0a3c2f1fc79f011341a11ec276e843d15050f3f86983d4ce7a7538991c629da8
+curl -fsSL --retry 3 "https://codeload.github.com/tgrysztar/fasm/zip/$rev" -o "$tmp/source.zip"
+echo "$hash  $tmp/source.zip" | sha256sum --check
+unzip -q "$tmp/source.zip" -d "$tmp"
+cp "$tmp/fasm-$rev/LICENSE.TXT" "$out/FASM-LICENSE.txt"
+(
+    cd "$tmp/fasm-$rev/SOURCE"
+    # The upstream Windows sources use case-insensitive include names.
+    for file in *.INC WIN32/*.INC; do
+        name=$(basename "$file")
+        ln -s "$name" "$(dirname "$file")/$(echo "$name" | tr A-Z a-z)"
+    done
+    cd WIN32
+    "${FASM:-fasm}" FASM.ASM "$out/fasm.exe"
+)
+cc=${WINCC:-x86_64-w64-mingw32-gcc}
+flags=(-std=c11 -Wall -Wextra -municode -Os -s -static -Wl,--no-insert-timestamp)
+"$cc" "${flags[@]}" -DCHARLESS_PE64 -D__USE_MINGW_ANSI_STDIO=1 \
+    -o "$out/63.exe" windows/compiler.c src/{tokenizer,vm,utils}.c \
+    src/codegen/*.c src/codegen/opecodes/*/*.c
+"$cc" "${flags[@]}" -o "$out/path.exe" windows/path.c -ladvapi32 -luser32
+makensis -V2 -INPUTCHARSET UTF8 windows/setup.nsi
+(cd "$out" && sha256sum Charless-Setup.exe > Charless-Setup.exe.sha256)

@@ -2,7 +2,14 @@
 #include "../tokenizer.h"
 #include "../vm.h"
 
+#ifdef CHARLESS_PE64
+#include "../../windows/pe64.h"
+#endif
+
 void asm_header(FILE *out) {
+#ifdef CHARLESS_PE64
+    pe_header(out);
+#else
     fprintf(out, ".intel_syntax noprefix\n.globl main\n.data\n"
                  "memory: .zero %d\n", MEMORY_SIZE * 8);
     fputs("input_buffer: .zero 1024\n"
@@ -29,6 +36,7 @@ void asm_header(FILE *out) {
                      "    ret\n", calls[i], calls[i]);
     }
 
+#endif
     // 100 and 102 use the same length-prefixed byte format. Advance rsi
     // past one complete byte; keep edx/ecx/r8 available for .Lerror.
     fputs(".Lread_byte:\n"
@@ -52,21 +60,51 @@ void asm_header(FILE *out) {
           "    jnz .Lread_digit\n"
           "    cmp eax, 255\n"
           "    ja .Lerror\n"
-          "    ret\n"
-          "main:\n"
+          "    ret\n", out);
+#ifdef CHARLESS_PE64
+    fputs(".Lstart:\n", out);
+#else
+    fputs("main:\n"
           "    push rbp\n"
           "    mov rbp, rsp\n\n", out);
+#endif
 }
 
 void emit_input(FILE *out, int opcode) {
-    fprintf(out, "    lea rdi, input_format_%s[rip]\n"
-                 "    lea rsi, input_buffer[rip]\n"
+    fprintf(out, "    lea rdi, [rip + input_format_%s]\n"
+                 "    lea rsi, [rip + input_buffer]\n"
                  "    call .Lscanf\n"
                  "    mov edx, %d\n"
                  "    mov ecx, %d\n"
                  "    mov r8, %zu\n"
                  "    cmp eax, 1\n"
                  "    jne .Lerror\n"
-                 "    lea rsi, input_buffer[rip]\n",
+                 "    lea rsi, [rip + input_buffer]\n",
             opcode == 101 ? "num" : "str", ERR_INPUT, opcode, opcode_position());
+}
+
+void asm_footer(FILE *out_file) {
+#ifdef CHARLESS_PE64
+    pe_footer(out_file);
+#else
+    fputs(".Lhalt:\n", out_file);
+    fprintf(out_file, "    # Implicit HALT\n");
+    fprintf(out_file, "    mov rax, 0\n");
+    fprintf(out_file, "    mov rsp, rbp\n");
+    fprintf(out_file, "    pop rbp\n");
+    fprintf(out_file, "    ret\n");
+
+    // Restore stack alignment before calling libc, even with operands left.
+    fputs(".Lerror:\n"
+          "    mov rsp, rbp\n"
+          "    mov edi, 2\n"
+          "    lea rsi, [rip + .Lerror_format]\n"
+          "    xor eax, eax\n"
+          "    call dprintf@PLT\n"
+          "    mov eax, 1\n"
+          "    pop rbp\n"
+          "    ret\n"
+          ".section .rodata\n"
+          ".Lerror_format: .asciz \"%04d%03d%zu\\n\"\n", out_file);
+#endif
 }

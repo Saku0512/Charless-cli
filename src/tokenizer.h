@@ -14,7 +14,7 @@ _Noreturn void syntax_error(enum ErrorCode code);
 void require_separator(void);
 void require_number_prefix(void);
 int consume_separator(void);
-long get_number_literal(void);
+long long get_number_literal(void);
 long get_variable_id(void);
 long get_opcode();
 

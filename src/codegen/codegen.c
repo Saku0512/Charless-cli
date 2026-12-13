@@ -161,7 +161,8 @@ void generate_code(FILE *out_file, char *code) {
             case 702: {
                 require_separator();
                 require_number_prefix();
-                long address = get_number_literal();
+                long long address = get_number_literal();
+                if ((unsigned long long)address > length) fail_at(ERR_JUMP_TARGET, opcode, opcode_position());
                 if (count == capacity) {
                     capacity = capacity ? capacity * 2 : 8;
                     jumps = realloc(jumps, capacity * sizeof(*jumps));
@@ -206,24 +207,5 @@ void generate_code(FILE *out_file, char *code) {
     free(jumps);
     free(boundary);
 
-    // --- Assembly Footer ---
-    fprintf(out_file, "    # Implicit HALT\n");
-    fprintf(out_file, "    mov rax, 0\n");
-    fprintf(out_file, "    mov rsp, rbp\n");
-    fprintf(out_file, "    pop rbp\n");
-    fprintf(out_file, "    ret\n");
-    
-    // Restore stack alignment before calling libc, even with operands left.
-    fputs(".Lerror:\n"
-          "    mov rsp, rbp\n"
-          "    mov edi, 2\n"
-          "    lea rsi, .Lerror_format[rip]\n"
-          "    xor eax, eax\n"
-          "    call dprintf@PLT\n"
-          "    mov eax, 1\n"
-          "    pop rbp\n"
-          "    ret\n"
-          ".section .rodata\n"
-          ".Lerror_format: .asciz \"%04d%03d%zu\\n\"\n", out_file);
-
+    asm_footer(out_file);
 }

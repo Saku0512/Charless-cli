@@ -9,8 +9,8 @@
 void opecode_51(FILE *out_file){
     require_separator();
     require_number_prefix();
-    long val = get_number_literal();
-    fprintf(out_file, "    # PUSH %ld\n", val);
-    fprintf(out_file, "    mov rax, %ld\n", val);
+    long long val = get_number_literal();
+    fprintf(out_file, "    ; # PUSH %lld\n", val);
+    fprintf(out_file, "    mov rax, %lld\n", val);
     fprintf(out_file, "    push rax\n");
 }

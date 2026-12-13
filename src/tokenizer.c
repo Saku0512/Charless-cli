@@ -46,7 +46,7 @@ int consume_separator() {
 
 // '990' の後の数値リテラルを読み込む (v3)
 // (仕様 4. に基づく)
-long get_number_literal(void) {
+long long get_number_literal(void) {
     size_t start = position();
     char buffer[64]; // 数値を一時的に格納
     int i = 0;
@@ -69,7 +69,7 @@ long get_number_literal(void) {
     require_separator();
 
     errno = 0;
-    long value = strtol(buffer, NULL, 10);
+    long long value = strtoll(buffer, NULL, 10);
     if (errno == ERANGE) fail_at(ERR_LITERAL_RANGE, current_opcode, start);
     return value;
 }
@@ -77,7 +77,7 @@ long get_number_literal(void) {
 long get_variable_id(void) {
     require_number_prefix();
     size_t start = position();
-    long id = get_number_literal();
+    long long id = get_number_literal();
     if (id >= MEMORY_SIZE) fail_at(ERR_VARIABLE_ID, current_opcode, start);
     return id;
 }
