@@ -44,30 +44,31 @@ int consume_separator() {
     return 0;
 }
 
-// '990' の後の数値リテラルを読み込む (v3)
-// (仕様 4. に基づく)
-long long get_number_literal(void) {
-    size_t start = position();
-    char buffer[64]; // 数値を一時的に格納
-    int i = 0;
-
-    // '200' が来るまで数字を読み込む
-    while (*ip != '\0' && strncmp(ip, "200", 3) != 0) {
-        if (!isdigit((unsigned char)*ip)) {
-            syntax_error(ERR_DIGIT);
-        }
-        if (i >= 63) {
-            syntax_error(ERR_LITERAL_LENGTH);
-        }
-        buffer[i++] = *ip;
-        ip++;
+// The upper bound applies only to indexes, never to PUSH operands.
+static const char *scan_digits(size_t *length, size_t limit) {
+    const char *start = ip;
+    while (*ip && strncmp(ip, "200", 3) != 0) {
+        if (*ip < '0' || *ip > '9') syntax_error(ERR_DIGIT);
+        if (limit && (size_t)(ip - start) >= limit) syntax_error(ERR_LITERAL_LENGTH);
+        ++ip;
     }
-    if (i == 0) syntax_error(ERR_DIGIT);
-    buffer[i] = '\0';
-
-    // 末尾の '200' を消費する
+    *length = (size_t)(ip - start);
+    if (!*length) syntax_error(ERR_DIGIT);
     require_separator();
+    return start;
+}
 
+const char *get_digits(size_t *length) {
+    return scan_digits(length, 0);
+}
+
+// Only variable IDs and jump offsets are bounded machine indexes.
+long long get_number_literal(void) {
+    size_t start = position(), len;
+    char buffer[64];
+    const char *digits = scan_digits(&len, sizeof(buffer) - 1);
+    memcpy(buffer, digits, len);
+    buffer[len] = 0;
     errno = 0;
     long long value = strtoll(buffer, NULL, 10);
     if (errno == ERANGE) fail_at(ERR_LITERAL_RANGE, current_opcode, start);

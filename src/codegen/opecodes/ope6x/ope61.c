@@ -1,16 +1,8 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-#include "../../../tokenizer.h"
 #include "ope61.h"
+#include "../../asm_header.h"
+#include "../../../tokenizer.h"
 
-void opecode_61(FILE *out_file) {
+void opecode_61(FILE *out) {
     require_separator();
-    fprintf(out_file, "    ; # ADD\n");
-    // pop right into rbx, pop left into rax, compute rax = rax + rbx
-    fprintf(out_file, "    pop rbx\n");
-    fprintf(out_file, "    pop rax\n");
-    fprintf(out_file, "    add rax, rbx\n");
-    fprintf(out_file, "    push rax\n");
+    emit_integer(out, 600);
 }

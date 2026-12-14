@@ -82,6 +82,16 @@ void test_get_number_literal() {
   printf("OK\n");
 }
 
+void test_wide_value() {
+  size_t len;
+  char source[104];
+  memset(source, '9', 100);
+  strcpy(source + 100, "200");
+  setup_ip(source);
+  assert(get_digits(&len) == source);
+  assert(len == 100 && *ip == 0);
+}
+
 void test_consume_separator() {
   printf("Running test: test_consume_separator... ");
   setup_ip("200010");
@@ -110,8 +120,8 @@ void crash_test_legacy_2digit_opcode() {
   get_opcode();      // exit(1) されることを期待
 }
 
-void crash_test_number_literal_too_long() {
-  // 64桁の数値リテラル（バッファ上限63桁超過）
+void crash_test_index_literal_too_long() {
+  // 64桁のインデックス（バッファ上限63桁超過）
   setup_ip(
       "9901111111111111111111111111111111111111111111111111111111111111111200");
   get_number_literal(); // exit(1) されることを期待
@@ -126,6 +136,7 @@ int main() {
   test_get_opcode_with_single_line_comment();
   test_get_opcode_with_multi_line_comment();
   test_get_number_literal();
+  test_wide_value();
   test_consume_separator();
 
   // 異常系（クラッシュ確認）
@@ -135,8 +146,8 @@ int main() {
                "test_get_opcode_with_invalid_multiline_comment");
   expect_crash(crash_test_legacy_2digit_opcode,
                "test_legacy_2digit_opcode");
-  expect_crash(crash_test_number_literal_too_long,
-               "test_number_literal_too_long");
+  expect_crash(crash_test_index_literal_too_long,
+               "test_index_literal_too_long");
 
   printf("\nAll tokenizer tests passed!\n");
   return 0;

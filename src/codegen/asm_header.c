@@ -6,17 +6,68 @@
 #include "../../windows/pe64.h"
 #endif
 
+// Assemble the same self-contained numeric runtime into .s and native builds.
+// runtime/build.sh links runtime/integer.c for the target's CRT calling convention.
+static void integer_runtime(FILE *out) {
+    static const unsigned char code[] = {
+#ifdef CHARLESS_PE64
+#include "win_integer.inc"
+#else
+#include "integer.inc"
+#endif
+    };
+#ifdef CHARLESS_PE64
+    const char *directive = "db";
+#else
+    const char *directive = ".byte";
+#endif
+    fputs(".Linteger:\n"
+          "    push rbp\n"
+          "    mov rbp, rsp\n"
+          "    and rsp, -16\n"
+          "    call .Linteger_impl\n"
+          "    leave\n"
+          "    ret\n"
+          ".Linteger_impl:\n", out);
+    for (size_t i = 0; i < sizeof code; ++i) {
+        if (i % 16 == 0) fprintf(out, "    %s ", directive);
+        fprintf(out, "%u%c", (unsigned)code[i],
+                (i % 16 == 15 || i + 1 == sizeof code) ? '\n' : ',');
+    }
+}
+
+// rcx carries an optional literal, variable address or input word. The helper
+// writes its result into the appropriate stack slot before we adjust rsp.
+void emit_integer(FILE *out, int opcode) {
+    switch (opcode) {
+        case 100: case 101: case 102: case 500: case 511:
+            fputs("    push 0\n", out);
+            break;
+    }
+    fprintf(out, "    lea rdi, [rip + numeric_api]\n"
+                 "    mov esi, %d\n"
+                 "    mov rdx, rsp\n"
+                 "    call .Linteger\n"
+                 "    mov edx, eax\n"
+                 "    mov ecx, %d\n"
+                 "    mov r8, %zu\n"
+                 "    test eax, eax\n"
+                 "    jnz .Lerror\n", opcode, opcode, opcode_position());
+    if (opcode == 20 || opcode == 501 || opcode == 510 ||
+        (opcode >= 600 && opcode <= 604) || (opcode >= 801 && opcode <= 805))
+        fputs("    add rsp, 8\n", out);
+}
+
 void asm_header(FILE *out) {
 #ifdef CHARLESS_PE64
     pe_header(out);
 #else
     fprintf(out, ".intel_syntax noprefix\n.globl main\n.data\n"
                  "memory: .zero %d\n", MEMORY_SIZE * 8);
-    fputs("input_buffer: .zero 1024\n"
+    fputs("numeric_api: .quad calloc, free, getchar, putchar\n"
+          "input_buffer: .zero 1024\n"
           "string_build_buffer: .zero 1024\n"
-          "output_format: .asciz \"%ld\\n\"\n"
           "char_format: .asciz \"%c\"\n"
-          "input_format_num: .asciz \"%ld\"\n"
           "input_format_str: .asciz \"%1023s\"\n"
           "string_output_format: .asciz \"%s\\n\"\n"
           "newline: .asciz \"\\n\"\n"
@@ -37,6 +88,7 @@ void asm_header(FILE *out) {
     }
 
 #endif
+    integer_runtime(out);
     // 100 and 102 use the same length-prefixed byte format. Advance rsi
     // past one complete byte; keep edx/ecx/r8 available for .Lerror.
     fputs(".Lread_byte:\n"
@@ -71,7 +123,7 @@ void asm_header(FILE *out) {
 }
 
 void emit_input(FILE *out, int opcode) {
-    fprintf(out, "    lea rdi, [rip + input_format_%s]\n"
+    fprintf(out, "    lea rdi, [rip + input_format_str]\n"
                  "    lea rsi, [rip + input_buffer]\n"
                  "    call .Lscanf\n"
                  "    mov edx, %d\n"
@@ -80,7 +132,7 @@ void emit_input(FILE *out, int opcode) {
                  "    cmp eax, 1\n"
                  "    jne .Lerror\n"
                  "    lea rsi, [rip + input_buffer]\n",
-            opcode == 101 ? "num" : "str", ERR_INPUT, opcode, opcode_position());
+            ERR_INPUT, opcode, opcode_position());
 }
 
 void asm_footer(FILE *out_file) {

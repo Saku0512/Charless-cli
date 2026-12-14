@@ -1,0 +1,2 @@
+# Absolute jump targets refer to byte offsets, including line endings.
+*.63 text eol=lf

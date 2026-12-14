@@ -4,6 +4,5 @@
 
 void opecode_12(FILE *out) {
     require_separator();
-    emit_input(out, 101);
-    fputs("    push qword ptr [rsi]\n", out);
+    emit_integer(out, 101);
 }

@@ -1,16 +1,8 @@
-#include <stdio.h>
-#include <stdlib.h>
-
-#include "../../../tokenizer.h"
 #include "ope65.h"
+#include "../../asm_header.h"
+#include "../../../tokenizer.h"
 
-void opecode_65(FILE *out_file) {
+void opecode_65(FILE *out) {
     require_separator();
-    fprintf(out_file, "    ; # MOD\n");
-    // pop divisor into rbx, pop dividend into rax, perform idiv -> remainder in rdx
-    fprintf(out_file, "    pop rbx\n");
-    fprintf(out_file, "    pop rax\n");
-    fprintf(out_file, "    cqo\n");
-    fprintf(out_file, "    idiv rbx\n");
-    fprintf(out_file, "    push rdx\n");
+    emit_integer(out, 604);
 }

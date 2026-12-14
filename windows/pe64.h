@@ -18,6 +18,8 @@ static void pe_header(FILE *out) {
           "crt_sprintf dq rva n_sprintf\n"
           "crt_write dq rva n_write\n"
           "crt_exit dq rva n_exit\n"
+          "numeric_api:\n"
+          "dq rva n_calloc,rva n_free,rva n_getchar,rva n_putchar\n"
           "dq 0\n"
           "crt_name db 'msvcrt.dll',0\n"
           "align 2\n"
@@ -30,6 +32,10 @@ static void pe_header(FILE *out) {
           "n_write dw 0\n db '_write',0\n"
           "align 2\n"
           "n_exit dw 0\n db 'exit',0\n"
+          "align 2\nn_calloc dw 0\n db 'calloc',0\n"
+          "align 2\nn_free dw 0\n db 'free',0\n"
+          "align 2\nn_getchar dw 0\n db 'getchar',0\n"
+          "align 2\nn_putchar dw 0\n db 'putchar',0\n"
           "section '.data' data readable writeable\n", out);
     fprintf(out, "memory rb %d\n", MEMORY_SIZE * 8);
     fputs("input_buffer rb 1024\n"
@@ -37,8 +43,6 @@ static void pe_header(FILE *out) {
           "error_buffer rb 64\n"
           "error_format_ptr dq error_format\n"
           "error_format db '%04d%03d%I64u',10,0\n"
-          "output_format db '%I64d',10,0\n"
-          "input_format_num db '%I64d',0\n"
           "input_format_str db '%1023s',0\n"
           "string_output_format db '%s',10,0\n"
           "char_format db '%c',0\n"
