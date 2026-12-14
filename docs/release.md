@@ -2,6 +2,28 @@
 
 正式版・RC 版ともに Windows 用セットアップは未署名です。署名サービスへの接続や証明書の登録は不要です。配布ページに未署名であることと [Code signing policy](code-signing.md) へのリンクを記載します。
 
+## 手元でビルドする
+
+Ubuntu x86-64 で、初回のみ次のツールをインストールします。
+
+```sh
+sudo apt-get install make gcc binutils gcc-mingw-w64-x86-64 fasm libc6-i386 nsis curl unzip
+```
+
+リポジトリ直下で実行します。`make test` は Linux 版をビルドしてテストします。
+
+```sh
+make test
+make windows-setup
+```
+
+[ビルドスクリプト](../windows/build.sh) は [FASM](https://github.com/tgrysztar/fasm) のソースを取得し、固定した SHA-256 と照合してから Windows 用アセンブラをビルドします。[NSIS](https://nsis.sourceforge.io/) が [setup.nsi](../windows/setup.nsi) を使い、次の 2 ファイルを作成します。
+
+- `dist/Charless-Setup.exe` — コンパイラ、アセンブラ、各ライセンスを含むインストーラー
+- `dist/Charless-Setup.exe.sha256` — セットアップの SHA-256
+
+Windows でのインストールと削除は [インストール手順](install.md#windows-x64) を参照してください。
+
 ## 公開条件
 
 [Native builds](../.github/workflows/native.yml) は PR と手動実行では公開しません。公開方法は次のいずれかです。
