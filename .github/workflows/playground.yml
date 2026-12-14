@@ -1,0 +1,66 @@
+name: Charless Playground
+
+on:
+  pull_request:
+    paths:
+      - 'playground/**'
+      - 'runtime/**'
+      - 'src/**'
+      - '.github/workflows/playground.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'playground/**'
+      - 'runtime/**'
+      - 'src/**'
+      - '.github/workflows/playground.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  playground:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: playground
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: playground/package-lock.json
+      - name: Install Wasm toolchain
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/compiler" ziglang==0.14.1
+          echo "$RUNNER_TEMP/compiler/ziglang" >> "$GITHUB_PATH"
+      - run: npm ci
+      - run: npm run build
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npm test
+      - uses: actions/upload-pages-artifact@v4
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: playground/build
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: playground
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: pages
