@@ -1,5 +1,6 @@
 // Embedded in generated x86-64 programs. The assembler passes a table of CRT
 // functions so the same C implementation works with both ELF and PE imports.
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include "../src/diagnostic.h"
@@ -60,6 +61,8 @@ static uintptr_t low_word(const Integer *n) {
     for (size_t i = n->len; i; --i) word = word * 10 + n->digit[i - 1];
     return n->negative ? 0 - word : word;
 }
+
+#include "heap.h"
 
 static Integer *literal(const Services *io, const char *digits) {
     size_t len = 0;
@@ -227,7 +230,10 @@ int integer_op(const Services *io, int op, uintptr_t *top, uintptr_t arg) {
     Integer *b = (Integer *)top[0];
     Integer *n = NULL;
     switch (op) {
-        case 100: case 102: n = from_word(io, arg); break;
+        case 30: case 520: case 521: case 522: case 523: case 524:
+            return heap_op(io, (Heap *)arg, op, top);
+        case 100: n = from_word(io, arg); break;
+        case 102: n = from_word(io, 1); break; // virtual input buffer
         case 101: return read_integer(io, top);
         case 500: n = literal(io, (const char *)arg); break;
         case 510: {
@@ -243,7 +249,7 @@ int integer_op(const Services *io, int op, uintptr_t *top, uintptr_t arg) {
             for (size_t i = b->len; i; --i) io->write_char('0' + b->digit[i-1]);
             io->write_char('\n');
             break;
-        case 30: case 40: *top = low_word(b); break;
+        case 40: *top = low_word(b); break;
         case 701: case 702: *top = b->len != 0; break;
         case 501: break;
         case 600: case 601: case 602: case 603: case 604:
@@ -259,7 +265,7 @@ int integer_op(const Services *io, int op, uintptr_t *top, uintptr_t arg) {
         default: return ERR_UNKNOWN_OPCODE;
     }
     io->release(b);
-    if (op == 20 || op == 30 || op == 40 || op == 501 || op == 701 || op == 702)
+    if (op == 20 || op == 40 || op == 501 || op == 701 || op == 702)
         return 0;
     if (!n) return ERR_MEMORY;
     normalize(n);

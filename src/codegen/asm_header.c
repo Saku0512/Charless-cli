@@ -36,10 +36,13 @@ static void integer_runtime(FILE *out) {
     }
 }
 
-// rcx carries an optional literal, variable address or input word. The helper
+// rcx carries a literal, variable address, input word or heap state. The helper
 // writes its result into the appropriate stack slot before we adjust rsp.
 void emit_integer(FILE *out, int opcode) {
     switch (opcode) {
+        case 30: case 520: case 521: case 522: case 523: case 524:
+            fputs("    lea rcx, [rip + heap_state]\n", out);
+            break;
         case 100: case 101: case 102: case 500: case 511:
             fputs("    push 0\n", out);
             break;
@@ -53,7 +56,10 @@ void emit_integer(FILE *out, int opcode) {
                  "    mov r8, %zu\n"
                  "    test eax, eax\n"
                  "    jnz .Lerror\n", opcode, opcode, opcode_position());
-    if (opcode == 20 || opcode == 501 || opcode == 510 ||
+    if (opcode == 523)
+        fputs("    add rsp, 16\n", out);
+    else if (opcode == 20 || opcode == 30 || opcode == 501 || opcode == 510 ||
+        opcode == 521 || opcode == 522 ||
         (opcode >= 600 && opcode <= 604) || (opcode >= 801 && opcode <= 805))
         fputs("    add rsp, 8\n", out);
 }
@@ -66,10 +72,10 @@ void asm_header(FILE *out) {
                  "memory: .zero %d\n", MEMORY_SIZE * 8);
     fputs("numeric_api: .quad calloc, free, getchar, putchar\n"
           "input_buffer: .zero 1024\n"
+          "heap_state: .zero 16\n"
           "string_build_buffer: .zero 1024\n"
           "char_format: .asciz \"%c\"\n"
           "input_format_str: .asciz \"%1023s\"\n"
-          "string_output_format: .asciz \"%s\\n\"\n"
           "newline: .asciz \"\\n\"\n"
           ".text\n", out);
 
