@@ -12,13 +12,23 @@ if [[ ! -e $assets/Charless-Setup.exe && -z ${GITHUB_ACTIONS:-} ]]; then
     printf 'installer fixture' >"$assets/Charless-Setup.exe"
     (cd "$assets" && sha256sum Charless-Setup.exe >Charless-Setup.exe.sha256)
 fi
+version() {
+    GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$1" bash "$root/windows/version.sh"
+}
+[[ $(version v1.0.0) == 1.0.0.0 ]]
+[[ $(version v2.12.65535) == 2.12.65535.0 ]]
+[[ $(GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main bash windows/version.sh) == 0.0.0.0 ]]
+for invalid in v1.0 v1.0.0-rc1 v1.01.0 v1.0.65536 v65536.1.0; do
+    if version "$invalid" 2>/dev/null; then exit 1; fi
+done
 gh() {
     [[ $1 == release && $3 == v1.0.0 ]] || return 2
     echo "$2" >>calls
     case "$2" in
         view) [[ $scenario == existing ]] ;;
         create)
-            [[ "$*" == 'release create v1.0.0 --verify-tag --draft --generate-notes Charless-Setup.exe Charless-Setup.exe.sha256' ]] || return 2
+            [[ "${*:1:8}" == 'release create v1.0.0 --verify-tag --draft --generate-notes Charless-Setup.exe Charless-Setup.exe.sha256' ]] || return 2
+            [[ $9 == --notes && ${10} == *'[Code signing policy](https://github.com/Saku0512/Charless-cli/blob/v1.0.0/docs/code-signing.md)'* ]] || return 2
             [[ $scenario != upload-error ]] || return 1
             mkdir remote
             cp "$7" "$8" remote/

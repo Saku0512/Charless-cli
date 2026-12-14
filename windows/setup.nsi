@@ -3,6 +3,13 @@ Unicode true
 !include "x64.nsh"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Charless"
 Name "Charless"
+VIProductVersion "${CHARLESS_VERSION}"
+VIAddVersionKey "ProductName" "Charless"
+VIAddVersionKey "ProductVersion" "${CHARLESS_VERSION}"
+VIAddVersionKey "FileVersion" "${CHARLESS_VERSION}"
+VIAddVersionKey "FileDescription" "Charless Windows x64 Setup"
+VIAddVersionKey "OriginalFilename" "Charless-Setup.exe"
+VIAddVersionKey "LegalCopyright" "Copyright (c) 2025-2026 Saku0512"
 OutFile "..\dist\Charless-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Charless"
 RequestExecutionLevel user
@@ -28,10 +35,12 @@ FunctionEnd
 Section
   SetOutPath "$INSTDIR"
   File "..\dist\63.exe"
+  File /oname=LICENSE.txt "..\LICENSE"
   File "..\dist\fasm.exe"
   File "..\dist\FASM-LICENSE.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "${KEY}" "DisplayName" "Charless (63)"
+  WriteRegStr HKCU "${KEY}" "DisplayVersion" "${CHARLESS_VERSION}"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
   WriteRegDWORD HKCU "${KEY}" "NoModify" 1
@@ -66,6 +75,7 @@ Section "Uninstall"
     Abort
   files:
   Delete "$INSTDIR\63.exe"
+  Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\fasm.exe"
   Delete "$INSTDIR\FASM-LICENSE.txt"
   Delete "$INSTDIR\Uninstall.exe"

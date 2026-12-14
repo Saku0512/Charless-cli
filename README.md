@@ -4,7 +4,7 @@ Charless は数字でプログラムを書くスタック型言語です。ソ�
 
 Windows x64 ではコンパイラも生成したプログラムもネイティブで動作します。WSL、GCC、winget は不要です。Linux x86-64 にも対応しています。
 
-[Windows へのインストール](#windows-x64) · [Linux へのインストール](#linux-x86-64) · [Hello, World!](#hello-world) · [ヒープを使った配列](#ヒープを使った配列) · [言語仕様](command-set.md) · [エラーコード](docs/errors.md)
+[Windows へのインストール](#windows-x64) · [Linux へのインストール](#linux-x86-64) · [Hello, World!](#hello-world) · [ヒープを使った配列](#ヒープを使った配列) · [言語仕様](command-set.md) · [エラーコード](docs/errors.md) · [Code signing policy](docs/code-signing.md) · [MIT License](LICENSE)
 
 ## インストール
 
@@ -16,11 +16,11 @@ Windows x64 ではコンパイラも生成したプログラムもネイティ�
 
 セットアップは `%LOCALAPPDATA%\Programs\Charless` に `63.exe` とアセンブラを配置し、ユーザーの `PATH` に追加します。更新には新しいセットアップを実行します。削除は Windows の「インストールされているアプリ」から行えます。
 
-正式版はタイムスタンプ付きの Authenticode 署名を検証してから公開します。公開前に [Native builds](https://github.com/Saku0512/Charless-cli/actions/workflows/native.yml) の成果物を使う場合、`Charless-Setup` は未署名のテスト用です。署名検証まで完了した成果物は `Charless-Signed` です。
+SignPath Foundation への申請を準備しています。[Code signing policy](docs/code-signing.md) に署名の対象、担当者、プライバシー方針を記載しています。正式版はタイムスタンプ付きの Authenticode 署名を検証してから公開します。公開前に [Native builds](https://github.com/Saku0512/Charless-cli/actions/workflows/native.yml) の成果物を使う場合、`Charless-Setup` は未署名のテスト用です。署名検証まで完了した成果物は `Charless-Signed` です。
 
 #### コマンドプロンプトからインストールする
 
-最新リリースにセットアップと SHA-256 ファイルがある場合、以下のコマンドで `install.bat` が両方を取得し、有効な埋め込み署名、タイムスタンプ、ハッシュを確認してからサイレントインストールします。ダウンロード済みのセットアップは `Charless-Setup.exe /S` で実行できます。
+次のコマンドはユーザーの `PATH` にインストール先を追加します。最新リリースにセットアップと SHA-256 ファイルがある場合、以下のコマンドで `install.bat` が両方を取得し、有効な埋め込み署名、タイムスタンプ、ハッシュを確認してからサイレントインストールします。ダウンロード済みのセットアップは `Charless-Setup.exe /S` で実行できます。
 
 ```bat
 curl.exe -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/install.bat -o install.bat && call install.bat
@@ -36,6 +36,12 @@ export PATH="$HOME/.local/bin:$PATH"
 ```
 
 既定のインストール先は `~/.local/bin/63` です。再実行で更新できます。シェルの設定ファイルは変更しません。保存したスクリプトを実行する場合は `CHARLESS_PREFIX` で配置先の親ディレクトリ、`CHARLESS_REF` で取得元のタグまたはコミットを指定できます。
+
+削除する場合は `~/.local/bin/63` と `~/.local/share/licenses/Charless/LICENSE` を削除します。`CHARLESS_PREFIX` を指定した場合は `~/.local` をそのパスに読み替えてください。
+
+## ライセンス
+
+Charless は [MIT License](LICENSE) で提供します。Windows 版には `LICENSE.txt` を同梱します。同梱の flat assembler には[上流のライセンス](https://github.com/tgrysztar/fasm/blob/225ce90e81e69877ab42505f7713e3d3fd531d42/LICENSE.TXT)が適用され、インストール先の `FASM-LICENSE.txt` で確認できます。
 
 ## Hello, World!
 
