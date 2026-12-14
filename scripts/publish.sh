@@ -20,5 +20,5 @@ verify_assets() {
     cmp "$sum" "$1/$sum"
 }
 verify_assets draft
-gh release edit "$tag" --draft=false --verify-tag
+gh release edit "$tag" --draft=false --tag "$tag" --verify-tag
 verify_assets published

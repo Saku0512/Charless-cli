@@ -24,3 +24,23 @@ try {
     Remove-Item -LiteralPath $copy -Force
     Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
 }
+
+# Exercise the successful path using an existing trusted, timestamped file.
+# Never upload the fixture or use its publisher for the production job.
+Copy-Item -LiteralPath "$PSHOME\pwsh.exe" -Destination $copy
+try {
+    $publisher = (Get-AuthenticodeSignature -LiteralPath $copy).SignerCertificate.Subject
+    try {
+        & "$PSScriptRoot\..\windows\verify-release.ps1" -Installer $copy -Publisher 'CN=Wrong publisher'
+        throw 'A mismatched publisher was accepted'
+    } catch {
+        if ($_.Exception.Message -ne 'Unexpected Windows publisher') { throw }
+    }
+    & "$PSScriptRoot\..\windows\verify-release.ps1" -Installer $copy -Publisher $publisher
+    $digest = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant()
+    $expected = "$digest  test-signature.exe" + [char]10
+    if ([IO.File]::ReadAllText("$copy.sha256") -cne $expected) { throw 'Checksum mismatch' }
+} finally {
+    Remove-Item -LiteralPath $copy -Force
+    if (Test-Path -LiteralPath "$copy.sha256") { Remove-Item -LiteralPath "$copy.sha256" -Force }
+}

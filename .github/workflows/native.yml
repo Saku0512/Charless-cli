@@ -56,7 +56,7 @@ jobs:
           path: dist
       - run: ./tests/windows.ps1
         shell: pwsh
-      - name: Reject unsigned and self-signed installers
+      - name: Test Authenticode verification and checksum generation
         run: ./tests/test_signing.ps1
         shell: pwsh
 

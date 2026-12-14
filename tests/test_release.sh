@@ -32,7 +32,7 @@ gh() {
             if [[ $scenario == changed && $5 == published ]]; then echo bad >> "$5/$9"; fi
             ;;
         edit)
-            [[ "$*" == 'release edit v1.0.0 --draft=false --verify-tag' ]] || return 2
+            [[ "$*" == 'release edit v1.0.0 --draft=false --tag v1.0.0 --verify-tag' ]] || return 2
             test -d draft
             ;;
         *) return 2 ;;
