@@ -39,9 +39,11 @@
 static void emit_runtime_checks(FILE *out, int opcode) {
     int operands;
     switch (opcode) {
-        case 20: case 30: case 40: case 501: case 510: case 701: case 702:
+        case 20: case 30: case 40: case 501: case 510: case 520: case 521: case 524:
+        case 701: case 702:
             operands = 1;
             break;
+        case 522: case 523:
         case 600: case 601: case 602: case 603: case 604:
         case 801: case 802: case 803: case 804: case 805:
             operands = 2;
@@ -130,6 +132,11 @@ void generate_code(FILE *out_file, char *code) {
 
             case 511: // LOAD (v3, 旧54)
                 opecode_54(out_file);
+                break;
+
+            case 520: case 521: case 522: case 523: case 524:
+                require_separator();
+                emit_integer(out_file, opcode);
                 break;
 
             case 600: // ADD (v3, 旧61)
