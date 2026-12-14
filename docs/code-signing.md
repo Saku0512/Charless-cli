@@ -8,7 +8,7 @@ Windows installers for stable releases and release candidates are currently **un
 
 The [build workflow](../.github/workflows/native.yml) tests installation, compilation and removal on Windows. It compares the installer and SHA-256 file with the tested copies before and after publishing them. The maintainer is [Saku0512](https://github.com/Saku0512).
 
-Download both files from the same release and follow the [checksum instructions](../README.md#windows-x64). A matching checksum confirms that the file matches the supplied digest. It cannot authenticate the publisher or protect against replacement of both files. Stop if verification fails. See the [release procedure](release.md).
+Download both files from the same release and follow the [checksum instructions](install.md#windows-x64). A matching checksum confirms that the file matches the supplied digest. It cannot authenticate the publisher or protect against replacement of both files. Stop if verification fails. See the [release procedure](release.md).
 
 ## Privacy policy
 
@@ -18,4 +18,4 @@ When explicitly invoked, `install.bat` downloads the Windows installer and check
 
 ## Installation and removal
 
-Windows setup installs per user, adds the installation directory to the user PATH and registers an uninstaller. Remove Charless from Windows Settings under Installed apps. See [installation and removal instructions](../README.md#インストール) for both platforms.
+Windows setup installs per user, adds the installation directory to the user PATH and registers an uninstaller. Remove Charless from Windows Settings under Installed apps. See [installation and removal instructions](install.md) for both platforms.
