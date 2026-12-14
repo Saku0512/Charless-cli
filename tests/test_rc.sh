@@ -3,7 +3,7 @@ set -euo pipefail
 root=$PWD
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-unset GH_TOKEN GITHUB_TOKEN
+unset GH_TOKEN GITHUB_TOKEN CHARLESS_STABLE
 export GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=push GH_REPO=fixture/Charless
 export tag=v1.0.0-rc.1
@@ -21,10 +21,10 @@ mkdir releases
 touch "releases/$tag.md"
 git add releases
 git commit -qm rc
-[[ $(bash "$root/scripts/rc-tag.sh") == "$tag" ]]
+[[ $(bash "$root/scripts/release-tag.sh") == "$tag" ]]
 echo edit >> "releases/$tag.md"
 git commit -qam edit
-[[ -z $(bash "$root/scripts/rc-tag.sh") ]]
+[[ -z $(bash "$root/scripts/release-tag.sh") ]]
 
 gh() {
     if [[ $1 == api ]]; then

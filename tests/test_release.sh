@@ -5,7 +5,9 @@ set -euo pipefail
 root=$PWD
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-unset GH_TOKEN GITHUB_TOKEN CHARLESS_RC
+unset GH_TOKEN GITHUB_TOKEN CHARLESS_RC CHARLESS_STABLE
+export GITHUB_EVENT_NAME=push GH_REPO=fixture/Charless
+export GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 assets=$root/dist
 if [[ ! -e $assets/Charless-Setup.exe && -z ${GITHUB_ACTIONS:-} ]]; then
     assets=$work
@@ -21,17 +23,38 @@ version() {
 for invalid in v1.0 v1.0.0-rc1 v1.01.0 v1.0.65536 v65536.1.0; do
     if version "$invalid" 2>/dev/null; then exit 1; fi
 done
+[[ $(GITHUB_REF_TYPE=branch CHARLESS_STABLE=v1.0.0 bash windows/version.sh) == 1.0.0.0 ]]
+cd "$work"
+git init -q
+git config user.name test
+git config user.email test@example.com
+git commit -qm initial --allow-empty
+mkdir releases
+touch releases/v1.0.0.md
+git add releases
+git commit -qm 'release: v1.0.0'
+[[ $(bash "$root/scripts/release-tag.sh") == v1.0.0 ]]
 gh() {
+    if [[ $1 == api ]]; then
+        [[ $2 == "repos/$GH_REPO/git/matching-refs/tags/v1.0.0" ]] || return 2
+        if [[ $scenario == existing-tag ]]; then echo refs/tags/v1.0.0; fi
+        return 0
+    fi
     [[ $1 == release && $3 == v1.0.0 ]] || return 2
     echo "$2" >>calls
     case "$2" in
         view) [[ $scenario == existing ]] ;;
         create)
-            [[ "${*:1:8}" == 'release create v1.0.0 --verify-tag --draft --generate-notes Charless-Setup.exe Charless-Setup.exe.sha256' ]] || return 2
-            [[ $9 == --notes && ${10} == *'[Code signing policy](https://github.com/Saku0512/Charless-cli/blob/v1.0.0/docs/code-signing.md)'* ]] || return 2
+            if [[ $GITHUB_REF == refs/heads/main ]]; then
+                [[ "${*:4:3}" == "--draft --target $GITHUB_SHA" ]] || return 2
+            else
+                [[ "${*:4:2}" == '--draft --verify-tag' ]] || return 2
+            fi
+            [[ "${*: -2}" == 'Charless-Setup.exe Charless-Setup.exe.sha256' ]] || return 2
+            [[ "$*" == *'--notes-file '*'/releases/v1.0.0.md '* ]] || return 2
             [[ $scenario != upload-error ]] || return 1
             mkdir remote
-            cp "$7" "$8" remote/
+            cp "${@: -2}" remote/
             ;;
         download)
             [[ $4 == --dir && $6 == --pattern && $8 == --pattern ]] || return 2
@@ -42,7 +65,11 @@ gh() {
             if [[ $scenario == changed && $5 == published ]]; then echo bad >> "$5/$9"; fi
             ;;
         edit)
-            [[ "$*" == 'release edit v1.0.0 --draft=false --tag v1.0.0 --verify-tag' ]] || return 2
+            if [[ $GITHUB_REF == refs/heads/main ]]; then
+                [[ "${*:4}" == "--draft=false --target $GITHUB_SHA --latest" ]] || return 2
+            else
+                [[ "${*:4}" == '--draft=false --tag v1.0.0 --verify-tag' ]] || return 2
+            fi
             test -d draft
             ;;
         *) return 2 ;;
@@ -50,15 +77,19 @@ gh() {
 }
 export -f gh
 export scenario
-for scenario in ok bad-hash existing upload-error corrupt missing changed; do
+for scenario in ok tag existing-tag pr mismatch bad-hash existing upload-error corrupt missing changed; do
     mkdir "$work/$scenario"
     cd "$work/$scenario"
     cp "$assets"/Charless-Setup.exe{,.sha256} .
     if [[ $scenario == bad-hash ]]; then echo bad >>Charless-Setup.exe; fi
     touch calls
     status=0
+    export GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=push
+    if [[ $scenario == tag ]]; then GITHUB_REF=refs/tags/v1.0.0; fi
+    if [[ $scenario == mismatch ]]; then GITHUB_REF=refs/tags/v1.0.1; fi
+    if [[ $scenario == pr ]]; then GITHUB_EVENT_NAME=pull_request; fi
     bash "$root/scripts/publish.sh" v1.0.0 >log 2>&1 || status=$?
-    if [[ $scenario == ok ]]; then
+    if [[ $scenario == ok || $scenario == tag ]]; then
         [[ $status == 0 ]] || { cat log; exit 1; }
         test "$(paste -sd ' ' calls)" = 'view create download edit download'
     else

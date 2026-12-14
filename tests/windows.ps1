@@ -23,10 +23,26 @@ $work = Join-Path $env:TEMP ("Charless テスト " + [guid]::NewGuid())
 New-Item -ItemType Directory $work | Out-Null
 Push-Location $work
 try {
-    1..2 | ForEach-Object {
-        $run = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
-        if ($run.ExitCode) { throw "Setup failed with $($run.ExitCode)" }
+    # Exercise install.bat against this build, without contacting the previous release.
+    # Use a local file URL in a disposable copy. The distributed script has a fixed HTTPS origin.
+    $bat = [IO.File]::ReadAllText("$PSScriptRoot\..\install.bat")
+    $url = 'https://github.com/Saku0512/Charless-cli/releases/latest/download'
+    if (!$bat.Contains($url)) { throw 'Unexpected download URL' }
+    $env:CHARLESS_FIXTURE = ([uri]$work).AbsoluteUri
+    $bat = $bat.Replace($url, '%CHARLESS_FIXTURE%').Replace("`r`n", "`n").Replace("`n", "`r`n")
+    [IO.File]::WriteAllText("$work\install.bat", $bat, [Text.Encoding]::ASCII)
+    Copy-Item -LiteralPath $setup -Destination .
+    $bad = '0' * 64 + '  Charless-Setup.exe'
+    foreach ($invalid in @($bad, 'invalid', "$hash  wrong.exe")) {
+        Set-Content 'Charless-Setup.exe.sha256' $invalid -Encoding ascii
+        & .\install.bat
+        if (!$LASTEXITCODE -or (Test-Path "$dir\63.exe")) { throw 'Invalid checksum accepted' }
     }
+    Copy-Item -LiteralPath "$setup.sha256" -Destination . -Force
+    & .\install.bat
+    if ($LASTEXITCODE -or !(Test-Path "$dir\63.exe")) { throw 'Batch install failed' }
+    $run = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+    if ($run.ExitCode) { throw "Reinstall failed with $($run.ExitCode)" }
     $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Charless'
     $installed = Get-ItemPropertyValue -LiteralPath $key -Name DisplayVersion
     if ($installed -cne $display) { throw "Unexpected installed version $installed" }
