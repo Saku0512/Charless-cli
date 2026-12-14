@@ -2,10 +2,10 @@ Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Charless"
-Name "Charless"
+Name "Charless ${CHARLESS_DISPLAY}"
 VIProductVersion "${CHARLESS_VERSION}"
 VIAddVersionKey "ProductName" "Charless"
-VIAddVersionKey "ProductVersion" "${CHARLESS_VERSION}"
+VIAddVersionKey "ProductVersion" "${CHARLESS_DISPLAY}"
 VIAddVersionKey "FileVersion" "${CHARLESS_VERSION}"
 VIAddVersionKey "FileDescription" "Charless Windows x64 Setup"
 VIAddVersionKey "OriginalFilename" "Charless-Setup.exe"
@@ -40,7 +40,7 @@ Section
   File "..\dist\FASM-LICENSE.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "${KEY}" "DisplayName" "Charless (63)"
-  WriteRegStr HKCU "${KEY}" "DisplayVersion" "${CHARLESS_VERSION}"
+  WriteRegStr HKCU "${KEY}" "DisplayVersion" "${CHARLESS_DISPLAY}"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
   WriteRegDWORD HKCU "${KEY}" "NoModify" 1

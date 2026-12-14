@@ -4,9 +4,10 @@ $PSNativeCommandUseErrorActionPreference = $false
 $setup = (Resolve-Path "$PSScriptRoot\..\dist\Charless-Setup.exe").Path
 $version = $env:CHARLESS_EXPECTED_VERSION
 if (!$version) { $version = '0.0.0.0' }
+$display = if ($env:CHARLESS_RC) { $env:CHARLESS_RC.Substring(1) } else { $version }
 $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($setup)
 if ($info.ProductName -cne 'Charless' -or $info.OriginalFilename -cne 'Charless-Setup.exe' -or
-    $info.ProductVersion -cne $version -or $info.FileVersion -cne $version -or
+    $info.ProductVersion -cne $display -or $info.FileVersion -cne $version -or
     $info.ProductVersionRaw.ToString() -cne $version -or $info.FileVersionRaw.ToString() -cne $version) {
     throw "Unexpected setup metadata for Charless $version ($info)"
 }
@@ -28,7 +29,7 @@ try {
     }
     $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Charless'
     $installed = Get-ItemPropertyValue -LiteralPath $key -Name DisplayVersion
-    if ($installed -cne $version) { throw "Unexpected installed version $installed" }
+    if ($installed -cne $display) { throw "Unexpected installed version $installed" }
     $license = [IO.File]::ReadAllText("$dir\LICENSE.txt").Replace("`r`n", "`n")
     if ($license -cne [IO.File]::ReadAllText("$PSScriptRoot\..\LICENSE").Replace("`r`n", "`n")) {
         throw 'Charless license mismatch'

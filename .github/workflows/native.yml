@@ -19,12 +19,21 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.metadata.outputs.version }}
+      rc: ${{ steps.metadata.outputs.rc }}
       installer_id: ${{ steps.unsigned.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - name: Determine Windows version
         id: metadata
         run: |
+          if [[ $GITHUB_REF_TYPE != tag && $GITHUB_EVENT_NAME != workflow_dispatch ]]; then
+            CHARLESS_RC=$(bash scripts/rc-tag.sh)
+            export CHARLESS_RC
+            echo "rc=$CHARLESS_RC" >> "$GITHUB_OUTPUT"
+            echo "CHARLESS_RC=$CHARLESS_RC" >> "$GITHUB_ENV"
+          fi
           version=$(bash windows/version.sh)
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - run: make test
@@ -43,7 +52,9 @@ jobs:
       - name: Build Windows installer with NSIS
         run: make windows-setup
       - name: Rehearse the release offline
-        run: bash tests/test_release.sh
+        run: |
+          bash tests/test_release.sh
+          bash tests/test_rc.sh
       - uses: actions/upload-artifact@v4
         id: unsigned
         with:
@@ -57,6 +68,7 @@ jobs:
     needs: build
     env:
       CHARLESS_EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+      CHARLESS_RC: ${{ needs.build.outputs.rc }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -154,3 +166,27 @@ jobs:
           GH_REPO: ${{ github.repository }}
         working-directory: release-assets
         run: bash ../scripts/publish.sh "$GITHUB_REF_NAME"
+
+  prerelease:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build.outputs.rc != ''
+    needs: [build, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.installer_id }}
+          merge-multiple: true
+          path: release-assets
+      - name: Verify and publish unsigned release candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RC_TAG: ${{ needs.build.outputs.rc }}
+        working-directory: release-assets
+        run: bash ../scripts/publish-rc.sh "$RC_TAG"

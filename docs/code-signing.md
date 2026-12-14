@@ -20,7 +20,7 @@ Only `Charless-Setup.exe` is submitted for Authenticode signing. It contains the
 
 All team members must use multi-factor authentication on GitHub and SignPath. The CI account may submit signing requests but must not approve them. The approver must reject requests with an unexpected repository, revision, workflow, artifact or version.
 
-The [build workflow](../.github/workflows/native.yml) tests the installer on Windows. After signing, it checks the expected publisher, signature and timestamp, regenerates the SHA-256 file and tests the installer again. Only a release tag can trigger publication. See the [release procedure](release.md).
+The [build workflow](../.github/workflows/native.yml) tests the installer on Windows. After signing, it checks the expected publisher, signature and timestamp, regenerates the SHA-256 file and tests the installer again. Stable releases require a release tag and verified signature. Release candidates marked `-rc.N` are explicitly unsigned preview builds. They are tested separately and published as GitHub prereleases only, without using a Foundation certificate. See the [release procedure](release.md).
 
 ## Privacy policy
 
