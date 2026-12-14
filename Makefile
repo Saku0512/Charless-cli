@@ -20,6 +20,11 @@ windows-setup:
 	bash windows/build.sh
 	cd dist && sha256sum --check Charless-Setup.exe.sha256
 
+src/codegen/asm_header.o: src/codegen/integer.inc
+
+src/codegen/integer.inc: runtime/integer.c runtime/integer.ld runtime/build.sh src/diagnostic.h
+	sh runtime/build.sh $@
+
 $(TARGET_COMPILER): $(OBJS_COMPILER)
 	$(CC) $(CFLAGS) -o $@ $(OBJS_COMPILER)
 
@@ -34,6 +39,7 @@ test: all $(TEST_RUNNERS)
 	@echo ""
 	@sh tests/test_files.sh
 	@sh tests/test_input.sh
+	@sh tests/test_integers.sh
 	@sh tests/test_errors.sh
 	@echo "--- All Tests Finished ---\n"
 
@@ -47,6 +53,6 @@ tests/test_codegen_runner: tests/test_codegen.o
 
 # --- Clean Target ---
 clean:
-	rm -f $(OBJS_COMPILER) $(TARGET_COMPILER) $(TEST_RUNNERS) $(TEST_OBJS) $(DEPS)
+	rm -f src/codegen/integer.inc $(OBJS_COMPILER) $(TARGET_COMPILER) $(TEST_RUNNERS) $(TEST_OBJS) $(DEPS)
 
 -include $(DEPS)

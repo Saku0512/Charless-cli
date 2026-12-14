@@ -6,7 +6,7 @@ install_charless() (
         echo 'Charless requires x86-64 Linux or the Windows x64 installer.' >&2
         exit 1
     fi
-    for tool in curl tar make gcc mktemp install; do
+    for tool in curl tar make gcc ld objcopy od awk mktemp install; do
         command -v "$tool" >/dev/null || { echo "Missing command: $tool" >&2; exit 1; }
     done
     bin=$CHARLESS_PREFIX/bin

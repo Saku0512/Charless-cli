@@ -1,12 +1,8 @@
-#include <stdio.h>
-#include <stdlib.h>
-
-#include "../../../tokenizer.h"
 #include "ope52.h"
+#include "../../asm_header.h"
+#include "../../../tokenizer.h"
 
-// POP命令 (501): スタックのトップから値を1つ破棄する
-void opecode_52(FILE *out_file) {
+void opecode_52(FILE *out) {
     require_separator();
-    fprintf(out_file, "    ; # POP\n");
-    fprintf(out_file, "    pop rax\n");
+    emit_integer(out, 501);
 }

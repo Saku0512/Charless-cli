@@ -52,10 +52,6 @@ static void emit_runtime_checks(FILE *out, int opcode) {
     fprintf(out, "    mov ecx, %d\n    mov r8, %zu\n", opcode, opcode_position());
     fprintf(out, "    mov edx, %d\n", ERR_STACK_UNDERFLOW);
     fprintf(out, "    lea rax, [rbp - %d]\n    cmp rsp, rax\n    ja .Lerror\n", operands * 8);
-    if (opcode == 603 || opcode == 604) {
-        fprintf(out, "    mov edx, %d\n", opcode == 603 ? ERR_DIV_ZERO : ERR_MOD_ZERO);
-        fprintf(out, "    cmp QWORD PTR [rsp], 0\n    je .Lerror\n");
-    }
 }
 
 typedef struct {

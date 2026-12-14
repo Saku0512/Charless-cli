@@ -28,7 +28,7 @@ curl.exe -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/inst
 
 ### Linux x86-64
 
-curl、tar、make、GCC と標準の開発用ヘッダーが必要です。GCC はインストール後もリンクに使います。
+curl、tar、make、GCC、binutils、awk と標準の開発用ヘッダーが必要です。GCC はインストール後もリンクに使います。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/install.sh | sh
@@ -76,6 +76,24 @@ Linux は GNU アセンブラ用、Windows は FASM 用のコードを出力し�
 
 `63 hello.s -o hello` はアセンブリをリンクします。`.s` 入力には `-s` を指定できません。いずれの形式でも入力と同じファイルを出力先に指定するとエラーになります。
 
+## 任意精度整数とチューリング完全性
+
+Linux と Windows の両方で、整数の桁数は利用可能なメモリに応じて伸びます。既存の命令だけで 2 個のカウンタを増減し、ゼロ判定で分岐できます。メモリに上限を設けない理論モデルではチューリング完全です。[仕様書の説明と命令の対応表](command-set.md#チューリング完全性) を参照してください。
+
+[サンプル](tests/counters.63) で、2 個のカウンタを使って符号なし 64 ビットの最大値に 3 を足します。
+
+```sh
+63 tests/counters.63
+echo "18446744073709551615 3" | ./63.out
+# 18446744073709551618
+```
+
+```powershell
+& '63.exe' tests\counters.63
+'18446744073709551615 3' | .\63.out.exe
+# 18446744073709551618
+```
+
 ## 命令とエラーコードの桁数
 
 | 桁数 | 用途 | 例 |
@@ -98,7 +116,7 @@ Linux は GNU アセンブラ用、Windows は FASM 用のコードを出力し�
 Ubuntu x86-64 で初回のみビルド用のツールをインストールします。
 
 ```sh
-sudo apt-get install make gcc-mingw-w64-x86-64 fasm libc6-i386 nsis curl unzip
+sudo apt-get install make gcc binutils gcc-mingw-w64-x86-64 fasm libc6-i386 nsis curl unzip
 ```
 
 リポジトリ直下で次のコマンドを実行します。

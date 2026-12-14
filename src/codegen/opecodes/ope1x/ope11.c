@@ -8,5 +8,6 @@ void opecode_11(FILE *out) {
     fputs("    call .Lread_byte\n"
           "    cmp byte ptr [rsi], 0\n"
           "    jne .Lerror\n"
-          "    push rax\n", out);
+          "    mov rcx, rax\n", out);
+    emit_integer(out, 100);
 }
