@@ -4,6 +4,10 @@ Charless は、数字だけでプログラムを書くスタック型言語で�
 
 **命令と予約語は3桁、エラーコードは4桁**です。例えば `010` は文字列を出力する命令、`3200` は区切りが足りないことを示すエラーコードです。
 
+**[ブラウザで Charless Playground を開く](https://saku0512.github.io/Charless-cli/)**
+
+インストールなしでサンプルを編集・実行できます。手元の `.63` ファイルも開けます。ソースと入力はブラウザ内で処理します。
+
 ## インストール
 
 ### Windows x64
@@ -57,6 +61,7 @@ Hello, World!
 
 ## ドキュメント
 
+- [Playground の使い方と開発手順](playground/README.md)
 - [インストール・更新・削除](docs/install.md) — `install.bat`、バージョン指定、配置先
 - [コンパイラの使い方とサンプル](docs/usage.md) — 計算、文字列比較、配列、アセンブリ出力
 - [言語仕様と命令セット](command-set.md) · [エラーコード一覧](docs/errors.md)

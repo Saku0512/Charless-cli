@@ -22,3 +22,10 @@ tests/*_runner
 /src/codegen/integer.inc
 
 /build/vm/63
+
+/playground/node_modules/
+/playground/.svelte-kit/
+/playground/build/
+/playground/static/charless.wasm
+/playground/test-results/
+/playground/playwright-report/
