@@ -9,5 +9,5 @@ export default defineConfig({
       paths: { base: process.env.BASE_PATH ?? '/Charless-cli' },
     }),
   ],
-  worker: { format: 'es' },
+  worker: { format: 'iife' },
 });

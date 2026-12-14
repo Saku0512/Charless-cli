@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Charless
+Comment=Edit and run Charless programs
+Comment[ja]=Charless プログラムを編集・実行
+Exec=/usr/bin/charless
+Icon=charless
+Terminal=false
+Categories=Development;IDE;

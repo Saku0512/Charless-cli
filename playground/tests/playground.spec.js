@@ -31,7 +31,8 @@ test.beforeEach(async ({ page }) => {
 test('samples, 64-bit heap addresses and large integers run locally', async ({ page, baseURL }) => {
   const unexpected = [];
   page.on('request', (request) => {
-    if (!request.url().startsWith(baseURL) || request.method() !== 'GET')
+    const localWorker = request.url().startsWith('blob:' + new URL(baseURL).origin + '/');
+    if ((!localWorker && !request.url().startsWith(baseURL)) || request.method() !== 'GET')
       unexpected.push(request.url());
   });
   await expect(page.locator('.syntax-comment').first()).toContainText('900200');

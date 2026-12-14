@@ -29,3 +29,6 @@ tests/*_runner
 /playground/static/charless.wasm
 /playground/test-results/
 /playground/playwright-report/
+/playground/src-tauri/target/
+/playground/src-tauri/icons/
+/playground/src-tauri/gen/

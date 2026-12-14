@@ -56,6 +56,14 @@ try {
     $env:Path = "$userPath;$env:Path"
     $cc = (Get-Command '63.exe' -CommandType Application).Source
     if ($cc -ne "$dir\63.exe") { throw 'Incorrect compiler path' }
+    $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Charless.lnk'
+    if (!(Test-Path $shortcut)) { throw 'Start menu shortcut missing' }
+    $gui = Start-Process "$dir\Charless.exe" -ArgumentList '--smoke-test' -PassThru
+    if (!$gui.WaitForExit(90000)) {
+        $gui.Kill()
+        throw 'Desktop sample timed out'
+    }
+    if ($gui.ExitCode -ne 0) { throw "Desktop sample failed with $($gui.ExitCode)" }
     function Invoke-Program($file, $stdinText, $source = $null) {
         # Report CreateProcess errors directly, without shell fallback.
         $process = [System.Diagnostics.Process]::new()
@@ -160,6 +168,7 @@ try {
     if (Test-Path "$dir\Uninstall.exe") {
         $run = Start-Process "$dir\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
         if ($run.ExitCode -or (Test-Path "$dir\63.exe") -or (Test-Path "$dir\LICENSE.txt")) { throw 'Uninstall failed' }
+        if ((Test-Path "$dir\Charless.exe") -or ($shortcut -and (Test-Path $shortcut))) { throw 'GUI left behind' }
     }
     if ([string][Environment]::GetEnvironmentVariable('Path', 'User') -ne [string]$before) { throw 'PATH changed' }
 }

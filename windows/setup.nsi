@@ -14,7 +14,11 @@ OutFile "..\dist\Charless-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Charless"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
+!ifdef WITH_DESKTOP
+!define MUI_WELCOMEPAGE_TEXT "Charless エディタと CLI（63.exe）をインストールします。$\r$\nWebView2 がない場合は Microsoft から取得します。$\r$\n$\r$\n$INSTDIR"
+!else
 !define MUI_WELCOMEPAGE_TEXT "Charless コンパイラ（63.exe）をこのユーザー用にインストールし、ユーザーの PATH に追加します。$\r$\n$\r$\nインストール先$\r$\n$INSTDIR"
+!endif
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TEXT "新しいコマンドプロンプトを開いて、63 hello.63 でコンパイルできます。$\r$\n$\r$\n生成した 63.out.exe は単体で実行できます。"
@@ -33,7 +37,33 @@ Function .onInit
 FunctionEnd
 
 Section
+!ifdef WITH_DESKTOP
+  !define WEBVIEW "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+  ReadRegStr $0 HKLM "${WEBVIEW}" "pv"
+  StrCmp $0 "" user_runtime
+  StrCmp $0 "0.0.0.0" user_runtime runtime_ready
+  user_runtime:
+  ReadRegStr $0 HKCU "${WEBVIEW}" "pv"
+  StrCmp $0 "" install_runtime
+  StrCmp $0 "0.0.0.0" install_runtime runtime_ready
+  install_runtime:
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\WebView2Setup.exe "..\dist\WebView2Setup.exe"
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\WebView2Setup.exe" /silent /install' $0
+  IfErrors runtime_error
+  StrCmp $0 0 runtime_ready
+  runtime_error:
+    MessageBox MB_OK|MB_ICONSTOP "WebView2 のインストールに失敗しました。" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  runtime_ready:
+!endif
   SetOutPath "$INSTDIR"
+!ifdef WITH_DESKTOP
+  File "..\dist\Charless.exe"
+  CreateShortcut "$SMPROGRAMS\Charless.lnk" "$INSTDIR\Charless.exe"
+!endif
   File "..\dist\63.exe"
   File /oname=LICENSE.txt "..\LICENSE"
   File "..\dist\fasm.exe"
@@ -74,6 +104,10 @@ Section "Uninstall"
     SetErrorLevel 1
     Abort
   files:
+!ifdef WITH_DESKTOP
+  Delete "$SMPROGRAMS\Charless.lnk"
+  Delete "$INSTDIR\Charless.exe"
+!endif
   Delete "$INSTDIR\63.exe"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\fasm.exe"
