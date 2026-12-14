@@ -45,7 +45,7 @@ static void emit_runtime_checks(FILE *out, int opcode) {
             break;
         case 522: case 523:
         case 600: case 601: case 602: case 603: case 604:
-        case 801: case 802: case 803: case 804: case 805:
+        case 800: case 801: case 802: case 803: case 804: case 805:
             operands = 2;
             break;
         default:
@@ -179,7 +179,9 @@ void generate_code(FILE *out_file, char *code) {
             }
 
             case 800:
-                fail_at(ERR_EQS, opcode, opcode_position());
+                require_separator();
+                emit_integer(out_file, 800);
+                break;
             case 801: // EQN (v3, 旧82)
                 opecode_82(out_file);
                 break;

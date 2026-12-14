@@ -5,6 +5,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      verify_signing:
+        description: 'Sign and test the Windows installer without publishing (main only)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,6 +17,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    outputs:
+      installer_id: ${{ steps.unsigned.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
       - run: make test
@@ -28,7 +35,10 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 fasm nsis libc6-i386
       - name: Build Windows installer with NSIS
         run: make windows-setup
+      - name: Rehearse the release offline
+        run: bash tests/test_release.sh
       - uses: actions/upload-artifact@v4
+        id: unsigned
         with:
           name: Charless-Setup
           path: |
@@ -46,33 +56,87 @@ jobs:
           path: dist
       - run: ./tests/windows.ps1
         shell: pwsh
+      - name: Test Authenticode verification and checksum generation
+        run: ./tests/test_signing.ps1
+        shell: pwsh
+
+  sign:
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.verify_signing)
+    needs: [build, windows]
+    runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check signing configuration
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          WINDOWS_PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw 'Expected vMAJOR.MINOR.PATCH'
+          }
+          foreach ($name in 'SIGNPATH_API_TOKEN','SIGNPATH_ORGANIZATION_ID','SIGNPATH_PROJECT_SLUG','SIGNPATH_SIGNING_POLICY_SLUG','WINDOWS_PUBLISHER') {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Missing $name. See docs/release.md"
+            }
+          }
+      - name: Sign the setup executable
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ needs.build.outputs.installer_id }}
+          wait-for-completion: true
+          output-artifact-directory: dist
+      - name: Verify publisher and timestamp, recompute SHA-256, test signed setup
+        shell: pwsh
+        env:
+          WINDOWS_PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
+        run: |
+          ./windows/verify-release.ps1 -Installer dist/Charless-Setup.exe -Publisher $env:WINDOWS_PUBLISHER
+          ./tests/windows.ps1
+      - uses: actions/upload-artifact@v4
+        id: signed
+        with:
+          name: Charless-Signed
+          path: |
+            dist/Charless-Setup.exe
+            dist/Charless-Setup.exe.sha256
+          if-no-files-found: error
+    outputs:
+      signed_id: ${{ steps.signed.outputs.artifact-id }}
+
   release:
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-    needs: windows
+    needs: sign
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: Charless-Setup
-      - name: Publish and verify Windows release assets
+          artifact-ids: ${{ needs.sign.outputs.signed_id }}
+          merge-multiple: true
+          path: release-assets
+      - name: Compare both draft assets before publishing
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          assets=(Charless-Setup.exe Charless-Setup.exe.sha256)
-          sha256sum --check Charless-Setup.exe.sha256
-          if gh release view "$tag" >/dev/null; then
-            gh release upload "$tag" "${assets[@]}"
-          else
-            gh release create "$tag" --verify-tag --generate-notes "${assets[@]}"
-          fi
-          gh release download "$tag" --dir published \
-            --pattern Charless-Setup.exe --pattern Charless-Setup.exe.sha256
-          for file in "${assets[@]}"; do
-            cmp "$file" "published/$file"
-          done
+        working-directory: release-assets
+        run: bash ../scripts/publish.sh "$GITHUB_REF_NAME"

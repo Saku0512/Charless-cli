@@ -44,6 +44,15 @@ int main(void) {
         assert(integer_op(&api, 521, &args[1], state) == 0);
         assert(!heap.head && !live);
     }
+    heap.input[0] = 'x';
+    heap.input[1] = 'y';
+    // Fail each allocation in turn, including an incomplete string copy.
+    for (int point = 1; point <= 5; ++point) {
+        uintptr_t result = 0;
+        fail_on = point;
+        assert(integer_op(&api, 102, &result, state) == ERR_MEMORY);
+        assert(!result && !heap.head && !live);
+    }
     heap.last_id = UINT32_MAX;
     uintptr_t size = (uintptr_t)from_word(&api, 1);
     assert(integer_op(&api, 520, &size, state) == ERR_MEMORY);

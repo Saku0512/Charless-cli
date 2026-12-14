@@ -87,4 +87,12 @@ fault 5201 030 "$zero"
 fault 5203 030 "$alloc $free $p"
 fault 5202 030 "$alloc $set_second $second"
 fault 5205 030 "$alloc $p 500200990256200 523200 $p"
+run "$alloc $p 50020099065200 523200 $p 102200 800200 020200 $free" 1 265
+run "102200 $one 600200 102200 800200 020200" 1 '265266 266'
+run "102200 $save $p $p 800200 020200 $p 030200 $free" '1
+A' 265
+fault 5201 800 "$alloc $zero $p "
+fault 5202 800 "$alloc $set_second $p $second "
+fault 5203 800 "$alloc $free $other $q $p "
+fault 5205 800 "$alloc $other $p 500200990256200 523200 $q $p "
 echo 'All heap tests passed!'

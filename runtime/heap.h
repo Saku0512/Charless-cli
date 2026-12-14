@@ -89,9 +89,48 @@ static int reserve(const Services *io, Heap *heap, Block **old, uintptr_t *top) 
     return 0;
 }
 
-// 030 accepts the reserved input buffer and zero-terminated heap byte strings.
-// Validate the entire span before emitting anything, even at the last cell.
-static int print_string(const Services *io, const Block *block, size_t start) {
+// 102 decodes into scratch space. Return an independent heap allocation so
+// two consecutive reads can be compared, sliced and freed like other strings.
+static int save_input(const Services *io, Heap *heap, uintptr_t *top) {
+    size_t len = 0;
+    while (len < sizeof heap->input && heap->input[len]) ++len;
+    if (len == sizeof heap->input) return ERR_HEAP_BOUNDS;
+    uintptr_t slot = (uintptr_t)from_word(io, len + 1);
+    if (!slot) return ERR_MEMORY;
+    int err = reserve(io, heap, NULL, &slot);
+    if (err) {
+        io->release((Integer *)slot);
+        return err;
+    }
+    Block *block = heap->head;
+    while (block->used < len) {
+        size_t i = block->used;
+        block->cells[i] = from_word(io, (unsigned char)heap->input[i]);
+        if (!block->cells[i]) {
+            discard(io, &heap->head, 0);
+            io->release((Integer *)slot);
+            return ERR_MEMORY;
+        }
+        ++block->used;
+    }
+    *top = slot;
+    return 0;
+}
+
+typedef struct {
+    Integer *const *cells;
+    size_t len;
+} StringView;
+
+// Both 030 and 800 validate the complete strings, even after a mismatch.
+static int string_view(Heap *heap, const Integer *pointer, StringView *view) {
+    uint64_t address;
+    if (!unsigned_word(pointer, &address)) return ERR_HEAP_ADDRESS;
+    Block **link;
+    int err = locate(heap, address, false, &link);
+    if (err) return err;
+    const Block *block = *link;
+    size_t start = (uint32_t)address;
     size_t end = start;
     while (end < block->count && block->cells[end] && block->cells[end]->len) {
         uint64_t byte;
@@ -100,8 +139,33 @@ static int print_string(const Services *io, const Block *block, size_t start) {
         ++end;
     }
     if (end == block->count) return ERR_HEAP_BOUNDS;
-    for (size_t i = start; i < end; ++i) io->write_char((int)low_word(block->cells[i]));
-    io->write_char('\n');
+    view->cells = block->cells + start;
+    view->len = end - start;
+    return 0;
+}
+
+static int string_op(const Services *io, Heap *heap, int op, uintptr_t *top) {
+    if (op == 102) return save_input(io, heap, top);
+    StringView left, right;
+    int err = string_view(heap, (Integer *)top[op == 800 ? 1 : 0], &left);
+    if (err) return err;
+    if (op == 30) {
+        for (size_t i = 0; i < left.len; ++i)
+            io->write_char((int)low_word(left.cells[i]));
+        io->write_char('\n');
+        io->release((Integer *)top[0]);
+        return 0;
+    }
+    err = string_view(heap, (Integer *)top[0], &right);
+    if (err) return err;
+    bool equal = left.len == right.len;
+    for (size_t i = 0; equal && i < left.len; ++i)
+        equal = low_word(left.cells[i]) == low_word(right.cells[i]);
+    Integer *result = from_word(io, equal);
+    if (!result) return ERR_MEMORY;
+    io->release((Integer *)top[0]);
+    io->release((Integer *)top[1]);
+    top[1] = (uintptr_t)result;
     return 0;
 }
 
@@ -113,27 +177,12 @@ static int heap_op(const Services *io, Heap *heap, int op, uintptr_t *top) {
     Integer *pointer = (Integer *)top[address_slot];
     uint64_t address;
     if (!unsigned_word(pointer, &address)) return ERR_HEAP_ADDRESS;
-    if (op == 30 && address && address <= sizeof heap->input) {
-        size_t start = address - 1;
-        for (size_t i = 0; i < start; ++i)
-            if (!heap->input[i]) return ERR_HEAP_BOUNDS;
-        for (size_t i = start; i < sizeof heap->input && heap->input[i]; ++i)
-            io->write_char((unsigned char)heap->input[i]);
-        io->write_char('\n');
-        io->release(pointer);
-        return 0;
-    }
-
     Block **link;
     int err = locate(heap, address, op == 521 || op == 522, &link);
     if (err) return err;
     Block *block = *link;
     size_t index = (uint32_t)address;
     switch (op) {
-        case 30:
-            err = print_string(io, block, index);
-            if (err) return err;
-            break;
         case 521:
             discard(io, link, 0);
             break;

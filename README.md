@@ -16,11 +16,11 @@ Windows x64 ではコンパイラも生成したプログラムもネイティ�
 
 セットアップは `%LOCALAPPDATA%\Programs\Charless` に `63.exe` とアセンブラを配置し、ユーザーの `PATH` に追加します。更新には新しいセットアップを実行します。削除は Windows の「インストールされているアプリ」から行えます。
 
-**初回リリース前や開発版を使う場合**は、GitHub にログインし、[Native builds](https://github.com/Saku0512/Charless-cli/actions/workflows/native.yml) の成功した実行を開きます。**Artifacts** の `Charless-Setup` をダウンロードし、ZIP を展開してからセットアップを実行してください。
+正式版はタイムスタンプ付きの Authenticode 署名を検証してから公開します。公開前に [Native builds](https://github.com/Saku0512/Charless-cli/actions/workflows/native.yml) の成果物を使う場合、`Charless-Setup` は未署名のテスト用です。署名検証まで完了した成果物は `Charless-Signed` です。
 
 #### コマンドプロンプトからインストールする
 
-最新リリースにセットアップと SHA-256 ファイルがある場合、以下のコマンドで `install.bat` が両方を取得し、ハッシュを照合してからサイレントインストールします。ダウンロード済みのセットアップは `Charless-Setup.exe /S` で実行できます。
+最新リリースにセットアップと SHA-256 ファイルがある場合、以下のコマンドで `install.bat` が両方を取得し、有効な埋め込み署名、タイムスタンプ、ハッシュを確認してからサイレントインストールします。ダウンロード済みのセットアップは `Charless-Setup.exe /S` で実行できます。
 
 ```bat
 curl.exe -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/install.bat -o install.bat && call install.bat
@@ -100,6 +100,12 @@ Linux は GNU アセンブラ用、Windows は FASM 用のコードを出力し�
 
 3 行目の `522200` の直後にある `5102009900200` で、変数 0 を新しい先頭アドレスに更新しています。変更前のアドレスは無効です。[ヒープの仕様とエラー条件](command-set.md#ヒープ命令) も参照してください。
 
+## 文字列を比較する
+
+`102200102200800200020200` は入力を 2 回読み、`800` で内容を比較して、一致なら `1`、不一致なら `0` を表示します。例えば `265 265` は「A」と「A」、`265 266` は「A」と「B」です。
+
+`102` は入力ごとに新しいヒープ領域を確保します。[eqs.63](tests/eqs.63) は、比較が終わってから `521` で両方の領域を解放する例です。
+
 ## 任意精度整数とチューリング完全性
 
 Linux と Windows の両方で、整数の桁数は利用可能なメモリに応じて伸びます。既存の命令だけで 2 個のカウンタを増減し、ゼロ判定で分岐できます。メモリに上限を設けない理論モデルではチューリング完全です。[仕様書の説明と命令の対応表](command-set.md#チューリング完全性) を参照してください。
@@ -155,10 +161,9 @@ make windows-setup
 
 [Native builds](.github/workflows/native.yml) は Linux のテスト後に同じ `make windows-setup` を実行します。Windows ランナーでチェックサムを検証し、インストール、再インストール、コンパイル、生成したプログラムの実行、アンインストールをテストします。
 
-- **PR、main への push、手動実行**では、Actions の成果物 `Charless-Setup` から ZIP を取得できます。
-- **`v` で始まるタグの push** では、テストに合格した `Charless-Setup.exe` と `Charless-Setup.exe.sha256` を GitHub Releases に添付します。新規リリースは両方を添付してから公開します。既存のリリースでは同名のファイルを上書きしません。アップロード後に両方を再取得して、テストに使ったファイルとの一致を確認します。
+PR では未署名・自己署名のセットアップが拒否されることを確認し、GitHub Releases への公開処理をオフラインでテストします。
 
-Windows 版セットアップは未署名です。SHA-256 ファイルはダウンロードした内容の照合に使えます。
+`main` で手動実行時に `verify_signing` を有効にすると、公開せずに SignPath での署名、発行元とタイムスタンプの検証、署名後の SHA-256 再計算、Windows での再テストまで行います。`v1.0.0` 形式のタグを push した場合のみ、同じ検証を通過した 2 ファイルを下書きから再取得して照合し、公開します。[署名の設定とリリース手順](docs/release.md) を参照してください。
 
 ## Debianパッケージの署名確認
 
