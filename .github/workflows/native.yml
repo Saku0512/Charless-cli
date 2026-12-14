@@ -147,7 +147,12 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.installer_id }}
           merge-multiple: true
           path: release-assets
-      - name: Compare both draft assets before publishing
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'Charless-*-*'
+          merge-multiple: true
+          path: release-assets
+      - name: Compare all draft assets before publishing
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -169,6 +174,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.build.outputs.installer_id }}
+          merge-multiple: true
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'Charless-*-*'
           merge-multiple: true
           path: release-assets
       - name: Verify and publish unsigned release candidate

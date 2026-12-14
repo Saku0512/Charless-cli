@@ -1,8 +1,28 @@
-# Windows 版のリリース手順
+# デスクトップ版と CLI のリリース手順
 
-正式版・RC 版ともに Windows 用セットアップは未署名です。署名サービスへの接続や証明書の登録は不要です。配布ページに未署名であることと [Code signing policy](code-signing.md) へのリンクを記載します。
+正式版・RC 版ともに各 OS のインストーラーは未署名です。署名サービスへの接続や証明書の登録は不要です。配布ページに未署名であることと [Code signing policy](code-signing.md) へのリンクを記載します。
 
 ## 手元でビルドする
+
+[デスクトップ用 CI](../.github/workflows/desktop.yml) では Web 版と同じ画面を組み込み、各 OS のランナーで Tauri 2 をビルドします。手元では Node.js 24、Zig 0.14.1、Rust stable と OS に対応するビルド環境を準備します。Windows は MSVC と WebView2、macOS は Xcode Command Line Tools、Ubuntu 24.04 は `build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf dpkg-dev` を使います。
+
+```sh
+cd playground
+npm ci
+BASE_PATH='' npm run build
+npm run icons
+cd src-tauri
+cargo build --release --locked
+cargo test --release --locked
+cd ../..
+```
+
+Windows では Git Bash で実行します。起動ファイルは `playground/src-tauri/target/release/charless-desktop`（Windows は `.exe` 付き）です。GUI はビルド済みの静的ファイルを読み込むので、画面を変更したら再ビルドしてください。
+
+- Ubuntu では `bash desktop/linux.sh`、Apple Silicon Mac では `bash desktop/macos.sh` で `dist/` にインストーラーと SHA-256 を出力します。引数に `1.1.0` などの版を指定できます。
+- Windows は Windows で作った GUI を `dist/Charless.exe` として、[CI と同じ署名確認](../.github/workflows/desktop.yml) を行った Microsoft WebView2 ブートストラッパーを `dist/WebView2Setup.exe` として Linux のビルド環境へ渡します。
+
+### Windows セットアップの作成
 
 Ubuntu x86-64 で、初回のみ次のツールをインストールします。
 
@@ -14,15 +34,15 @@ sudo apt-get install make gcc binutils gcc-mingw-w64-x86-64 fasm libc6-i386 nsis
 
 ```sh
 make test
-make windows-setup
+CHARLESS_GUI=1 make windows-setup
 ```
 
 [ビルドスクリプト](../windows/build.sh) は [FASM](https://github.com/tgrysztar/fasm) のソースを取得し、固定した SHA-256 と照合してから Windows 用アセンブラをビルドします。[NSIS](https://nsis.sourceforge.io/) が [setup.nsi](../windows/setup.nsi) を使い、次の 2 ファイルを作成します。
 
-- `dist/Charless-Setup.exe` — コンパイラ、アセンブラ、各ライセンスを含むインストーラー
+- `dist/Charless-Setup.exe` — エディタ、コンパイラ、アセンブラ、各ライセンスを含むインストーラー
 - `dist/Charless-Setup.exe.sha256` — セットアップの SHA-256
 
-Windows でのインストールと削除は [インストール手順](install.md#windows-x64) を参照してください。
+`CHARLESS_GUI=1` を省くと CLI 単体のセットアップを生成します。Windows でのインストールと削除は [インストール手順](install.md#windows-x64) を参照してください。
 
 ## 公開条件
 
@@ -40,9 +60,9 @@ Windows でのインストールと削除は [インストール手順](install.
 
 ## 検証と公開
 
-1. Linux のテストとインストールを確認し、NSIS で `Charless-Setup.exe` と `Charless-Setup.exe.sha256` を作成します。
+1. Windows x64、Ubuntu amd64・arm64、macOS arm64 の [4 種類のインストーラー](../README.md#デスクトップ版開発版) を作成します。各 OS でインストールし、CLI のヒープ操作と GUI 内の `Hello, World!` の実行を確認します。
 2. Windows で SHA-256、製品情報、バッチ経由のインストール、不正なハッシュの拒否、再インストール、コンパイル、実行、削除を確認します。
-3. テストを通過した成果物を同じ ID で取得し、ハッシュを照合して GitHub Releases の下書きに添付します。公開前後に両方を再取得し、テスト済みファイルとバイト単位で比較します。
+3. テストを通過したインストーラー 4 件と SHA-256 ファイル 4 件を同じワークフローから取得し、ハッシュを照合して GitHub Releases の下書きに添付します。公開前後に全 8 件を再取得し、テスト済みファイルとバイト単位で比較します。
 4. 正式版では [Latest](https://github.com/Saku0512/Charless-cli/releases/latest) とタグの指すコミットを確認します。`install.bat` は Latest から取得します。
 
 同名のリリースや下書きは上書きしません。公開前の照合で失敗した場合は下書きとログを確認してください。公開後の照合に失敗しても自動では取り下げません。

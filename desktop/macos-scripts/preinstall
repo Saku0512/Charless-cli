@@ -1,0 +1,13 @@
+#!/bin/sh
+# Refuse to replace an unrelated command or application on first installation.
+set -eu
+volume=${3%/}
+if ! /usr/sbin/pkgutil --volume "$3" --pkg-info com.saku0512.charless.installer >/dev/null 2>&1; then
+    for file in "$volume/usr/local/bin/63" "$volume/Applications/Charless.app"; do
+        if [ -e "$file" ] || [ -L "$file" ]; then
+            echo "Charless cannot replace the existing $file." >&2
+            exit 1
+        fi
+    done
+fi
+exit 0

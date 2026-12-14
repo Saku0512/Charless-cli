@@ -17,6 +17,7 @@ type Error = String;
 struct Document {
     path: Mutex<Option<PathBuf>>,
     dirty: AtomicBool,
+    confirming: AtomicBool,
 }
 
 fn check(path: &Path) -> Result<String, Error> {
@@ -137,6 +138,29 @@ fn sample_finished(app: AppHandle, ok: bool) {
     }
 }
 
+fn confirm_quit(app: &AppHandle) {
+    if app
+        .state::<Document>()
+        .confirming
+        .swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    let handle = app.clone();
+    app.dialog()
+        .message("保存していない編集内容を破棄して終了しますか？")
+        .buttons(MessageDialogButtons::OkCancel)
+        .show(move |ok| {
+            let doc = handle.state::<Document>();
+            if ok {
+                doc.dirty.store(false, Ordering::SeqCst);
+                handle.exit(0);
+            } else {
+                doc.confirming.store(false, Ordering::SeqCst);
+            }
+        });
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -152,21 +176,21 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.state::<Document>().dirty.load(Ordering::SeqCst) {
                     api.prevent_close();
-                    let win = window.clone();
-                    window
-                        .dialog()
-                        .message("保存していない編集内容を破棄して終了しますか？")
-                        .buttons(MessageDialogButtons::OkCancel)
-                        .show(move |ok| {
-                            if ok {
-                                let _ = win.destroy();
-                            }
-                        });
+                    confirm_quit(window.app_handle());
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("Charless failed to start");
+        .build(tauri::generate_context!())
+        .expect("Charless failed to start")
+        .run(|app, event| {
+            // The macOS Quit menu can bypass the window close request.
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if app.state::<Document>().dirty.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                    confirm_quit(app);
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -176,7 +200,7 @@ mod tests {
     fn preserves_bytes_and_failed_save() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("例 1.63");
-        let source = "900200 日本語\r\n000200\n";
+        let source = "\u{feff}900200 日本語\r\n000200\n";
         write_source(&path, source).unwrap();
         assert_eq!(read_source(&path).unwrap(), source);
         assert!(write_source(&path, &"0".repeat(MAX_SOURCE as usize + 1)).is_err());
@@ -184,5 +208,9 @@ mod tests {
         write_source(&path, "000").unwrap();
         assert_eq!(read_source(&path).unwrap(), "000");
         assert!(write_source(&path.with_extension("txt"), "000").is_err());
+        fs::write(&path, [0xff]).unwrap();
+        assert!(read_source(&path).is_err());
+        fs::write(&path, vec![b'0'; MAX_SOURCE as usize + 1]).unwrap();
+        assert!(read_source(&path).is_err());
     }
 }

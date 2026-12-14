@@ -37,7 +37,9 @@
   import VmWorker from '../lib/vm.worker.js?worker&inline';
   import './playground.css';
 
-  let desktop = false, busy = false, initialRun = true;
+  let desktop = false,
+    busy = false,
+    initialRun = true;
   $: if (desktop) invoke('dirty', { value: modified });
 
   const repo = 'https://github.com/Saku0512/Charless-cli';
@@ -120,12 +122,13 @@
 
   async function safeToReplace() {
     if (!modified) return true;
-    return desktop ? await invoke('discard_changes') : confirm('保存していない編集内容を破棄しますか？');
+    return desktop
+      ? await invoke('discard_changes')
+      : confirm('保存していない編集内容を破棄しますか？');
   }
 
   function loadFile(next) {
     chooser.open = false;
-    if (modified && !confirm('保存していない編集内容を破棄してファイルを開きますか？')) return;
     reset();
     file = next;
     saved = source = next.source;
@@ -137,14 +140,17 @@
     if (busy) return;
     busy = true;
     try {
-      if (!await safeToReplace()) return;
+      if (!(await safeToReplace())) return;
       if (next) loadFile(next);
       else {
         const picked = await invoke('open_document');
         if (picked) loadFile({ name: picked[0], source: picked[1], local: true });
       }
-    } catch(err) { notify(String(err)); }
-    finally { busy = false; }
+    } catch (err) {
+      notify(String(err));
+    } finally {
+      busy = false;
+    }
   }
 
   function newFile() {
@@ -177,14 +183,17 @@
       busy = true;
       try {
         const snapshot = source;
-        const name = await invoke('save_document', {source: snapshot, saveAs: saveAs || !file.local});
+        const name = await invoke('save_document', { source: snapshot, saveAs: saveAs || !file.local });
         if (name) {
           file = { name, local: true };
           saved = snapshot;
           notify(name + ' を保存しました');
         }
-      } catch (err) { notify(String(err)); }
-      finally { busy = false; }
+      } catch (err) {
+        notify(String(err));
+      } finally {
+        busy = false;
+      }
       return;
     }
     saveSource(file.name, source);
@@ -211,7 +220,7 @@
     const first = initialRun;
     initialRun = false;
     function report(ok) {
-      if (desktop && first) invoke('sample_finished', {ok});
+      if (desktop && first) invoke('sample_finished', { ok });
     }
     current.onerror = () => {
       report(false);
@@ -254,7 +263,14 @@
   }
 
   function key(event) {
-    if (event.isComposing) return;
+    if (
+      desktop &&
+      (event.key === 'F5' || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'r'))
+    ) {
+      event.preventDefault();
+      return;
+    }
+    if (busy || event.isComposing) return;
     if (event.key === 'Escape') {
       chooser.open = false;
       if (active) stop();
@@ -307,7 +323,7 @@
 </script>
 
 <svelte:head>
-  <title>Charless Playground</title>
+  <title>Charless {desktop ? 'Desktop' : 'Playground'}</title>
   <meta
     name="description"
     content="数字だけのプログラミング言語 Charless をブラウザで編集・実行できます。"
@@ -330,7 +346,8 @@
   <header>
     <div class="wrap top">
       <h1>
-        <img src={asset('mark.svg')} width="37" height="37" alt="" />Charless <span>{desktop ? 'Desktop' : 'Playground'}</span>
+        <img src={asset('mark.svg')} width="37" height="37" alt="" />Charless
+        <span>{desktop ? 'Desktop' : 'Playground'}</span>
       </h1>
       <nav>
         <a
@@ -359,7 +376,7 @@
     </div>
   </header>
 
-  <main class="wrap">
+  <main class="wrap" inert={busy}>
     <div class="toolbar">
       <details bind:this={chooser}>
         <summary><Layers size={18} />サンプル<ChevronDown size={15} /></summary>
@@ -375,14 +392,20 @@
       <div class="files">
         <input hidden type="file" accept=".63" bind:this={upload} on:change={open} />
         {#if desktop}
-          <button title="新規作成" disabled={busy} on:click={newFile}><FilePlus2 size={17}/><span>新規</span></button>
+          <button title="新規作成" disabled={busy} on:click={newFile}>
+            <FilePlus2 size={17} /><span>新規</span>
+          </button>
         {/if}
-        <button title="開く" disabled={busy} on:click={() => desktop ? replace() : upload.click()}>
+        <button title="開く" disabled={busy} on:click={() => (desktop ? replace() : upload.click())}>
           <FolderOpen size={18} /><span>開く</span>
         </button>
-        <button title="保存" disabled={busy} on:click={() => save()}>{#if desktop}<Save size={17}/>{:else}<Download size={17} />{/if}<span>保存</span></button>
+        <button title="保存" disabled={busy} on:click={() => save()}>
+          {#if desktop}<Save size={17} />{:else}<Download size={17} />{/if}<span>保存</span>
+        </button>
         {#if desktop}
-          <button title="名前を付けて保存" disabled={busy} on:click={() => save(true)}><SaveAll size={17}/><span>名前を付けて保存</span></button>
+          <button class="save-as" title="名前を付けて保存" disabled={busy} on:click={() => save(true)}>
+            <SaveAll size={17} /><span>名前を付けて保存</span>
+          </button>
         {/if}
       </div>
       <div class="actions">
@@ -503,7 +526,11 @@
     </div>
     <footer>
       <span><Cpu size={16} /> WebAssembly VM</span>
-      <span><ShieldCheck size={16} />{desktop ? 'コードは端末内で実行されます' : 'コードはブラウザ内で実行されます'}</span>
+      <span>
+        <ShieldCheck size={16} />{desktop
+          ? 'コードは端末内で実行されます'
+          : 'コードはブラウザ内で実行されます'}
+      </span>
       <span><Keyboard size={16} />{shortcut} + Enter で実行</span>
     </footer>
   </main>

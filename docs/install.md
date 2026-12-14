@@ -2,6 +2,46 @@
 
 [Windows x64](#windows-x64) · [Linux x86-64](#linux-x86-64) · [インストール後の動作確認](../README.md#hello-world)
 
+## デスクトップ版（開発版）
+
+[Native builds](https://github.com/Saku0512/Charless-cli/actions/workflows/native.yml) で対象のコミットの成功した実行を開き、GitHub にログインして **Artifacts** から自分の OS の ZIP をダウンロードし、展開します。Windows は `Charless-Setup`、Linux は `Charless-linux-amd64` または `Charless-linux-arm64`、Mac は `Charless-macos-arm64` を選びます。v1.0.0 の Windows インストーラーは CLI のみです。
+
+インストーラーは未署名です。配布元を確認し、同梱の `.sha256` と照合してください。OS が警告を表示したりインストールを制限したりすることがあります。
+
+起動後は `.63` ファイルを新規作成・編集し、実行ボタンで動かせます。エディタは Web 版と同じ VM を内蔵しており、実行中に通信は不要です。ファイルは UTF-8 で最大 1 MiB です。
+
+| 操作 | Windows・Linux | macOS |
+| --- | --- | --- |
+| 新規作成・開く | Ctrl+N・Ctrl+O | ⌘N・⌘O |
+| 保存・名前を付けて保存 | Ctrl+S・Ctrl+Shift+S | ⌘S・⌘Shift+S |
+| 実行・入力を送信 | Ctrl+Enter | ⌘Enter |
+| 停止 | Esc | Esc |
+
+### Windows のデスクトップ版
+
+展開したフォルダーで下記 [Windows の照合手順](#セットアップでインストールする) の手順 2 を実行します。スタートメニューの「Charless」から GUI を、新しく開いた PowerShell から `63.exe run hello.63` を使えます。WebView2 がない場合はセットアップ中に Microsoft から取得するため、インターネット接続が必要です。更新・削除は [Windows の手順](#配置先と更新削除) で両方に適用されます。
+
+### Ubuntu 24.04（amd64・arm64）
+
+展開したフォルダーで実行します。APT が WebKitGTK などの依存パッケージを解決します。
+
+```sh
+pkg="Charless-linux-$(dpkg --print-architecture).deb"
+sha256sum -c "$pkg.sha256" && sudo apt install "./$pkg"
+```
+
+アプリ一覧の「Charless」または `/usr/bin/charless` から起動します。CLI は `/usr/bin/63` です。過去に `install.sh` を使った場合は `command -v 63` でどちらが優先されるか確認してください。新しい版の導入も同じ手順です。`sudo apt remove charless` で両方を削除できます。
+
+### macOS（Apple Silicon）
+
+展開したフォルダーで次のコマンドを実行します。`OK` と表示されたら `Charless-macos-arm64.pkg` を開いてインストールします。管理者権限が必要です。初回は既存の `/usr/local/bin/63` や `/Applications/Charless.app` があると上書きを避けるためインストールを中止します。Developer ID 署名・公証はありません。
+
+```sh
+shasum -a 256 -c Charless-macos-arm64.pkg.sha256
+```
+
+「アプリケーション」の `Charless.app` から起動します。CLI は `/usr/local/bin/63` です。更新時は新しいパッケージを実行します。削除時はアプリを終了し、`/Applications/Charless.app` をゴミ箱に移動します。`pkgutil --files com.saku0512.charless.installer` で配置先を確認し、CLI がこのパッケージのものである場合のみ `sudo rm /usr/local/bin/63` を実行してから `sudo pkgutil --forget com.saku0512.charless.installer` で記録を削除します。
+
 ## Windows x64
 
 管理者権限、WSL、GCC、winget は不要です。インストーラーとコンパイラは Windows 上で直接動作します。

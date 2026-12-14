@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
-# Run only after testing the exact installer artifact on Windows.
+# Run only after testing all four installers.
 set -euo pipefail
 tag=$1
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected vMAJOR.MINOR.PATCH' >&2; exit 1; }
 [[ $GITHUB_EVENT_NAME == push ]]
-exe=Charless-Setup.exe
-sum=$exe.sha256
-test -s "$exe"
-sha256sum "$exe" | cmp - "$sum"
+source "$(dirname "$0")/installer-assets.sh"
 
 # Never publish somebody else's draft or replace an existing release.
 if gh release view "$tag" >/dev/null 2>&1; then
@@ -20,7 +17,7 @@ if [[ -f $notes_file ]]; then
     grep -q 'Code signing policy' "$notes_file"
     notes=(--notes-file "$notes_file")
 else
-    notes=(--generate-notes --notes "Charless-Setup.exe is an unsigned Windows x64 installer. Verify its SHA-256 checksum before installation.
+    notes=(--generate-notes --notes "Windows x64, Ubuntu amd64/arm64 and macOS arm64 installers include the editor and CLI. These installers are unsigned (未署名). Verify the matching SHA-256 checksum before installation.
 
 [Code signing policy](https://github.com/Saku0512/Charless-cli/blob/$tag/docs/code-signing.md)")
 fi
@@ -40,13 +37,8 @@ else
     create=(--verify-tag)
     publish=(--tag "$tag" --verify-tag)
 fi
-gh release create "$tag" --draft "${create[@]}" --title "Charless $tag" "${notes[@]}" "$exe" "$sum"
-verify_assets() {
-    gh release download "$tag" --dir "$1" --pattern "$exe" --pattern "$sum"
-    cmp "$exe" "$1/$exe"
-    cmp "$sum" "$1/$sum"
-}
+gh release create "$tag" --draft "${create[@]}" --title "Charless $tag" "${notes[@]}" "${assets[@]}"
 verify_assets draft
 gh release edit "$tag" --draft=false "${publish[@]}"
 verify_assets published
-sha256sum "$exe"
+sha256sum "${installers[@]}"

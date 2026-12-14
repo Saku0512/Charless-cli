@@ -42,11 +42,13 @@ gh() {
             [[ "${*:4:5}" == "--draft --target $GITHUB_SHA --prerelease --latest=false" ]] || return 2
             [[ ${11} == --notes-file && -s ${12} ]] || return 2
             mkdir remote
-            cp "${13}" "${14}" remote/ ;;
+            [[ $# == 20 ]] || return 2
+            cp "${@:13}" remote/ ;;
         download)
             mkdir "$5"
-            cp "remote/$7" "remote/$9" "$5/"
-            if [[ $scenario == corrupt ]]; then echo bad >>"$5/$7"; fi ;;
+            [[ $# == 21 ]] || return 2
+            for i in {7..21..2}; do cp "remote/${!i}" "$5/"; done
+            if [[ $scenario == corrupt ]]; then echo bad >>"$5/Charless-macos-arm64.pkg"; fi ;;
         edit)
             [[ "${*:4}" == "--draft=false --target $GITHUB_SHA --prerelease --latest=false" ]] || return 2
             test -d draft ;;
@@ -55,11 +57,16 @@ gh() {
 }
 export -f gh
 export scenario
-for scenario in ok existing corrupt stable pr; do
+for scenario in ok incomplete existing corrupt stable pr; do
     mkdir "$work/$scenario"
     cd "$work/$scenario"
     printf fixture >Charless-Setup.exe
     sha256sum Charless-Setup.exe >Charless-Setup.exe.sha256
+    for f in Charless-linux-amd64.deb Charless-linux-arm64.deb Charless-macos-arm64.pkg; do
+        printf 'fixture %s' "$f" >"$f"
+        sha256sum "$f" >"$f.sha256"
+    done
+    if [[ $scenario == incomplete ]]; then rm Charless-linux-arm64.deb; fi
     touch calls
     candidate=$tag
     event=push

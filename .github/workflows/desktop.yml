@@ -95,6 +95,7 @@ jobs:
         name: Install Debian package and run both entry points
         run: |
           bash desktop/linux.sh "$VERSION"
+          (cd dist && sha256sum -c *.deb.sha256)
           sudo apt-get install -y ./dist/*.deb
           test "$( /usr/bin/63 run tests/heap.63 )" = 42
           if [ "$(uname -m)" = x86_64 ]; then
@@ -108,7 +109,9 @@ jobs:
         name: Install macOS package and run both entry points
         run: |
           bash desktop/macos.sh "$VERSION"
+          (cd dist && shasum -a 256 -c *.pkg.sha256)
           sudo installer -pkg dist/Charless-macos-arm64.pkg -target /
+          codesign --verify --deep --strict /Applications/Charless.app
           test "$(/usr/local/bin/63 run tests/heap.63)" = 42
           python3 -c 'import subprocess; subprocess.run(["/Applications/Charless.app/Contents/MacOS/Charless", "--smoke-test"], timeout=90, check=True)'
       - uses: actions/upload-artifact@v4

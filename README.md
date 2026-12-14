@@ -10,6 +10,19 @@ Charless は、数字だけでプログラムを書くスタック型言語で�
 
 ## インストール
 
+### デスクトップ版（開発版）
+
+1 回のインストールで、オフラインで編集・実行できる **Charless** と、ターミナルで使う **`63`** が入ります。v1.0.0 には GUI は含まれません。
+
+| OS | インストーラー | CLI |
+| --- | --- | --- |
+| Windows x64 | `Charless-Setup.exe` | `63 run`・コンパイル |
+| Ubuntu 24.04 amd64 | `Charless-linux-amd64.deb` | `63 run`・コンパイル |
+| Ubuntu 24.04 arm64 | `Charless-linux-arm64.deb` | `63 run` |
+| macOS Apple Silicon | `Charless-macos-arm64.pkg` | `63 run` |
+
+[開発版の入手方法・インストール・削除](docs/install.md#デスクトップ版開発版) · [デスクトップ版のビルド](docs/release.md)
+
 ### Windows x64
 
 [最新の正式版](https://github.com/Saku0512/Charless-cli/releases/latest) から `Charless-Setup.exe` と `Charless-Setup.exe.sha256` を取得し、[SHA-256 の照合とセットアップ](docs/install.md#windows-x64) に従ってください。[コマンドプロンプトからのインストール](docs/install.md#コマンドプロンプトからインストールする) にも対応しています。WSL や GCC は不要です。
@@ -18,7 +31,7 @@ Charless は、数字だけでプログラムを書くスタック型言語で�
 
 ### Linux x86-64
 
-[必要なツール](docs/install.md#linux-x86-64) を用意し、次のコマンドで `main` ブランチからビルドします。
+CLI だけをインストールする場合は、[必要なツール](docs/install.md#linux-x86-64) を用意し、次のコマンドで `main` ブランチからビルドします。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/install.sh | sh
@@ -44,7 +57,7 @@ export PATH="$HOME/.local/bin:$PATH"
 .\63.out.exe
 ```
 
-### Linux
+### Linux x86-64 での実行
 
 ```sh
 63 hello.63
@@ -65,7 +78,7 @@ Hello, World!
 - [インストール・更新・削除](docs/install.md) — `install.bat`、バージョン指定、配置先
 - [コンパイラの使い方とサンプル](docs/usage.md) — 計算、文字列比較、配列、アセンブリ出力
 - [言語仕様と命令セット](command-set.md) · [エラーコード一覧](docs/errors.md)
-- [Windows 版のビルドとリリース](docs/release.md) · [Code signing policy](docs/code-signing.md)
+- [各 OS のビルドとリリース](docs/release.md) · [Code signing policy](docs/code-signing.md)
 
 ## ライセンス
 

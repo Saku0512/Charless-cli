@@ -31,6 +31,6 @@ codesign --force --sign - "$stage/root/usr/local/bin/63"
 name=Charless-macos-arm64.pkg
 pkgbuild --analyze --root "$stage/root" "$stage/components.plist"
 /usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$stage/components.plist"
-pkgbuild --root "$stage/root" --install-location / --component-plist "$stage/components.plist" \
+pkgbuild --root "$stage/root" --install-location / --scripts desktop/macos-scripts --component-plist "$stage/components.plist" \
     --identifier com.saku0512.charless.installer --version "$version" "dist/$name"
 (cd dist && shasum -a 256 "$name" > "$name.sha256")

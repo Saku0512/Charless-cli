@@ -20,10 +20,11 @@ for (const name of [
   '@lucide/svelte',
   'svelte',
   '@sveltejs/kit',
+  '@tauri-apps/api',
 ]) {
   const dir = 'node_modules/' + name;
   if (!existsSync(dir)) continue;
-  const path = ['LICENSE', 'LICENSE.md', 'LICENSE.txt']
+  const path = ['LICENSE', 'LICENSE.md', 'LICENSE.txt', 'LICENSE-MIT']
     .map((file) => dir + '/' + file)
     .find(existsSync);
   if (!path) throw new Error('Missing license for ' + name);
