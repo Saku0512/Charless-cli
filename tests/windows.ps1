@@ -65,6 +65,10 @@ try {
     Test-Program '50020099010200500200990102008012007012009907420001020026520070020099086200010200266200000200' 'B'
     Test-Program '101200020200' '-12345678901' '-12345678901'
     Test-Program '102200030200' 'ab' '297298'
+    Test-Program '102200102200800200020200' '1' '265 265'
+    Test-Program '102200102200800200020200' '0' '265 266'
+    Test-Program '102200102200800200020200' '0' '265 265266'
+    Test-Program '102200102200800200020200' '1' '10 10'
     $heap = [IO.File]::ReadAllText("$PSScriptRoot\heap.63")
     Test-Program $heap '42'
     $alloc = '5002009902200 520200 5102009900200'
@@ -81,7 +85,8 @@ try {
             throw "Expected heap diagnostic $diagnostic"
         }
     }
-    Test-HeapError '5002009900200' '520' '5200'
+    Test-HeapError "$alloc $ptr 521200 $ptr $ptr " '800' '5203'
+    Test-HeapError '5002009900200'  '520' '5200'
     Test-HeapError "$alloc $ptr 5002009902200 600200 " '524' '5202'
     Test-HeapError "$alloc $ptr 521200 $ptr " '521' '5203'
     Test-HeapError "$alloc $ptr 5002009901200 522200 501200 $ptr " '524' '5203'

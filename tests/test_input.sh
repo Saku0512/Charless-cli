@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 compiler="$PWD/63"
+sample="$PWD/tests/eqs.63"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -13,10 +14,22 @@ check() {
     cmp expected actual
 }
 
+"$compiler" -s "$sample" >/dev/null
+"$compiler" eqs.s -o eqs >/dev/null
+test "$(printf '265 265\n' | ./eqs)" = 1
+test "$(printf '265 266\n' | ./eqs)" = 0
+
 check 101200101200600200020200 '2 4\n' '6\n'
 check 100200020200100200020200 '297 265\n' '97\n65\n'
 check 100200040200 '3101\n' 'e'
 check 102200030200102200030200 '265 297298\n' 'A\nab\n'
+# Compare distinct allocations, prefixes, a multibyte character and empty strings.
+check 102200102200800200020200 '265 265' '1\n'
+check 102200102200800200020200 '265 266' '0\n'
+check 102200102200800200020200 '265 265266' '0\n'
+check 102200102200800200020200 '31953169 31953169' '1\n'
+check 102200102200800200020200 '10 10' '1\n'
+check 102200102200030200030200 '265 266' 'B\nA\n'
 check 101200020200101200020200 '0 -42\n' '0\n-42\n'
 
 check 5002009909223372036854775807200020200 '' '9223372036854775807\n'

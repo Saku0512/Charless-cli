@@ -230,10 +230,11 @@ int integer_op(const Services *io, int op, uintptr_t *top, uintptr_t arg) {
     Integer *b = (Integer *)top[0];
     Integer *n = NULL;
     switch (op) {
-        case 30: case 520: case 521: case 522: case 523: case 524:
+        case 30: case 102: case 800:
+            return string_op(io, (Heap *)arg, op, top);
+        case 520: case 521: case 522: case 523: case 524:
             return heap_op(io, (Heap *)arg, op, top);
         case 100: n = from_word(io, arg); break;
-        case 102: n = from_word(io, 1); break; // virtual input buffer
         case 101: return read_integer(io, top);
         case 500: n = literal(io, (const char *)arg); break;
         case 510: {

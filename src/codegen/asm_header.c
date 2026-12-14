@@ -39,10 +39,10 @@ static void integer_runtime(FILE *out) {
 // rcx carries a literal, variable address, input word or heap state. The helper
 // writes its result into the appropriate stack slot before we adjust rsp.
 void emit_integer(FILE *out, int opcode) {
+    if (opcode == 30 || opcode == 102 || opcode == 800 ||
+        (opcode >= 520 && opcode <= 524))
+        fputs("    lea rcx, [rip + heap_state]\n", out);
     switch (opcode) {
-        case 30: case 520: case 521: case 522: case 523: case 524:
-            fputs("    lea rcx, [rip + heap_state]\n", out);
-            break;
         case 100: case 101: case 102: case 500: case 511:
             fputs("    push 0\n", out);
             break;
@@ -60,7 +60,7 @@ void emit_integer(FILE *out, int opcode) {
         fputs("    add rsp, 16\n", out);
     else if (opcode == 20 || opcode == 30 || opcode == 501 || opcode == 510 ||
         opcode == 521 || opcode == 522 ||
-        (opcode >= 600 && opcode <= 604) || (opcode >= 801 && opcode <= 805))
+        (opcode >= 600 && opcode <= 604) || (opcode >= 800 && opcode <= 805))
         fputs("    add rsp, 8\n", out);
 }
 
