@@ -10,6 +10,8 @@ Windows x64 ではコンパイラも生成したプログラムもネイティ�
 
 ### Windows x64
 
+**[v1.0.0-rc.1](https://github.com/Saku0512/Charless-cli/releases/tag/v1.0.0-rc.1) は未署名のテスト版です。** 発行元を確認できないため、Windows が警告を表示する場合があります。RC はリリースページの手順で SHA-256 を確認してから使用してください。`install.bat` は署名済みの正式版専用です。
+
 1. [GitHub Releases](https://github.com/Saku0512/Charless-cli/releases) の **Assets** から `Charless-Setup.exe` をダウンロードします。
 2. ダブルクリックしてセットアップを完了します。管理者権限は不要です。
 3. ターミナルを開き直して、[Hello, World!](#hello-world) の例を実行します。

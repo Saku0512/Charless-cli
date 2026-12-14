@@ -4,6 +4,9 @@ set -euo pipefail
 tag=v0.0.0
 if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
     tag=${GITHUB_REF_NAME:?Missing tag}
+elif [[ -n ${CHARLESS_RC:-} ]]; then
+    [[ $CHARLESS_RC =~ ^(v[0-9]+\.[0-9]+\.[0-9]+)-rc\.[1-9][0-9]*$ ]] || exit 1
+    tag=${BASH_REMATCH[1]}
 fi
 part='(0|[1-9][0-9]{0,4})'
 if [[ ! $tag =~ ^v$part\.$part\.$part$ ]] ||

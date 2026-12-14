@@ -31,5 +31,7 @@ flags=(-std=c11 -Wall -Wextra -municode -Os -s -static -Wl,--no-insert-timestamp
     -o "$out/63.exe" windows/compiler.c src/{tokenizer,vm,utils}.c \
     src/codegen/*.c src/codegen/opecodes/*/*.c
 "$cc" "${flags[@]}" -o "$out/path.exe" windows/path.c -ladvapi32 -luser32
-makensis -V2 -DCHARLESS_VERSION="$version" -INPUTCHARSET UTF8 windows/setup.nsi
+display=$version
+if [[ -n ${CHARLESS_RC:-} ]]; then display=${CHARLESS_RC#v}; fi
+makensis -V2 -DCHARLESS_DISPLAY="$display" -DCHARLESS_VERSION="$version" -INPUTCHARSET UTF8 windows/setup.nsi
 (cd "$out" && sha256sum Charless-Setup.exe > Charless-Setup.exe.sha256)
