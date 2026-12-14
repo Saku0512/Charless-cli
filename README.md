@@ -10,19 +10,25 @@ Windows x64 ではコンパイラも生成したプログラムもネイティ�
 
 ### Windows x64
 
-**[v1.0.0-rc.1](https://github.com/Saku0512/Charless-cli/releases/tag/v1.0.0-rc.1) は未署名のテスト版です。** 発行元を確認できないため、Windows が警告を表示する場合があります。RC はリリースページの手順で SHA-256 を確認してから使用してください。`install.bat` は署名済みの正式版専用です。
+**Windows 版は正式版・RC 版ともに未署名です。** Windows が発行元を確認できず、警告を表示する場合があります。SHA-256 でダウンロードした内容の一致を確認できますが、発行元の証明にはなりません。[Code signing policy](docs/code-signing.md) も参照してください。
 
-1. [GitHub Releases](https://github.com/Saku0512/Charless-cli/releases) の **Assets** から `Charless-Setup.exe` をダウンロードします。
-2. ダブルクリックしてセットアップを完了します。管理者権限は不要です。
-3. ターミナルを開き直して、[Hello, World!](#hello-world) の例を実行します。
+1. [最新の正式版](https://github.com/Saku0512/Charless-cli/releases/latest) の **Assets** から `Charless-Setup.exe` と `Charless-Setup.exe.sha256` を同じフォルダーに保存します。
+2. そのフォルダーで PowerShell を開き、以下のコマンドで SHA-256 を照合します。一致した場合のみセットアップが起動します。
 
-セットアップは `%LOCALAPPDATA%\Programs\Charless` に `63.exe` とアセンブラを配置し、ユーザーの `PATH` に追加します。更新には新しいセットアップを実行します。削除は Windows の「インストールされているアプリ」から行えます。
+```powershell
+& {
+    $hash = (Get-FileHash .\Charless-Setup.exe -Algorithm SHA256 -ErrorAction Stop).Hash
+    $expected = (Get-Content .\Charless-Setup.exe.sha256 -Raw -ErrorAction Stop).TrimEnd()
+    if ($expected -ne "$hash  Charless-Setup.exe") { throw 'SHA-256 mismatch' }
+    Start-Process .\Charless-Setup.exe
+}
+```
 
-SignPath Foundation への申請を準備しています。[Code signing policy](docs/code-signing.md) に署名の対象、担当者、プライバシー方針を記載しています。正式版はタイムスタンプ付きの Authenticode 署名を検証してから公開します。公開前に [Native builds](https://github.com/Saku0512/Charless-cli/actions/workflows/native.yml) の成果物を使う場合、`Charless-Setup` は未署名のテスト用です。署名検証まで完了した成果物は `Charless-Signed` です。
+セットアップは `%LOCALAPPDATA%\Programs\Charless` に `63.exe` とアセンブラを配置し、ユーザーの `PATH` に追加します。管理者権限は不要です。ターミナルを開き直して [Hello, World!](#hello-world) を実行してください。更新には新しいセットアップを使います。削除は Windows の「インストールされているアプリ」から行えます。
 
 #### コマンドプロンプトからインストールする
 
-次のコマンドはユーザーの `PATH` にインストール先を追加します。最新リリースにセットアップと SHA-256 ファイルがある場合、以下のコマンドで `install.bat` が両方を取得し、有効な埋め込み署名、タイムスタンプ、ハッシュを確認してからサイレントインストールします。ダウンロード済みのセットアップは `Charless-Setup.exe /S` で実行できます。
+`install.bat` は最新の正式版からセットアップと SHA-256 ファイルを取得します。照合に成功すると未署名であることを表示してサイレントインストールし、ユーザーの `PATH` にインストール先を追加します。プレリリースは取得しません。
 
 ```bat
 curl.exe -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/install.bat -o install.bat && call install.bat
@@ -169,13 +175,11 @@ make windows-setup
 
 [Native builds](.github/workflows/native.yml) は Linux のテスト後に同じ `make windows-setup` を実行します。Windows ランナーでチェックサムを検証し、インストール、再インストール、コンパイル、生成したプログラムの実行、アンインストールをテストします。
 
-PR では未署名・自己署名のセットアップが拒否されることを確認し、GitHub Releases への公開処理をオフラインでテストします。
-
-`main` で手動実行時に `verify_signing` を有効にすると、公開せずに SignPath での署名、発行元とタイムスタンプの検証、署名後の SHA-256 再計算、Windows での再テストまで行います。`v1.0.0` 形式のタグを push した場合のみ、同じ検証を通過した 2 ファイルを下書きから再取得して照合し、公開します。[署名の設定とリリース手順](docs/release.md) を参照してください。
+PR では未署名のセットアップと `install.bat` をテストし、公開処理をオフラインで検証します。正式版・RC 版ともにテスト済みの成果物を GitHub Releases の下書きに添付し、公開前後に再取得して照合します。[リリース手順](docs/release.md) を参照してください。
 
 ## Debianパッケージの署名確認
 
-CharlessのDebianパッケージ（`.deb`ファイル）はGPG署名されています。ダウンロードしたパッケージの署名を確認するには、以下の手順を実行してください。
+以下は過去の Debian パッケージ向けの GPG 署名確認手順です。Windows 版や `install.sh` でのソースビルドには適用されません。
 
 ### 1. 公開鍵のインポート
 
