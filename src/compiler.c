@@ -10,8 +10,9 @@
 #include "codegen/codegen.h"
 #include "linker.h"
 #include "utils.h"
+#include "run.h"
 
-// fail() exits from inside the parser too. Only remove files created by us.
+// Only remove temporary files created by us, including on parse failure.
 static char *temporary;
 
 static void cleanup(void) {
@@ -57,6 +58,7 @@ int main(int argc, char *argv[]) {
     int output_asm = 0; // Flag to output assembly instead of object file
 
     // Parse command-line arguments
+    if (argc > 1 && !strcmp(argv[1], "run")) return run_command(argc, argv);
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0) {
             if (i + 1 < argc) {
@@ -97,26 +99,7 @@ int main(int argc, char *argv[]) {
         return 0;
     }
 
-    FILE *file = fopen(input_filename, "r");
-    if (file == NULL) {
-        fail(ERR_OPEN_INPUT);
-    }
-
-    if (fseek(file, 0, SEEK_END) != 0) fail(ERR_READ);
-    long file_size = ftell(file);
-    if (file_size < 0 || fseek(file, 0, SEEK_SET) != 0) fail(ERR_READ);
-
-    char *code = malloc(file_size + 1);
-    if (code == NULL) {
-        fail(ERR_MEMORY);
-    }
-
-    if (fread(code, 1, file_size, file) != (size_t)file_size) fail(ERR_READ);
-    char *nul = memchr(code, 0, file_size);
-    if (nul) fail_at(ERR_DIGIT, 0, (size_t)(nul - code) + 1);
-    code[file_size] = '\0';
-    fclose(file);
-
+    char *code = read_source(fopen(input_filename, "rb"));
     if (atexit(cleanup) != 0) fail(ERR_OPEN_OUTPUT);
     FILE *out_file = open_assembly(output_asm ? output_filename : NULL);
     generate_code(out_file, code);

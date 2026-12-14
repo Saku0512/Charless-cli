@@ -10,6 +10,16 @@ permissions:
   contents: read
 
 jobs:
+  vm:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: uname -sm && make CC=cc test-vm
+
   build:
     runs-on: ubuntu-24.04
     outputs:
@@ -42,6 +52,10 @@ jobs:
           fi
           version=$(bash windows/version.sh)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check VM memory safety
+        run: |
+          make test-vm CFLAGS='-std=c11 -Wall -Wextra -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie'
+          make clean
       - run: make test
       - name: Install and test Linux CLI
         env:
@@ -54,6 +68,7 @@ jobs:
           echo 50020099042200020200 > sample.63
           "$CHARLESS_PREFIX/bin/63" sample.63
           test "$(./63.out)" = 42
+          test "$("$CHARLESS_PREFIX/bin/63" run sample.63)" = 42
       - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 fasm nsis libc6-i386
       - name: Build Windows installer with NSIS
         run: make windows-setup
@@ -88,7 +103,7 @@ jobs:
     if: >-
       github.event_name == 'push' && needs.build.outputs.stable != '' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [build, windows]
+    needs: [build, windows, vm]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -112,7 +127,7 @@ jobs:
 
   prerelease:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build.outputs.rc != ''
-    needs: [build, windows]
+    needs: [build, windows, vm]
     runs-on: ubuntu-latest
     permissions:
       contents: write

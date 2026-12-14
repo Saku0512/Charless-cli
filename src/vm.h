@@ -1,27 +1,25 @@
 #ifndef VM_H
 #define VM_H
 
-#include <stdio.h>
-#include <stdlib.h> // for exit()
+#include "tokenizer.h"
+#include <stdint.h>
 
-// --- 仮想マシン(VM)の定義 ---
-#define STACK_SIZE 256
-#define MEMORY_SIZE 256
+typedef struct VM VM;
+typedef enum { VM_RUNNING, VM_HALTED, VM_ERROR } VMStatus;
 
-extern long stack[STACK_SIZE];
-extern int sp;
-extern long memory[MEMORY_SIZE];
-extern char *ip;
+// A VM borrows an immutable Program until vm_destroy. Callbacks follow
+// getchar/putchar conventions. No parse or step error exits the host.
+VM *vm_create(const Program *program, int (*read_char)(void), int (*write_char)(int));
+void vm_destroy(VM *vm);
+VMStatus vm_step(VM *vm);
+Diagnostic vm_location(const VM *vm);
+size_t vm_depth(const VM *vm);
 
-// --- スタック操作 ---
-void push(long value);
-long pop();
+// Decimal snapshots include the sign. Return required bytes including NUL,
+// or zero for invalid indices/addresses. A NULL buffer queries the size.
+size_t vm_stack(const VM *vm, size_t from_top, char *buffer, size_t size);
+size_t vm_variable(const VM *vm, size_t id, char *buffer, size_t size);
+size_t vm_cell(const VM *vm, uint64_t address, char *buffer, size_t size);
+uint64_t vm_block(const VM *vm, size_t index, uint32_t *count);
 
-// Arithmetic operations (stack-based)
-void add_op();
-void sub_op();
-void mul_op();
-void div_op();
-void mod_op();
-
-#endif // VM_H
+#endif

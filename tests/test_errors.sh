@@ -22,12 +22,14 @@ expect_error() {
 source_error() {
     printf '%s' "$2" >bad.63
     expect_error "$1" "$compiler" bad.63
+    expect_error "$1" "$compiler" run bad.63
 }
 
 runtime_error() {
     printf '%s' "$2" >run.63
     "$compiler" run.63 -o run >/dev/null
     expect_error "$1" ./run
+    expect_error "$1" "$compiler" run run.63
 }
 
 expect_error 10010000 "$compiler"
@@ -101,6 +103,7 @@ printf "101200020200" > read.63
 expect_error 61011011 ./63.out </dev/null
 for bad in abc 12x - +; do
     printf '%s' "$bad" | expect_error 61011011 ./63.out
+    printf '%s' "$bad" | expect_error 61011011 "$compiler" run read.63
 done
 
 echo "All numeric diagnostic tests passed!"

@@ -1,6 +1,4 @@
 #include "asm_header.h"
-#include "../tokenizer.h"
-#include "../vm.h"
 
 #ifdef CHARLESS_PE64
 #include "../../windows/pe64.h"
@@ -38,15 +36,12 @@ static void integer_runtime(FILE *out) {
 
 // rcx carries a literal, variable address, input word or heap state. The helper
 // writes its result into the appropriate stack slot before we adjust rsp.
-void emit_integer(FILE *out, int opcode) {
+void emit_integer(FILE *out, const Instruction *ins) {
+    int opcode = ins->opcode;
     if (opcode == 30 || opcode == 102 || opcode == 800 ||
         (opcode >= 520 && opcode <= 524))
         fputs("    lea rcx, [rip + heap_state]\n", out);
-    switch (opcode) {
-        case 100: case 101: case 102: case 500: case 511:
-            fputs("    push 0\n", out);
-            break;
-    }
+    if (!ins->inputs && ins->outputs) fputs("    push 0\n", out);
     fprintf(out, "    lea rdi, [rip + numeric_api]\n"
                  "    mov esi, %d\n"
                  "    mov rdx, rsp\n"
@@ -55,13 +50,10 @@ void emit_integer(FILE *out, int opcode) {
                  "    mov ecx, %d\n"
                  "    mov r8, %zu\n"
                  "    test eax, eax\n"
-                 "    jnz .Lerror\n", opcode, opcode, opcode_position());
-    if (opcode == 523)
-        fputs("    add rsp, 16\n", out);
-    else if (opcode == 20 || opcode == 30 || opcode == 501 || opcode == 510 ||
-        opcode == 521 || opcode == 522 ||
-        (opcode >= 600 && opcode <= 604) || (opcode >= 800 && opcode <= 805))
-        fputs("    add rsp, 8\n", out);
+                 "    jnz .Lerror\n", opcode, opcode, ins->position);
+    // PRINT_CHAR and conditional jumps consume the result with a pop.
+    if (ins->inputs > ins->outputs && opcode != 40 && opcode != 701 && opcode != 702)
+        fprintf(out, "    add rsp, %u\n", (ins->inputs - ins->outputs) * 8);
 }
 
 void asm_header(FILE *out) {
@@ -128,7 +120,7 @@ void asm_header(FILE *out) {
 #endif
 }
 
-void emit_input(FILE *out, int opcode) {
+void emit_input(FILE *out, const Instruction *ins) {
     fprintf(out, "    lea rdi, [rip + input_format_str]\n"
                  "    lea rsi, [rip + input_buffer]\n"
                  "    call .Lscanf\n"
@@ -138,7 +130,7 @@ void emit_input(FILE *out, int opcode) {
                  "    cmp eax, 1\n"
                  "    jne .Lerror\n"
                  "    lea rsi, [rip + input_buffer]\n",
-            ERR_INPUT, opcode, opcode_position());
+            ERR_INPUT, ins->opcode, ins->position);
 }
 
 void asm_footer(FILE *out_file) {

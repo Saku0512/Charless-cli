@@ -56,10 +56,16 @@ try {
     $env:Path = "$userPath;$env:Path"
     $cc = (Get-Command '63.exe' -CommandType Application).Source
     if ($cc -ne "$dir\63.exe") { throw 'Incorrect compiler path' }
-    function Invoke-Program($file, $stdinText) {
+    function Invoke-Program($file, $stdinText, $source = $null) {
         # Report CreateProcess errors directly, without shell fallback.
         $process = [System.Diagnostics.Process]::new()
         $process.StartInfo.FileName = (Resolve-Path $file).Path
+        # Push-Location changes the PowerShell location, not the .NET process directory.
+        $process.StartInfo.WorkingDirectory = $PWD.ProviderPath
+        if ($source) {
+            $process.StartInfo.ArgumentList.Add('run')
+            $process.StartInfo.ArgumentList.Add($source)
+        }
         $process.StartInfo.UseShellExecute = $false
         $process.StartInfo.RedirectStandardInput = $true
         $process.StartInfo.RedirectStandardOutput = $true
@@ -80,6 +86,8 @@ try {
         if ($LASTEXITCODE) { throw "Compile failed for $code" }
         $actual = Invoke-Program .\63.out.exe $stdinText
         if ($actual -cne $expected) { throw "$code produced [$actual]" }
+        $direct = Invoke-Program $cc $stdinText '例 1.63'
+        if ($direct -cne $actual) { throw "VM produced [$direct] for $code" }
     }
     Test-Program '01020027231013108310831112442322873111311431083100233200' 'Hello, World!'
     Test-Program '5002009904294967296200020200' '4294967296'
@@ -116,6 +124,10 @@ try {
         $diagnostic = "$expected$op" + ($prefix.Length + 1)
         if ($LASTEXITCODE -ne 1 -or (Get-Content err) -ne $diagnostic) {
             throw "Expected heap diagnostic $diagnostic"
+        }
+        & $cc run heap.63 2>err
+        if ($LASTEXITCODE -ne 1 -or (Get-Content err) -ne $diagnostic) {
+            throw "Expected VM diagnostic $diagnostic"
         }
     }
     Test-HeapError "$alloc $ptr 521200 $ptr $ptr " '800' '5203'

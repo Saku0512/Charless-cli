@@ -12,6 +12,8 @@ check() {
     printf '%b' "$2" | ./63.out >actual
     printf '%b' "$3" >expected
     cmp expected actual
+    printf '%b' "$2" | "$compiler" run input.63 >vm
+    cmp actual vm
 }
 
 "$compiler" -s "$sample" >/dev/null

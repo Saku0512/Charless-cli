@@ -20,3 +20,5 @@ tests/*_runner
 /debian/files
 /dist/
 /src/codegen/integer.inc
+
+/build/vm/63

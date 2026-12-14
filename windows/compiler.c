@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
+#include "../src/run.h"
 #include <wchar.h>
 #include "../src/codegen/codegen.h"
 #include "../src/diagnostic.h"
@@ -65,18 +66,7 @@ static void prepare(const wchar_t *dest) {
 }
 
 static void compile(const wchar_t *source) {
-    FILE *in = _wfopen(source, L"rb");
-    if (!in) fail(ERR_OPEN_INPUT);
-    if (fseek(in, 0, SEEK_END)) fail(ERR_READ);
-    long len = ftell(in);
-    if (len < 0 || fseek(in, 0, SEEK_SET)) fail(ERR_READ);
-    char *code = malloc((size_t)len + 1);
-    if (!code) fail(ERR_MEMORY);
-    if (fread(code, 1, len, in) != (size_t)len) fail(ERR_READ);
-    fclose(in);
-    char *nul = memchr(code, 0, len);
-    if (nul) fail_at(ERR_DIGIT, 0, (size_t)(nul - code) + 1);
-    code[len] = 0;
+    char *code = read_source(_wfopen(source, L"rb"));
     stream = _wfopen(assembly, L"wb");
     if (!stream) fail(ERR_OPEN_OUTPUT);
     generate_code(stream, code);
@@ -119,7 +109,10 @@ static void assemble(void) {
 int wmain(int argc, wchar_t **argv) {
     const wchar_t *input = NULL, *output = NULL;
     BOOL emit = FALSE;
-    for (int i = 1; i < argc; ++i) {
+    int run = argc > 1 && !wcscmp(argv[1], L"run");
+    for (int i = 1 + run; i < argc; ++i) {
+        if (run && (!wcscmp(argv[i], L"-s") || !wcscmp(argv[i], L"-o")))
+            fail(ERR_RUN_MODE);
         if (!wcscmp(argv[i], L"-s")) emit = TRUE;
         else if (!wcscmp(argv[i], L"-o")) {
             if (++i == argc) fail(ERR_MISSING_OUTPUT);
@@ -137,6 +130,10 @@ int wmain(int argc, wchar_t **argv) {
     const wchar_t *ext = wcsrchr(++base, L'.');
     BOOL is_asm = ext && !_wcsicmp(ext, L".s");
     if (!is_asm && (!ext || wcscmp(ext, L".63"))) fail(ERR_EXTENSION);
+    if (run) {
+        if (is_asm) fail(ERR_RUN_MODE);
+        return run_source(_wfopen(src, L"rb"));
+    }
     if (is_asm && emit) fail(ERR_ASM_MODE);
     if (!output && emit) {
         wcscpy(name, base);

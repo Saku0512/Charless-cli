@@ -2,21 +2,31 @@
 #define TOKENIZER_H
 
 #include "diagnostic.h"
-#include <stdlib.h>
-#include <string.h> // for strncmp()
-#include <ctype.h>  // for isdigit()
 
-// --- 字句解析 (トークナイザ) ---
+#define MEMORY_SIZE 256
 
-void init_tokenizer(char *source);
-size_t opcode_position(void);
-_Noreturn void syntax_error(enum ErrorCode code);
-void require_separator(void);
-void require_number_prefix(void);
-int consume_separator(void);
-const char *get_digits(size_t *length);
-long long get_number_literal(void);
-long get_variable_id(void);
-long get_opcode();
+typedef struct {
+    int code, opcode;
+    size_t position; // one-based source byte, or zero for host errors
+} Diagnostic;
 
-#endif // TOKENIZER_H
+typedef struct {
+    int opcode;
+    unsigned inputs, outputs;
+    size_t position;
+    size_t argument; // variable ID or resolved instruction index
+    const char *data; // decoded bytes (010) or NUL-terminated decimal digits (500)
+    size_t length;
+} Instruction;
+
+typedef struct {
+    Instruction *items;
+    size_t count; // includes an implicit HALT at end of source
+    char *storage;
+} Program;
+
+// The program owns all operands. On failure no partial program survives.
+Diagnostic parse_program(Program *program, const char *source);
+void free_program(Program *program);
+
+#endif
