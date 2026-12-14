@@ -60,6 +60,8 @@ try {
         # Report CreateProcess errors directly, without shell fallback.
         $process = [System.Diagnostics.Process]::new()
         $process.StartInfo.FileName = (Resolve-Path $file).Path
+        # Push-Location changes the PowerShell location, not the .NET process directory.
+        $process.StartInfo.WorkingDirectory = $PWD.ProviderPath
         if ($source) {
             $process.StartInfo.ArgumentList.Add('run')
             $process.StartInfo.ArgumentList.Add($source)

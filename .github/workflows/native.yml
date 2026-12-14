@@ -52,6 +52,10 @@ jobs:
           fi
           version=$(bash windows/version.sh)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check VM memory safety
+        run: |
+          make test-vm CFLAGS='-std=c11 -Wall -Wextra -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie'
+          make clean
       - run: make test
       - name: Install and test Linux CLI
         env:
