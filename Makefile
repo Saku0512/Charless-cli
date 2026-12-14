@@ -2,19 +2,31 @@ CC = gcc
 CFLAGS = -Wall -Wextra -std=c11 -g
 
 # --- Main Compiler ---
-SRCS_COMPILER = src/compiler.c src/tokenizer.c src/vm.c src/linker.c src/utils.c src/codegen/codegen.c src/codegen/asm_header.c $(wildcard src/codegen/opecodes/ope*x/*.c)
+VM_SRCS = src/tokenizer.c src/vm.c src/run.c src/utils.c
+SRCS_COMPILER = src/compiler.c src/linker.c src/codegen/codegen.c src/codegen/asm_header.c $(VM_SRCS)
 OBJS_COMPILER = $(SRCS_COMPILER:.c=.o)
 TARGET_COMPILER = 63
 
 # --- Test Configuration ---
 # Add new test runners here
-TEST_RUNNERS = tests/test_tokenizer_runner tests/test_codegen_runner
-TEST_OBJS = tests/test_tokenizer.o tests/test_codegen.o
+TEST_RUNNERS = tests/test_tokenizer_runner tests/test_codegen_runner tests/test_vm_runner
+TEST_OBJS = tests/test_tokenizer.o tests/test_codegen.o tests/test_vm.o
 DEPS = $(OBJS_COMPILER:.o=.d) $(TEST_OBJS:.o=.d)
 
-.PHONY: all clean test windows-setup
+.PHONY: all clean test vm test-vm windows-setup
 
 all: $(TARGET_COMPILER)
+
+vm: build/vm/63
+
+build/vm/63: $(VM_SRCS) src/tokenizer.h src/vm.h src/diagnostic.h src/utils.h src/run.h runtime/integer.c runtime/heap.h
+	mkdir -p build/vm
+	$(CC) $(CFLAGS) -DCHARLESS_VM_ONLY -o $@ $(VM_SRCS)
+
+test-vm: vm tests/test_tokenizer_runner tests/test_vm_runner
+	./tests/test_tokenizer_runner
+	./tests/test_vm_runner
+	sh tests/test_vm.sh "$(CURDIR)/build/vm/63"
 
 windows-setup:
 	bash windows/build.sh
@@ -36,6 +48,8 @@ $(TARGET_COMPILER): $(OBJS_COMPILER)
 test: all $(TEST_RUNNERS)
 	@echo "\n--- Running All Tests ---"
 	@./tests/test_tokenizer_runner
+	@./tests/test_vm_runner
+	@sh tests/test_vm.sh "$(CURDIR)/63"
 	@echo ""
 	@sh tests/test_files.sh
 	@sh tests/test_input.sh
@@ -45,7 +59,10 @@ test: all $(TEST_RUNNERS)
 	@echo "--- All Tests Finished ---\n"
 
 # Rule for the tokenizer unit test runner
-tests/test_tokenizer_runner: tests/test_tokenizer.o src/tokenizer.o src/vm.o
+tests/test_tokenizer_runner: tests/test_tokenizer.o src/tokenizer.o
+	$(CC) $(CFLAGS) -o $@ $^
+
+tests/test_vm_runner: tests/test_vm.o src/tokenizer.o src/vm.o
 	$(CC) $(CFLAGS) -o $@ $^
 
 # Rule for the codegen E2E test runner
@@ -54,6 +71,6 @@ tests/test_codegen_runner: tests/test_codegen.o
 
 # --- Clean Target ---
 clean:
-	rm -f src/codegen/integer.inc $(OBJS_COMPILER) $(TARGET_COMPILER) $(TEST_RUNNERS) $(TEST_OBJS) $(DEPS)
+	rm -f build/vm/63 src/codegen/integer.inc $(OBJS_COMPILER) $(TARGET_COMPILER) $(TEST_RUNNERS) $(TEST_OBJS) $(DEPS)
 
 -include $(DEPS)

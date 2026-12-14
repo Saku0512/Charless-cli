@@ -1,0 +1,63 @@
+#include "run.h"
+#include "vm.h"
+#include "utils.h"
+#include <string.h>
+
+char *read_source(FILE *file) {
+    if (!file) fail(ERR_OPEN_INPUT);
+    if (fseek(file, 0, SEEK_END)) fail(ERR_READ);
+    long len = ftell(file);
+    if (len < 0 || fseek(file, 0, SEEK_SET)) fail(ERR_READ);
+    char *code = malloc((size_t)len + 1);
+    if (!code) fail(ERR_MEMORY);
+    size_t n = fread(code, 1, (size_t)len, file);
+    if (fclose(file) || n != (size_t)len) {
+        free(code);
+        fail(ERR_READ);
+    }
+    char *nul = memchr(code, 0, n);
+    if (nul) {
+        size_t pos = (size_t)(nul - code) + 1;
+        free(code);
+        fail_at(ERR_DIGIT, 0, pos);
+    }
+    code[n] = 0;
+    return code;
+}
+
+int run_source(FILE *file) {
+    char *code = read_source(file);
+    Program program;
+    Diagnostic d = parse_program(&program, code);
+    free(code);
+    if (d.code) fail_at(d.code, d.opcode, d.position);
+    VM *vm = vm_create(&program, getchar, putchar);
+    if (!vm) {
+        free_program(&program);
+        fail(ERR_MEMORY);
+    }
+    while (vm_step(vm) == VM_RUNNING) {}
+    d = vm_location(vm);
+    vm_destroy(vm);
+    free_program(&program);
+    if (d.code) fail_at(d.code, d.opcode, d.position);
+    return 0;
+}
+
+int run_command(int argc, char **argv) {
+    if (argc < 2) fail(ERR_NO_INPUT);
+    if (strcmp(argv[1], "run")) fail(ERR_RUN_MODE);
+    if (argc < 3) fail(ERR_NO_INPUT);
+    for (int i = 2; i < argc; ++i)
+        if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "-o") || ends_with(argv[i], ".s"))
+            fail(ERR_RUN_MODE);
+    if (argc > 3) fail(ERR_MULTIPLE_INPUTS);
+    if (!ends_with(argv[2], ".63")) fail(ERR_EXTENSION);
+    return run_source(fopen(argv[2], "rb"));
+}
+
+#ifdef CHARLESS_VM_ONLY
+int main(int argc, char **argv) {
+    return run_command(argc, argv);
+}
+#endif

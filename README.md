@@ -59,6 +59,8 @@ Charless は [MIT License](LICENSE) で提供します。Windows 版には `LICE
 01020027231013108310831112442322873111311431083100233200
 ```
 
+開発版では `63 run hello.63`（PowerShell は `63.exe run hello.63`）で直接実行できます。実行ファイルは作成しません。[VM の使い方と Linux ARM64・macOS でのビルド](docs/vm.md)も参照してください。
+
 ### Windows
 
 新しく開いた PowerShell で実行します。数字だけのコマンド名は数値と解釈されるため、実行ファイル名を指定します。

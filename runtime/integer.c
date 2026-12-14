@@ -5,7 +5,7 @@
 #include <stdbool.h>
 #include "../src/diagnostic.h"
 
-#ifdef CHARLESS_PE64
+#if defined(CHARLESS_PE64) && !defined(CHARLESS_PORTABLE)
 #define CRT __attribute__((ms_abi))
 #else
 #define CRT
@@ -46,7 +46,7 @@ static Integer *copy(const Services *io, const Integer *src) {
     return n;
 }
 
-static Integer *from_word(const Services *io, uintptr_t word) {
+static Integer *from_word(const Services *io, uint64_t word) {
     Integer *n = create(io, 20);
     if (!n) return NULL;
     while (word) {
@@ -225,7 +225,9 @@ static Integer *binary(const Services *io, int op, Integer *a, Integer *b) {
 
 // Internal SysV calling convention on both targets. Only calls through
 // Services cross into the platform CRT. The emitter handles stack depth.
+#ifndef CHARLESS_PORTABLE
 __attribute__((section(".text.entry")))
+#endif
 int integer_op(const Services *io, int op, uintptr_t *top, uintptr_t arg) {
     Integer *b = (Integer *)top[0];
     Integer *n = NULL;
@@ -259,6 +261,11 @@ int integer_op(const Services *io, int op, uintptr_t *top, uintptr_t arg) {
                 return op == 603 ? ERR_DIV_ZERO : ERR_MOD_ZERO;
             Integer *a = (Integer *)top[1];
             n = binary(io, op, a, b);
+            // Preserve both operands for inspection and teardown on failure.
+            if (!n) {
+                if (op == 601 && b->len) b->negative = !b->negative;
+                return ERR_MEMORY;
+            }
             io->release(a);
             ++top;
             break;

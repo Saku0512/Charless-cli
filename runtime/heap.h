@@ -18,7 +18,9 @@ typedef struct {
     char input[1024]; // shared with string_build_buffer in the assembly headers
 } Heap;
 
+#ifndef CHARLESS_PORTABLE
 _Static_assert(offsetof(Heap, input) == 16, "heap_state layout must match the emitter");
+#endif
 
 // Unlike character output, addresses and counts must never silently wrap.
 static bool unsigned_word(const Integer *n, uint64_t *result) {
@@ -64,6 +66,7 @@ static int reserve(const Services *io, Heap *heap, Block **old, uintptr_t *top) 
         return ERR_HEAP_SIZE;
     if (heap->last_id == UINT32_MAX) return ERR_MEMORY;
     uint64_t id = heap->last_id + 1;
+    if (count > (SIZE_MAX - sizeof(Block)) / sizeof(Integer *)) return ERR_MEMORY;
     Block *block = io->allocate(1, sizeof(Block) + count * sizeof(Integer *));
     if (!block) return ERR_MEMORY;
     Integer *result = from_word(io, id << 32);

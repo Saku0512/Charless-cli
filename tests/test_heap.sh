@@ -15,6 +15,8 @@ run() {
     ./program < input > actual
     printf '%s\n' "$2" > expected
     cmp expected actual
+    "$root/63" run program.63 < input > vm
+    cmp actual vm
 }
 
 # Check exit status, empty stdout, opcode and one-based byte position.
@@ -26,6 +28,11 @@ fault() {
     printf '%s\n' "${4-}" > input
     ./program < input > out 2>err || status=$?
     printf '%s%s%d\n' "$1" "$2" "$((${#pre} + 1))" > expected
+    vm_status=0
+    "$root/63" run program.63 < input > vm 2>vmerr || vm_status=$?
+    test "$vm_status" = 1
+    cmp out vm
+    cmp err vmerr
     test "$status" = 1 && test ! -s out && cmp expected err || {
         echo "Expected $(cat expected), got status $status" >&2
         cat out err >&2

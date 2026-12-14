@@ -53,6 +53,14 @@ int main(void) {
         assert(integer_op(&api, 102, &result, state) == ERR_MEMORY);
         assert(!result && !heap.head && !live);
     }
+    // A failed arithmetic step must leave the VM's stack intact.
+    uintptr_t args[] = {(uintptr_t)from_word(&api, 3), (uintptr_t)from_word(&api, 8)};
+    fail_on = 1;
+    assert(integer_op(&api, 601, args, 0) == ERR_MEMORY && live == 2);
+    assert(low_word((Integer *)args[0]) == 3 && low_word((Integer *)args[1]) == 8);
+    assert(integer_op(&api, 601, args, 0) == 0);
+    assert(low_word((Integer *)args[1]) == 5);
+    release((void *)args[1]);
     heap.last_id = UINT32_MAX;
     uintptr_t size = (uintptr_t)from_word(&api, 1);
     assert(integer_op(&api, 520, &size, state) == ERR_MEMORY);
