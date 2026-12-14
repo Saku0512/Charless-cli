@@ -39,12 +39,12 @@ static void pe_header(FILE *out) {
           "section '.data' data readable writeable\n", out);
     fprintf(out, "memory rb %d\n", MEMORY_SIZE * 8);
     fputs("input_buffer rb 1024\n"
+          "heap_state rb 16\n"
           "string_build_buffer rb 1024\n"
           "error_buffer rb 64\n"
           "error_format_ptr dq error_format\n"
           "error_format db '%04d%03d%I64u',10,0\n"
           "input_format_str db '%1023s',0\n"
-          "string_output_format db '%s',10,0\n"
           "char_format db '%c',0\n"
           "newline db 10,0\n"
           "section '.text' code readable executable\n"

@@ -13,6 +13,5 @@ void opecode_13(FILE *out) {
           "    cmp byte ptr [rsi], 0\n"
           "    jne .Lstr%zu\n"
           "    mov byte ptr [rdi], 0\n", opcode_position(), opcode_position());
-    fputs("    lea rcx, [rip + string_build_buffer]\n", out);
     emit_integer(out, 102);
 }

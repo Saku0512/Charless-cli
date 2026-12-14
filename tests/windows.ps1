@@ -65,6 +65,27 @@ try {
     Test-Program '50020099010200500200990102008012007012009907420001020026520070020099086200010200266200000200' 'B'
     Test-Program '101200020200' '-12345678901' '-12345678901'
     Test-Program '102200030200' 'ab' '297298'
+    $heap = [IO.File]::ReadAllText("$PSScriptRoot\heap.63")
+    Test-Program $heap '42'
+    $alloc = '5002009902200 520200 5102009900200'
+    $ptr = '5112009900200'
+    Test-Program "$alloc $ptr 101200 523200 $ptr 524200 020200 $ptr 521200" $wide $wide
+    Test-Program "$alloc $ptr 50020099065200 523200 $ptr 030200 $ptr 521200" 'A'
+    function Test-HeapError($prefix, $op, $expected) {
+        Set-Content 'heap.63' ("$prefix" + $op + '200') -Encoding ascii
+        & $cc heap.63
+        if ($LASTEXITCODE) { throw "Failed to compile heap test $op" }
+        & .\63.out.exe 2>err
+        $diagnostic = "$expected$op" + ($prefix.Length + 1)
+        if ($LASTEXITCODE -ne 1 -or (Get-Content err) -ne $diagnostic) {
+            throw "Expected heap diagnostic $diagnostic"
+        }
+    }
+    Test-HeapError '5002009900200' '520' '5200'
+    Test-HeapError "$alloc $ptr 5002009902200 600200 " '524' '5202'
+    Test-HeapError "$alloc $ptr 521200 $ptr " '521' '5203'
+    Test-HeapError "$alloc $ptr 5002009901200 522200 501200 $ptr " '524' '5203'
+    Test-HeapError "$alloc $ptr 5002009901200 600200 " '521' '5204'
     Test-Program '100200040200' 'A' '265'
     & $cc -s '例 1.63'
     if ($LASTEXITCODE) { throw 'Assembly output failed' }

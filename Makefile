@@ -22,7 +22,7 @@ windows-setup:
 
 src/codegen/asm_header.o: src/codegen/integer.inc
 
-src/codegen/integer.inc: runtime/integer.c runtime/integer.ld runtime/build.sh src/diagnostic.h
+src/codegen/integer.inc: runtime/integer.c runtime/heap.h runtime/integer.ld runtime/build.sh src/diagnostic.h
 	sh runtime/build.sh $@
 
 $(TARGET_COMPILER): $(OBJS_COMPILER)
@@ -40,6 +40,7 @@ test: all $(TEST_RUNNERS)
 	@sh tests/test_files.sh
 	@sh tests/test_input.sh
 	@sh tests/test_integers.sh
+	@sh tests/test_heap.sh
 	@sh tests/test_errors.sh
 	@echo "--- All Tests Finished ---\n"
 
