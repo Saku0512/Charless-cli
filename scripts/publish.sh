@@ -13,7 +13,10 @@ if gh release view "$tag" >/dev/null 2>&1; then
     echo "Release $tag already exists. Check the existing assets and draft." >&2
     exit 1
 fi
-gh release create "$tag" --verify-tag --draft --generate-notes "$exe" "$sum"
+notes="Charless compiles numeric .63 programs. Charless-Setup.exe installs the Windows x64 compiler and adds it to your user PATH.
+
+[Code signing policy](https://github.com/Saku0512/Charless-cli/blob/$tag/docs/code-signing.md)"
+gh release create "$tag" --verify-tag --draft --generate-notes "$exe" "$sum" --notes "$notes"
 verify_assets() {
     gh release download "$tag" --dir "$1" --pattern "$exe" --pattern "$sum"
     cmp "$exe" "$1/$exe"

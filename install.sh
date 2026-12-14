@@ -20,6 +20,7 @@ install_charless() (
     mkdir -p "$bin"
     staged=$(mktemp "$bin/.63-XXXXXX")
     install -m 755 "$tmp/63" "$staged"
+    install -Dm 644 "$tmp/LICENSE" "$CHARLESS_PREFIX/share/licenses/Charless/LICENSE"
     mv -fT "$staged" "$bin/63"
     staged=
     echo "Installed $bin/63"
