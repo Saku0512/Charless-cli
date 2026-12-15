@@ -276,6 +276,9 @@
         memory = data.memory;
         return;
       }
+      // A successful HTTP response may still contain HTML or invalid Wasm.
+      // Discard it and bypass the HTTP cache on the next attempt.
+      if (data.type === 'unavailable') wasm = null;
       output += data.text ?? '';
       elapsed += data.time ?? 0;
       status = data.type;
@@ -308,9 +311,11 @@
       // Keep this tab's matching binary even if a deployment replaces the site.
       // Each worker receives a copy and creates its own VM.
       if (!wasm) {
-        const response = await fetch(wasmUrl);
+        const response = await fetch(wasmUrl, { cache: wasm === null ? 'reload' : 'default' });
         if (!response.ok) throw new Error('load');
-        wasm = await response.arrayBuffer();
+        const binary = await response.arrayBuffer();
+        if (worker !== current) return;
+        wasm = binary;
       }
       if (worker === current) current.postMessage({
         type: 'start', source, stdin, wasm, debug, breakpoints: [...breakpoints],

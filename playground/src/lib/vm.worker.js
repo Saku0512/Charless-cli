@@ -5,7 +5,9 @@ let vm;
 let input;
 let offset = 0;
 let debug = false;
-let memory;
+const pages = new Map();
+let selected = 'stack';
+let stopNumber = 0;
 let phase = 'starting';
 let action;
 let skipBreakpoint = false;
@@ -42,6 +44,20 @@ function instructionTable(count) {
   return table;
 }
 
+// One page per tab, scoped to this worker. A tab switch at the same stop
+// preserves the change markers. After execution, reread only on demand.
+function inspect(view) {
+  selected = view.kind;
+  const saved = pages.get(selected);
+  const restore = view.start === undefined && saved;
+  if (restore && saved.stop === stopNumber) return saved.page;
+
+  const previous = restore && saved.stop === stopNumber - 1 ? saved.page : undefined;
+  const page = memoryPage(vm, restore ? saved.page : view, previous);
+  pages.set(selected, { stop: stopNumber, page });
+  return page;
+}
+
 function publish(type, instructions) {
   phase = type;
   const resumable = ['running', 'waiting', 'paused', 'breakpoint'].includes(type);
@@ -58,8 +74,8 @@ function publish(type, instructions) {
   if (debug && type !== 'running' && vm.instruction_count()) {
     message.current = vm.current_instruction();
     message.stack = stackSummary(vm);
-    memory = memoryPage(vm, memory, memory);
-    message.memory = memory;
+    stopNumber++;
+    message.memory = inspect({ kind: selected });
   }
   if (instructions) message.instructions = instructions;
   self.postMessage(message, instructions ? [instructions.buffer] : []);
@@ -104,8 +120,8 @@ self.onmessage = async ({ data }) => {
   try {
     if (data.type === 'start') {
       const { instance } = await WebAssembly.instantiate(data.wasm);
+      instance.exports._initialize();
       vm = instance.exports;
-      vm._initialize();
       debug = data.debug;
       breakpoints = new Set(data.breakpoints);
       const source = bytes(data.source);
@@ -117,9 +133,8 @@ self.onmessage = async ({ data }) => {
         if (debug) publish('paused', instructionTable(vm.instruction_count()));
         else execute('continue');
       }
-    } else if (data.type === 'inspect' && memory && phase !== 'running') {
-      memory = memoryPage(vm, data.view);
-      self.postMessage({ type: 'memory', memory });
+    } else if (data.type === 'inspect' && stopNumber && phase !== 'running') {
+      self.postMessage({ type: 'memory', memory: inspect(data.view) });
     } else if (data.type === 'breakpoints') {
       breakpoints = new Set(data.breakpoints);
     } else if (data.type === 'pause' && phase === 'running' && debug) {

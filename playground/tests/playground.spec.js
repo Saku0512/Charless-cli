@@ -364,7 +364,7 @@ async function step(page) {
 }
 
 test('stack is top-first after push, binary arithmetic and pop', async ({ page }) => {
-  await open(page, '5002009907200 5002009903200 601200 020200');
+  await open(page, '5002009907200 5002009903200 601200 5002009902200 501200 020200');
   await debug(page);
   await expect(page.locator('.inspector')).toContainText('スタックは空');
   await step(page);
@@ -375,6 +375,12 @@ test('stack is top-first after push, binary arithmetic and pop', async ({ page }
   await expect(page.locator('.inspector dt').first()).toContainText('先頭');
   await step(page);
   await expect(values(page)).toHaveText(['4']);
+  await step(page);
+  await expect(values(page)).toHaveText(['2', '4']);
+  await expect(location(page)).toContainText('次の命令 501');
+  await step(page);
+  await expect(values(page)).toHaveText(['4']);
+  await expect(output(page)).toHaveText('');
   await step(page);
   await expect(values(page)).toHaveCount(0);
   await expect(output(page)).toHaveText('4');
@@ -577,4 +583,114 @@ test('the fixed Wasm URL still supports the previous debugger API', async ({ pag
     return result;
   });
   expect(top).toBe('7');
+});
+
+test('retry after a 200 HTML response fetches Wasm again and retains only the working binary', async ({ page }) => {
+  let requests = 0;
+  await page.route('**/*.wasm', (route) => ++requests === 1
+    ? route.fulfill({ status: 200, contentType: 'text/html', body: '<html>offline</html>' })
+    : route.continue());
+  await page.reload();
+  await expect(status(page)).toHaveAttribute('data-status', 'unavailable');
+  await run(page);
+  await expect(output(page)).toHaveText('Hello, World!');
+  await debug(page);
+  await expect(status(page)).toHaveAttribute('data-status', 'paused');
+  expect(requests).toBe(2);
+});
+
+test('variable tab restores the changed row, page and scroll until the next stop', async ({ page }) => {
+  await open(page, '5002009907200 510200990255200 5002009908200 510200990255200');
+  await debug(page);
+  await step(page);
+  await tab(page, '変数');
+  await page.getByLabel('表示ページ').selectOption('240');
+  const last = page.locator('.inspector [data-index="255"] dd');
+  await last.scrollIntoViewIfNeeded();
+  await step(page);
+  for (const other of ['スタック', '入力']) {
+    await tab(page, other);
+    await tab(page, '変数');
+    await expect(last).toBeInViewport();
+    await expect(page.locator('.inspector .changed dd')).toHaveText(['7']);
+  }
+  await tab(page, 'スタック');
+  await step(page);
+  await tab(page, '変数');
+  await expect(last).toHaveText('7');
+  await expect(page.locator('.inspector .changed')).toHaveCount(0);
+  await tab(page, 'スタック');
+  await step(page);
+  await tab(page, '変数');
+  await expect(last).toHaveText('8');
+  await expect(last).toBeInViewport();
+  await debugButton(page, '先頭から再実行').click();
+  await tab(page, '変数');
+  await expect(page.locator('.inspector [data-index="0"] dd')).toHaveText('0');
+});
+
+test('heap tab restores its selection and rechecks addresses after hidden steps', async ({ page }) => {
+  await open(page, [
+    '50020099032200 520200 5102009900200', // A
+    '5002009901200 520200 5102009901200', // B
+    '5112009900200 50020099016200 600200 50020099042200 523200',
+    '5002009901200 520200', // C moves A to a different list index
+    '5112009900200 521200', // free A while inspecting the stack
+  ].join('\n'));
+  await debug(page);
+  await page.locator('.debug-op').filter({ hasText: '523' }).click();
+  await debugButton(page, '続行').click();
+  await expect(location(page)).toContainText('次の命令 523');
+  await tab(page, 'ヒープ');
+  await debugButton(page, '次のブロック').click();
+  await debugButton(page, '次のページ').click();
+  const address = page.locator('.blocks code');
+  const cell = page.locator('.inspector [data-index="16"] dd');
+  await expect(cell).toHaveText('0');
+  await step(page);
+  await tab(page, 'スタック');
+  await tab(page, 'ヒープ');
+  await expect(address).toHaveText('4294967296');
+  await expect(page.locator('.inspector .changed dd')).toHaveText(['42']);
+  await tab(page, 'スタック');
+  await step(page);
+  await step(page);
+  await tab(page, 'ヒープ');
+  await expect(address).toHaveText('4294967296');
+  await expect(cell).toHaveText('42');
+  await expect(page.locator('.inspector .changed')).toHaveCount(0);
+  await tab(page, 'スタック');
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('正常終了');
+  await tab(page, 'ヒープ');
+  await expect(address).toHaveText('12884901888');
+  await expect(values(page)).toHaveText(['0']);
+});
+
+test('jump directly into a million-cell heap without rendering the intervening pages', async ({ page }) => {
+  await open(page, '5002009901000000200 520200');
+  await debug(page);
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('正常終了');
+  await tab(page, 'ヒープ');
+  const jump = page.getByRole('spinbutton', { name: '移動先ページ' });
+  await expect(jump).toHaveAttribute('max', '62500');
+  await jump.fill('31251');
+  await jump.press('Enter');
+  const rows = page.locator('.inspector .row');
+  await expect(rows).toHaveCount(16);
+  await expect(rows.first()).toHaveAttribute('data-index', '500000');
+  await expect(rows.last()).toHaveAttribute('data-index', '500015');
+  for (const invalid of ['0', '62501', '1.5', '']) {
+    await jump.fill(invalid);
+    await jump.press('Enter');
+    await expect(jump).toHaveValue('31251');
+    await expect(rows.first()).toHaveAttribute('data-index', '500000');
+  }
+  await jump.fill('62500');
+  await jump.press('Tab');
+  await expect(rows.last()).toHaveAttribute('data-index', '999999');
+  await expect(debugButton(page, '次のページ')).toBeDisabled();
+  await debugButton(page, '前のページ').click();
+  await expect(jump).toHaveValue('62499');
 });

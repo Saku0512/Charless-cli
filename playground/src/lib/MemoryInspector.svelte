@@ -13,8 +13,21 @@
     ['heap', 'ヒープ', Database],
     ['input', '入力', TextCursorInput],
   ];
+  const scrollPositions = new Map();
   let input = false;
+  $: pageNumber = memory.start / memory.pageSize + 1;
+  $: pageCount = memory.last / memory.pageSize + 1;
   $: kind = input ? 'input' : memory.kind;
+
+  // Each keyed list has a fixed tab, page and block for its lifetime.
+  function keepScroll(node, { kind, start, base }) {
+    const saved = scrollPositions.get(kind);
+    if (saved?.start === start && saved.base === base) node.scrollTop = saved.top;
+    const save = () => scrollPositions.set(kind, { start, base, top: node.scrollTop });
+    save();
+    node.addEventListener('scroll', save);
+    return { destroy: () => node.removeEventListener('scroll', save) };
+  }
 
   function select(next) {
     input = next === 'input';
@@ -22,7 +35,16 @@
   }
 
   function move(start, block = memory.block) {
-    inspect({ kind, start, block });
+    if (block !== memory.block || start !== memory.start) inspect({ kind, start, block });
+  }
+
+  function jump(field) {
+    const page = field.valueAsNumber;
+    if (!Number.isInteger(page) || page < 1 || page > pageCount) {
+      field.value = String(pageNumber);
+      return;
+    }
+    move((page - 1) * memory.pageSize);
   }
 </script>
 
@@ -67,20 +89,29 @@
             aria-label="前のページ"
             disabled={!memory.start}
             on:click={() => move(memory.start - memory.pageSize)}><ChevronLeft size={15} /></button>
-          <select
-            aria-label="表示ページ"
-            value={memory.start}
-            on:change={(event) => move(Number(event.currentTarget.value))}>
-            {#if memory.last <= memory.pageSize * 32}
-              {#each Array(memory.last / memory.pageSize + 1) as _, i}
-                <option value={i * memory.pageSize}>{i + 1} / {memory.last / memory.pageSize + 1}</option>
+          {#if pageCount <= 33}
+            <select
+              aria-label="表示ページ"
+              value={memory.start}
+              on:change={(event) => move(Number(event.currentTarget.value))}>
+              {#each Array(pageCount) as _, i}
+                <option value={i * memory.pageSize}>{i + 1} / {pageCount}</option>
               {/each}
-            {:else}
-              <option value={memory.start}>{memory.start / memory.pageSize + 1} / {memory.last / memory.pageSize + 1}</option>
-              <option value={0}>先頭</option>
-              <option value={memory.last}>末尾</option>
-            {/if}
-          </select>
+            </select>
+          {:else}
+            <input
+              type="number" inputmode="numeric" min="1" max={pageCount}
+              aria-label="移動先ページ" value={pageNumber}
+              on:change={(event) => jump(event.currentTarget)}
+              on:keydown={(event) => {
+                if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey) {
+                  event.preventDefault();
+                  jump(event.currentTarget);
+                }
+              }}
+            />
+            <span>/ {pageCount}</span>
+          {/if}
           <button
             aria-label="次のページ"
             disabled={memory.start === memory.last}
@@ -89,7 +120,7 @@
       {/if}
     </div>
     {#key [kind, memory.start, memory.base].join('/')}
-      <dl>
+      <dl use:keepScroll={memory}>
         {#each memory.rows as row}
           {@const top = kind === 'stack' && row.index === memory.total - 1}
           <div class="row" class:changed={row.changed} data-index={row.index}>
@@ -181,13 +212,28 @@
     height: 28px;
     padding: 0 5px;
   }
-  select {
+  select, input {
     background: var(--panel);
     color: var(--text);
     font: 12px var(--mono);
     border: 1px solid var(--edge);
     border-radius: 5px;
     max-width: 120px;
+  }
+  input {
+    width: 8ch;
+    min-width: 0;
+    padding: 2px 4px;
+    margin-right: 4px;
+    text-align: right;
+    appearance: textfield;
+  }
+  input::-webkit-inner-spin-button {
+    appearance: none;
+  }
+  .pages span {
+    font: 12px var(--mono);
+    white-space: nowrap;
   }
   dl {
     margin: 0;

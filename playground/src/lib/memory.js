@@ -39,14 +39,16 @@ export function memoryPage(vm, request, previous) {
   } else if (kind === 'heap') {
     // A step can reorder live blocks. Follow the selected address, not its
     // old list position. Explicit navigation requests use the supplied index.
-    if (previous?.kind === 'heap' && previous.total) {
-      block = vm.block_index(BigInt(previous.base));
-      if (block === -1) block = 0; // wasm32 SIZE_MAX: selected block is gone
+    if (request.base && request.total) {
+      block = vm.block_index(BigInt(request.base));
+      if (block === -1) { // wasm32 SIZE_MAX: selected block is gone
+        block = 0;
+        start = 0;
+      }
     }
     base = BigInt.asUintN(64, vm.block_base(block));
     total = vm.block_length(block);
     moreBlocks = !!vm.block_base(block + 1);
-    if (previous && previous.base !== base.toString()) start = 0;
     read = vm.cell_value;
   }
 
