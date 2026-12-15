@@ -39,6 +39,7 @@
   import { openSource, saveSource } from '../lib/files.js';
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import MemoryInspector from '../lib/MemoryInspector.svelte';
+  import wasmUrl from '../lib/charless.wasm?url';
   import VmWorker from '../lib/vm.worker.js?worker&inline';
   import './playground.css';
 
@@ -75,6 +76,7 @@
     elapsed = 0,
     fault,
     worker,
+    wasm,
     editor,
     editorHost;
   let debugging = false,
@@ -303,12 +305,16 @@
       if (consoleView) consoleView.scrollTop = consoleView.scrollHeight;
     };
     try {
-      const response = await fetch(asset('charless.wasm'));
-      if (!response.ok) throw new Error('load');
-      const wasm = await response.arrayBuffer();
+      // Keep this tab's matching binary even if a deployment replaces the site.
+      // Each worker receives a copy and creates its own VM.
+      if (!wasm) {
+        const response = await fetch(wasmUrl);
+        if (!response.ok) throw new Error('load');
+        wasm = await response.arrayBuffer();
+      }
       if (worker === current) current.postMessage({
         type: 'start', source, stdin, wasm, debug, breakpoints: [...breakpoints],
-      }, [wasm]);
+      });
     } catch {
       if (worker === current) stop('unavailable');
       report(false);

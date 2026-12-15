@@ -393,8 +393,11 @@ test('variable 255 preserves 1200 digits on STORE and resets on restart', async 
   await page.getByLabel('表示ページ').selectOption('240');
   const last = page.locator('.inspector [data-index="255"] dd');
   await expect(last).toHaveText('0');
+  await last.scrollIntoViewIfNeeded();
+  await expect(last).toBeInViewport();
   await step(page);
   await expect(last).toHaveText(big);
+  await expect(last).toBeInViewport();
   await page.setViewportSize({ width: 360, height: 800 });
   await expect(last).toBeVisible();
   expect(await last.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
@@ -495,4 +498,83 @@ test('input is read-only while debugging and editable again after HALT', async (
   await debugButton(page, '先頭から再実行').click();
   await debugButton(page, '続行').click();
   await expect(output(page)).toHaveText('29');
+});
+
+test('keep the inspected heap address and page when other blocks come and go', async ({ page }) => {
+  await open(page, [
+    '50020099032200 520200 5102009900200', // A, 32 cells
+    '5002009901200 520200 5102009901200',  // B
+    '5002009901200 520200 521200',         // allocate and free C
+    '5112009900200 50020099016200 600200 50020099042200 523200', // A[16] = 42
+    '5112009900200 521200', // free A, leaving only B
+  ].join('\n'));
+  await debug(page);
+  await page.locator('.debug-op').filter({ hasText: '520' }).nth(2).click();
+  await page.locator('.debug-op').filter({ hasText: '523' }).click();
+  await debugButton(page, '続行').click();
+  await expect(location(page)).toContainText('次の命令 520');
+  await tab(page, 'ヒープ');
+  await debugButton(page, '次のブロック').click();
+  await debugButton(page, '次のページ').click();
+  const address = page.locator('.blocks code');
+  const cell = page.locator('.inspector [data-index="16"] dd');
+  await expect(cell).toHaveText('0');
+  for (const op of ['520', '521']) {
+    await expect(location(page)).toContainText('次の命令 ' + op);
+    await step(page);
+    await expect(address).toHaveText('4294967296');
+    await expect(cell).toHaveText('0');
+    await expect(debugButton(page, '次のブロック')).toBeDisabled();
+  }
+  await debugButton(page, '続行').click();
+  await expect(location(page)).toContainText('次の命令 523');
+  await step(page);
+  await expect(cell).toHaveText('42');
+  await expect(page.locator('.inspector .changed dd')).toHaveText(['42']);
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('正常終了');
+  await expect(address).toHaveText('8589934592');
+  await expect(values(page)).toHaveText(['0']);
+  await expect(page.getByLabel('表示ページ')).toHaveCount(0);
+});
+
+test('a new tab loads versioned Wasm and keeps it across deployments', async ({ page }) => {
+  const requests = [];
+  await page.route('**/*.wasm', (route) => {
+    requests.push(new URL(route.request().url()).pathname);
+    return requests.length === 1 ? route.continue() : route.abort();
+  });
+  await page.reload();
+  await expect(output(page)).toHaveText('Hello, World!');
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatch(/\/charless[.-][\w-]+\.wasm$/);
+  await debug(page);
+  await expect(location(page)).toContainText('次の命令 010');
+  await debugButton(page, '先頭から再実行').click();
+  await expect(status(page)).toContainText('一時停止中');
+  expect(requests).toHaveLength(1);
+});
+
+test('the fixed Wasm URL still supports the previous debugger API', async ({ page }) => {
+  const top = await page.evaluate(async () => {
+    const response = await fetch('./charless.wasm');
+    const { instance } = await WebAssembly.instantiate(await response.arrayBuffer());
+    const vm = instance.exports;
+    vm._initialize();
+    const source = new TextEncoder().encode('5002009907200');
+    const ptr = vm.allocate(source.length + 1);
+    const bytes = new Uint8Array(vm.memory.buffer, ptr, source.length + 1);
+    bytes.set(source);
+    bytes[source.length] = 0;
+    vm.start(ptr, source.length);
+    vm.release(ptr);
+    vm.advance(1);
+    const size = vm.stack_top(0, 0);
+    const dest = vm.allocate(size);
+    vm.stack_top(dest, size);
+    const result = new TextDecoder().decode(new Uint8Array(vm.memory.buffer, dest, size - 1));
+    vm.release(dest);
+    return result;
+  });
+  expect(top).toBe('7');
 });

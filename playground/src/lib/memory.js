@@ -37,8 +37,12 @@ export function memoryPage(vm, request, previous) {
     total = vm.variable_count();
     read = vm.variable_value;
   } else if (kind === 'heap') {
-    // A free or realloc may invalidate both the selected block and its page.
-    if (block && !vm.block_base(block)) block = 0;
+    // A step can reorder live blocks. Follow the selected address, not its
+    // old list position. Explicit navigation requests use the supplied index.
+    if (previous?.kind === 'heap' && previous.total) {
+      block = vm.block_index(BigInt(previous.base));
+      if (block === -1) block = 0; // wasm32 SIZE_MAX: selected block is gone
+    }
     base = BigInt.asUintN(64, vm.block_base(block));
     total = vm.block_length(block);
     moreBlocks = !!vm.block_base(block + 1);

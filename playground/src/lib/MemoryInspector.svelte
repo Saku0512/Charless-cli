@@ -26,7 +26,7 @@
   }
 </script>
 
-<section class="panel inspector" aria-label="メモリと入力">
+<section class="panel inspector" class:running={running && !input} aria-label="メモリと入力">
   <div class="views" role="group" aria-label="表示内容">
     {#each views as [key, label, icon]}
       <button aria-pressed={kind === key} disabled={running} on:click={() => select(key)}>
@@ -42,10 +42,8 @@
         <Trash2 size={15} />入力をクリア
       </button>
     {/if}
-  {:else if running}
-    <p>実行中です。一時停止すると値を確認できます。</p>
   {:else if !memory.total}
-    <p>{kind === 'heap' ? '確保中のブロックはありません' : 'スタックは空です'}</p>
+    <p class="empty">{kind === 'heap' ? '確保中のブロックはありません' : 'スタックは空です'}</p>
   {:else}
     {#if kind === 'heap'}
       <div class="blocks">
@@ -102,13 +100,27 @@
       </dl>
     {/key}
   {/if}
+  {#if running && !input}
+    <p class="notice">実行中です。一時停止すると値を確認できます。</p>
+  {/if}
 </section>
 
 <style>
   .inspector {
     min-width: 0;
+    position: relative;
     container-type: inline-size;
     --index-width: 88px;
+  }
+  /* Keep the scroll container mounted at the same size during each step. */
+  .running .blocks, .running .columns, .running dl, .running .empty {
+    visibility: hidden;
+  }
+  .notice {
+    position: absolute;
+    inset: 46px 0 0;
+    display: grid;
+    place-items: center;
   }
   .views, .blocks, .pages, .columns, dt {
     display: flex;

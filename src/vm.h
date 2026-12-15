@@ -21,6 +21,8 @@ size_t vm_depth(const VM *vm);
 size_t vm_stack(const VM *vm, size_t from_top, char *buffer, size_t size);
 size_t vm_variable(const VM *vm, size_t id, char *buffer, size_t size);
 size_t vm_cell(const VM *vm, uint64_t address, char *buffer, size_t size);
+// Live blocks are newest first. A missing or non-base address returns SIZE_MAX.
+size_t vm_block_index(const VM *vm, uint64_t base);
 uint64_t vm_block(const VM *vm, size_t index, uint32_t *count);
 
 #endif

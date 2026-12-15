@@ -27,6 +27,7 @@ tests/*_runner
 /playground/.svelte-kit/
 /playground/build/
 /playground/static/charless.wasm
+/playground/src/lib/charless.wasm
 /playground/test-results/
 /playground/playwright-report/
 /playground/src-tauri/target/

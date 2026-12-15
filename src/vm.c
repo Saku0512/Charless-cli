@@ -152,6 +152,14 @@ size_t vm_variable(const VM *vm, size_t id, char *buf, size_t size) {
     return decimal((Integer *)vm->variables[id], buf, size);
 }
 
+size_t vm_block_index(const VM *vm, uint64_t base) {
+    size_t index = 0;
+    for (const Block *b = vm->heap.head; b; b = b->next, ++index) {
+        if (((uint64_t)b->id << 32) == base) return index;
+    }
+    return SIZE_MAX;
+}
+
 uint64_t vm_block(const VM *vm, size_t index, uint32_t *count) {
     const Block *block = vm->heap.head;
     while (block && index--) block = block->next;
