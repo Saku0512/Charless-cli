@@ -1,22 +1,35 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 
-const run = (page) => page.getByRole('button', { name: '実行', exact: true }).click();
-const output = (page) => page.locator('pre');
-const status = (page) => page.locator('.status');
-const debug = (page) => page.getByRole('button', { name: 'デバッグ開始', exact: true }).click();
-const debugButton = (page, name) => page.getByRole('button', { name, exact: true });
-const location = (page) => page.locator('[data-current-instruction]');
-async function sample(page, name) {
+import type { VmExports } from '../src/lib/vm';
+
+declare global {
+  interface Window {
+    isTauri: boolean;
+    calls: [string, unknown][];
+    discard?: boolean;
+    __TAURI_INTERNALS__: {
+      invoke(cmd: string, args: { saveAs?: boolean }): Promise<unknown>;
+    };
+  }
+}
+
+const run = (page: Page) => page.getByRole('button', { name: '実行', exact: true }).click();
+const output = (page: Page) => page.locator('pre');
+const status = (page: Page) => page.locator('.status');
+const debug = (page: Page) => page.getByRole('button', { name: 'デバッグ開始', exact: true }).click();
+const debugButton = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+const location = (page: Page) => page.locator('[data-current-instruction]');
+async function sample(page: Page, name: string) {
   await page.locator('summary').click();
   await page.getByRole('button', { name }).click();
 }
-async function edit(page, text) {
+async function edit(page: Page, text: string) {
   await page.locator('.cm-content').click();
   await page.keyboard.press('ControlOrMeta+a');
   await page.keyboard.insertText(text);
 }
-async function open(page, source) {
+async function open(page: Page, source: string) {
   await page.locator('input[type=file]').setInputFiles({
     name: '例 1.63',
     mimeType: 'text/plain',
@@ -31,7 +44,7 @@ test.beforeEach(async ({ page }) => {
   await expect(status(page)).toContainText('正常終了');
 });
 
-async function sampleSource(name) {
+async function sampleSource(name: string) {
   return readFile(new URL('../../tests/' + name, import.meta.url), 'utf8');
 }
 
@@ -70,7 +83,8 @@ test('sample downloads and output match the CLI examples', async ({ page }) => {
 });
 
 test('samples, 64-bit heap addresses and large integers run locally', async ({ page, baseURL }) => {
-  const unexpected = [];
+  if (!baseURL) throw new Error('Missing Playwright base URL');
+  const unexpected: string[] = [];
   page.on('request', (request) => {
     const localWorker = request.url().startsWith('blob:' + new URL(baseURL).origin + '/');
     if ((!localWorker && !request.url().startsWith(baseURL)) || request.method() !== 'GET')
@@ -350,14 +364,14 @@ test('desktop runs offline and keeps the right document across native dialog can
   await expect.poll(calls).toContainEqual(['save_document', { source: '', saveAs: true }]);
 });
 
-const values = (page) => page.locator('.inspector dd');
-const tab = async (page, name) => {
+const values = (page: Page) => page.locator('.inspector dd');
+const tab = async (page: Page, name: string) => {
   const button = page.locator('.inspector').getByRole('button', { name, exact: true });
   await button.click();
   await expect(button).toHaveAttribute('aria-pressed', 'true');
 };
 
-async function step(page) {
+async function step(page: Page) {
   await expect(debugButton(page, '1ステップ')).toHaveAttribute('aria-disabled', 'false');
   await debugButton(page, '1ステップ').click();
   await expect(status(page)).toContainText('一時停止中');
@@ -545,7 +559,7 @@ test('keep the inspected heap address and page when other blocks come and go', a
 });
 
 test('a new tab loads versioned Wasm and keeps it across deployments', async ({ page }) => {
-  const requests = [];
+  const requests: string[] = [];
   await page.route('**/*.wasm', (route) => {
     requests.push(new URL(route.request().url()).pathname);
     return requests.length === 1 ? route.continue() : route.abort();
@@ -565,7 +579,7 @@ test('the fixed Wasm URL still supports the previous debugger API', async ({ pag
   const top = await page.evaluate(async () => {
     const response = await fetch('./charless.wasm');
     const { instance } = await WebAssembly.instantiate(await response.arrayBuffer());
-    const vm = instance.exports;
+    const vm = instance.exports as VmExports;
     vm._initialize();
     const source = new TextEncoder().encode('5002009907200');
     const ptr = vm.allocate(source.length + 1);
@@ -766,7 +780,7 @@ test('page arrows follow the submitted jump even before the worker replies', asy
   await tab(page, 'ヒープ');
   const field = page.getByLabel('移動先ページ');
   const first = page.locator('.inspector .row').first();
-  for (const [button, expected] of [['次のページ', 7201], ['前のページ', 7199]]) {
+  for (const [button, expected] of [['次のページ', 7201], ['前のページ', 7199]] as const) {
     for (const waitForReply of [false, true]) {
       await field.fill('132');
       await field.press('Enter');
@@ -787,5 +801,36 @@ test('page arrows follow the submitted jump even before the worker replies', asy
       await expect(field).toHaveValue(String(expected));
       await expect(first).toHaveAttribute('data-index', String((expected - 1) * 16));
     }
+  }
+});
+
+test('a jump away from either end enables arrows and queued clicks stop at the boundary', async ({ page }) => {
+  await open(page, '5002009901000000200 520200');
+  await debug(page);
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('正常終了');
+  await tab(page, 'ヒープ');
+  const field = page.getByLabel('移動先ページ');
+  const first = page.locator('.inspector .row').first();
+  for (const [end, draft, button, index] of [
+    [1, 3, '前のページ', 0],
+    [62500, 62498, '次のページ', 999984],
+  ] as const) {
+    await field.fill(String(end));
+    await field.press('Enter');
+    const arrow = debugButton(page, button);
+    await expect(arrow).toBeDisabled();
+    await field.fill(String(draft));
+    await expect(arrow).toBeEnabled();
+    await arrow.evaluate((node) => {
+      if (document.activeElement instanceof HTMLInputElement) document.activeElement.blur();
+      if (!(node instanceof HTMLButtonElement)) throw new Error('Expected a page button');
+      node.click();
+      node.click();
+      node.click();
+    });
+    await expect(field).toHaveValue(String(end));
+    await expect(first).toHaveAttribute('data-index', String(index));
+    await expect(arrow).toBeDisabled();
   }
 });

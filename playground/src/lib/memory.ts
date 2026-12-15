@@ -1,9 +1,31 @@
+import type { ReadValue, VmExports } from './vm';
+
+export type MemoryKind = 'stack' | 'variables' | 'heap';
+export type MemoryView =
+  | { kind: MemoryKind }
+  | { kind: MemoryKind; start: number; block: number }
+  | { kind: MemoryKind; direction: -1 | 1 };
+
+type MemoryRow = { index: number; value: string | null; changed: boolean };
+export type MemoryPage = {
+  kind: MemoryKind;
+  block: number;
+  base: string | null;
+  moreBlocks: boolean;
+  total: number;
+  start: number;
+  pageSize: number;
+  last: number;
+  rows: MemoryRow[];
+};
+export type StackSummary = ReturnType<typeof stackSummary>;
+
 // The worker reads a single window of the paused VM. Decimal values never
 // pass through Number, and WebAssembly i64 addresses stay unsigned BigInts.
 const decoder = new TextDecoder();
 const pageSize = 16;
 
-function decimal(vm, read, index) {
+function decimal<T extends number | bigint>(vm: VmExports, read: ReadValue<T>, index: T) {
   const size = read(index, 0, 0);
   if (!size) return null;
   const ptr = vm.allocate(size);
@@ -16,7 +38,7 @@ function decimal(vm, read, index) {
   }
 }
 
-export function stackSummary(vm) {
+export function stackSummary(vm: VmExports) {
   const depth = vm.stack_depth();
   const size = vm.stack_value(0, 0, 0);
   // Only abbreviate the toolbar. The inspector always shows the full value.
@@ -24,12 +46,16 @@ export function stackSummary(vm) {
   return { depth, top, topLength: Math.max(0, size - 1) };
 }
 
-export function memoryPage(vm, request, previous) {
-  const kind = request?.kind ?? 'stack';
-  let block = request?.block ?? 0;
-  let start = request?.start ?? 0;
+export function memoryPage(
+  vm: VmExports,
+  request: { kind: MemoryKind } & Partial<Pick<MemoryPage, 'block' | 'start' | 'base' | 'total'>>,
+  previous?: MemoryPage,
+): MemoryPage {
+  const { kind } = request;
+  let block = request.block ?? 0;
+  let start = request.start ?? 0;
   let total = vm.stack_depth();
-  let base = null;
+  let base: bigint | null = null;
   let moreBlocks = false;
   let read = vm.stack_value;
 
@@ -49,19 +75,18 @@ export function memoryPage(vm, request, previous) {
     base = BigInt.asUintN(64, vm.block_base(block));
     total = vm.block_length(block);
     moreBlocks = !!vm.block_base(block + 1);
-    read = vm.cell_value;
   }
 
   const last = Math.max(0, Math.floor((total - 1) / pageSize) * pageSize);
   start = Math.min(start, last);
   const address = base === null ? null : base.toString();
   const sameView = previous?.kind === kind && previous.base === address;
-  const rows = [];
+  const rows: MemoryRow[] = [];
   for (let i = start; i < Math.min(total, start + pageSize); i++) {
     // Stack offsets count from the top. Label entries from the bottom so
     // values below a PUSH or POP keep their identity across steps.
     const index = kind === 'stack' ? total - i - 1 : i;
-    const value = decimal(vm, read, base === null ? i : base + BigInt(i));
+    const value = base === null ? decimal(vm, read, i) : decimal(vm, vm.cell_value, base + BigInt(i));
     const before = sameView && previous.rows.find((row) => row.index === index);
     const changed = before ? before.value !== value : sameView && index >= previous.total;
     rows.push({ index, value, changed });

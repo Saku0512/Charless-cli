@@ -1,27 +1,36 @@
-<script>
+<script lang="ts">
   import { tick } from 'svelte';
   import { ChevronLeft, ChevronRight, Database, Layers, ListOrdered, TextCursorInput, Trash2 } from '@lucide/svelte';
 
-  export let memory;
-  export let stdin;
-  export let active;
-  export let running;
-  export let inspect;
+  import type { MemoryKind, MemoryPage, MemoryView } from './memory';
+
+  type Tab = MemoryKind | 'input';
+  type Region = { kind: Tab; start?: number; base?: string | null };
+
+  export let memory: MemoryPage;
+  export let stdin: string;
+  export let active: boolean;
+  export let running: boolean;
+  export let inspect: (view: MemoryView) => void;
 
   const views = [
     ['stack', 'スタック', Layers],
     ['variables', '変数', ListOrdered],
     ['heap', 'ヒープ', Database],
     ['input', '入力', TextCursorInput],
-  ];
-  const scrollPositions = new Map();
+  ] as const;
+  const scrollPositions = new Map<Tab, Omit<Region, 'kind'> & { top: number }>();
   let input = false;
+  let destination: number | undefined;
   $: pageNumber = memory.start / memory.pageSize + 1;
   $: pageCount = memory.last / memory.pageSize + 1;
+  // A valid draft is applied on blur, before the arrow's click event.
+  $: destination = pageNumber;
+  $: pendingJump = validPage(destination, pageCount) && destination !== pageNumber;
   $: kind = input ? 'input' : memory.kind;
 
   // Restore only the same tab and region. Standard input has no page or block.
-  function keepScroll(node, { kind, start, base }) {
+  function keepScroll(node: HTMLElement, { kind, start, base }: Region) {
     const saved = scrollPositions.get(kind);
     const save = () => scrollPositions.set(kind, { start, base, top: node.scrollTop });
     // The textarea cannot scroll until bind:value has populated its contents.
@@ -34,22 +43,25 @@
     return { destroy: () => node.removeEventListener('scroll', save) };
   }
 
-  function select(next) {
+  function select(next: Tab) {
     input = next === 'input';
-    if (!input && next !== memory.kind) inspect({ kind: next });
+    if (next !== 'input' && next !== memory.kind) inspect({ kind: next });
   }
 
-  function move(start, block = memory.block) {
-    if (block !== memory.block || start !== memory.start) inspect({ kind, start, block });
+  function move(start: number, block = memory.block) {
+    if (block !== memory.block || start !== memory.start) inspect({ kind: memory.kind, start, block });
   }
 
-  function jump(field) {
-    const page = field.valueAsNumber;
-    if (!Number.isInteger(page) || page < 1 || page > pageCount) {
-      field.value = String(pageNumber);
+  function validPage(page: number | undefined, count: number): page is number {
+    return page !== undefined && Number.isInteger(page) && page >= 1 && page <= count;
+  }
+
+  function jump() {
+    if (!validPage(destination, pageCount)) {
+      destination = pageNumber;
       return;
     }
-    move((page - 1) * memory.pageSize);
+    move((destination - 1) * memory.pageSize);
   }
 </script>
 
@@ -93,7 +105,7 @@
         <div class="pages">
           <button
             aria-label="前のページ"
-            disabled={!memory.start}
+            disabled={!memory.start && !pendingJump}
             on:click={() => inspect({ kind: memory.kind, direction: -1 })}><ChevronLeft size={15} /></button>
           {#if pageCount <= 33}
             <select
@@ -107,12 +119,12 @@
           {:else}
             <input
               type="number" inputmode="numeric" min="1" max={pageCount}
-              aria-label="移動先ページ" value={pageNumber}
-              on:change={(event) => jump(event.currentTarget)}
+              aria-label="移動先ページ" bind:value={destination}
+              on:change={jump}
               on:keydown={(event) => {
                 if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey) {
                   event.preventDefault();
-                  jump(event.currentTarget);
+                  jump();
                 }
               }}
             />
@@ -120,7 +132,7 @@
           {/if}
           <button
             aria-label="次のページ"
-            disabled={memory.start === memory.last}
+            disabled={memory.start === memory.last && !pendingJump}
             on:click={() => inspect({ kind: memory.kind, direction: 1 })}><ChevronRight size={15} /></button>
         </div>
       {/if}

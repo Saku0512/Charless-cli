@@ -16,15 +16,19 @@
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/cli": "^2.13.1",
+    "@types/node": "^24.19.5",
     "svelte": "^5.61.0",
+    "svelte-check": "^4.8.1",
+    "typescript": "~6.0.3",
     "vite": "^8.4.3"
   },
   "scripts": {
     "wasm": "sh wasm.sh",
     "dev": "npm run wasm && vite dev",
-    "build": "npm run wasm && vite build && node notices.js",
+    "build": "npm run wasm && npm run check && vite build && node notices.ts",
     "preview": "vite preview",
     "test": "playwright test",
-    "icons": "tauri icon static/mark.svg --output src-tauri/icons"
+    "icons": "tauri icon static/mark.svg --output src-tauri/icons",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings"
   }
 }

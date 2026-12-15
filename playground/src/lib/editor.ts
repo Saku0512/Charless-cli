@@ -1,5 +1,7 @@
-import { EditorState, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
+import { type Text, EditorState, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import {
+  type ViewUpdate,
+  type DecorationSet,
   Decoration,
   EditorView,
   highlightActiveLine,
@@ -11,16 +13,16 @@ import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 
 // Scan operands in context: "200" in a length-prefixed character is data.
 // The shared C parser is authoritative for diagnostics and execution.
-function highlight(doc) {
+function highlight(doc: Text) {
   const source = doc.toString();
-  const ranges = new RangeSetBuilder();
+  const ranges = new RangeSetBuilder<Decoration>();
   let i = 0;
-  function mark(end, kind) {
+  function mark(end: number, kind: string) {
     end = Math.min(source.length, end);
     if (end > i) ranges.add(i, end, Decoration.mark({ class: 'syntax-' + kind }));
     i = end;
   }
-  function take(token, kind) {
+  function take(token: string, kind: string) {
     if (!source.startsWith(token, i)) return false;
     mark(i + token.length, kind);
     return true;
@@ -58,13 +60,13 @@ function highlight(doc) {
   return ranges.finish();
 }
 
-const syntax = StateField.define({
+const syntax = StateField.define<DecorationSet>({
   create: (state) => highlight(state.doc),
   update: (value, tr) => (tr.docChanged ? highlight(tr.newDoc) : value),
   provide: (field) => EditorView.decorations.from(field),
 });
-const showError = StateEffect.define();
-const errors = StateField.define({
+const showError = StateEffect.define<number | undefined>();
+const errors = StateField.define<DecorationSet>({
   create: () => Decoration.none,
   update(value, tr) {
     for (const effect of tr.effects) {
@@ -85,8 +87,8 @@ const errors = StateField.define({
 });
 
 function debugDecorations() {
-  const effect = StateEffect.define();
-  const field = StateField.define({
+  const effect = StateEffect.define<DecorationSet>();
+  const field = StateField.define<DecorationSet>({
     create: () => Decoration.none,
     update(value, tr) {
       if (tr.docChanged) return Decoration.none;
@@ -102,13 +104,14 @@ const breakpoints = debugDecorations();
 const executionRange = debugDecorations();
 
 // Convert ordered UTF-8 byte boundaries to CodeMirror offsets in one pass.
-export function sourceInstructions(source, table) {
+export function sourceInstructions(source: string, table: Uint32Array) {
   let byte = 1;
   let raw = 0;
   let offset = 0;
-  function locate(position) {
+  function locate(position: number) {
     while (byte < position) {
       const cp = source.codePointAt(raw);
+      if (cp === undefined) throw new RangeError('Instruction position exceeds the source');
       const width = cp > 0xffff ? 2 : 1;
       byte += cp < 0x80 ? 1 : cp < 0x800 ? 2 : width + 2;
       if (cp !== 10 || source[raw - 1] !== '\r') offset += width;
@@ -126,7 +129,9 @@ export function sourceInstructions(source, table) {
   return result;
 }
 
-export function instructionAt(instructions, offset) {
+export type Instruction = ReturnType<typeof sourceInstructions>[number];
+
+export function instructionAt(instructions: Instruction[], offset: number) {
   let lo = 0;
   let hi = instructions.length;
   while (lo < hi) {
@@ -140,10 +145,10 @@ export function instructionAt(instructions, offset) {
 
 // Preserve original line endings, including mixed CRLF/LF files. Only
 // newly inserted lines use the first line ending of the original file.
-function applyEdits(raw, update, eol) {
+function applyEdits(raw: string, update: ViewUpdate, eol: string) {
   const starts = [0];
   for (const match of raw.matchAll(/\r\n?|\n/g)) starts.push(match.index + match[0].length);
-  const rawIndex = (pos) => {
+  const rawIndex = (pos: number) => {
     const line = update.startState.doc.lineAt(pos);
     return starts[line.number - 1] + pos - line.from;
   };
@@ -156,7 +161,13 @@ function applyEdits(raw, update, eol) {
   return next + raw.slice(cursor);
 }
 
-export function createEditor(parent, source, changed, cursor, toggleBreakpoint) {
+export function createEditor(
+  parent: HTMLElement,
+  source: string,
+  changed: (source: string) => void,
+  cursor: (line: number, column: number, offset: number) => void,
+  toggleBreakpoint: (index: number) => void,
+) {
   const eol = source.match(/\r\n?|\n/)?.[0] ?? '\n';
   const view = new EditorView({
     parent,
@@ -182,7 +193,8 @@ export function createEditor(parent, source, changed, cursor, toggleBreakpoint) 
         keymap.of([...defaultKeymap, ...historyKeymap]),
         EditorView.domEventHandlers({
           click(event, view) {
-            const target = event.target.closest('[data-debug-instruction]');
+            if (!(event.target instanceof Element)) return;
+            const target = event.target.closest<HTMLElement>('[data-debug-instruction]');
             if (target && view.state.selection.main.empty) {
               toggleBreakpoint(Number(target.dataset.debugInstruction));
             }
@@ -204,8 +216,8 @@ export function createEditor(parent, source, changed, cursor, toggleBreakpoint) 
   });
   return {
     destroy: () => view.destroy(),
-    instructions(items) {
-      const marks = new RangeSetBuilder();
+    instructions(items: Instruction[]) {
+      const marks = new RangeSetBuilder<Decoration>();
       for (const [index, { from, to }] of items.entries()) {
         if (from === to) continue; // implicit HALT has no source text
         marks.add(
@@ -219,7 +231,7 @@ export function createEditor(parent, source, changed, cursor, toggleBreakpoint) 
       }
       view.dispatch({ effects: executable.effect.of(marks.finish()) });
     },
-    breakpoints(items, indices) {
+    breakpoints(items: Instruction[], indices: Iterable<number>) {
       const mark = Decoration.mark({ class: 'breakpoint-mark' });
       const ranges = Array.from(indices, (index) => {
         const { from } = items[index];
@@ -227,21 +239,21 @@ export function createEditor(parent, source, changed, cursor, toggleBreakpoint) 
       });
       view.dispatch({ effects: breakpoints.effect.of(Decoration.set(ranges, true)) });
     },
-    execution(ins) {
+    execution(ins: Instruction | null) {
       const ranges =
         ins && ins.from !== ins.to
           ? [Decoration.mark({ class: 'execution-range' }).range(ins.from, ins.to)]
           : [];
-      const effects = [executionRange.effect.of(Decoration.set(ranges))];
+      const effects: StateEffect<unknown>[] = [executionRange.effect.of(Decoration.set(ranges))];
       if (ins) effects.push(EditorView.scrollIntoView(ins.from, { y: 'nearest' }));
       view.dispatch({ effects });
     },
-    highlight(offset) {
-      const effects = [showError.of(offset)];
+    highlight(offset?: number) {
+      const effects: StateEffect<unknown>[] = [showError.of(offset)];
       if (offset != null) effects.push(EditorView.scrollIntoView(offset, { y: 'center' }));
       view.dispatch({ effects });
     },
-    jump(offset) {
+    jump(offset: number) {
       view.dispatch({ selection: { anchor: offset }, scrollIntoView: true });
       view.focus();
     },
