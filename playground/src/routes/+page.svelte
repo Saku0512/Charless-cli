@@ -4,6 +4,7 @@
   import {
     ArrowUpRight,
     BookOpen,
+    Bug,
     Check,
     ChevronDown,
     CircleAlert,
@@ -20,16 +21,19 @@
     Maximize2,
     Minimize2,
     Moon,
+    Pause,
     Play,
+    RotateCcw,
     Send,
     ShieldCheck,
     Square,
+    StepForward,
     Sun,
     Terminal,
     TextCursorInput,
     Trash2,
   } from '@lucide/svelte';
-  import { createEditor } from '../lib/editor.js';
+  import { createEditor, instructionAt, sourceInstructions } from '../lib/editor.js';
   import { diagnostic } from '../lib/diagnostic.js';
   import { samples } from '../lib/samples.js';
   import { openSource, saveSource } from '../lib/files.js';
@@ -45,7 +49,10 @@
   const repo = 'https://github.com/Saku0512/Charless-cli';
   const labels = {
     ready: '待機中',
+    starting: '準備中',
     running: '実行中',
+    paused: '一時停止中',
+    breakpoint: 'ブレークポイントで停止',
     done: '正常終了',
     stopped: '停止',
     waiting: '入力待ち',
@@ -69,22 +76,32 @@
     worker,
     editor,
     editorHost;
+  let debugging = false,
+    instructions = [],
+    breakpoints = new Set(),
+    currentInstruction,
+    stack;
   let chooser,
     upload,
     inputReply,
+    stepButton,
     consoleView,
     reply = '',
     copied,
     toast = '';
   let line = 1,
     column = 1,
+    cursorOffset = 0,
     timer,
     apple = false,
     dark = false,
     expanded = false;
   let saved = source;
   $: modified = source !== saved;
-  $: active = status === 'running' || status === 'waiting';
+  $: executing = ['starting', 'running', 'waiting'].includes(status);
+  $: paused = status === 'paused' || status === 'breakpoint';
+  $: active = executing || paused;
+  $: cursorInstruction = instructionAt(instructions, cursorOffset);
   $: bytes = new TextEncoder().encode(source).length;
   $: shortcut = apple ? '⌘' : 'Ctrl';
 
@@ -94,9 +111,24 @@
     status = next;
   }
 
-  function reset() {
+  function stopExecution() {
+    stop();
+    currentInstruction = stack = null;
+    editor.execution(null);
+  }
+
+  function reset(edited = false) {
     stop('ready');
-    editor?.highlight(null);
+    debugging = false;
+    instructions = [];
+    currentInstruction = stack = null;
+    if (edited) breakpoints = new Set();
+    else if (editor) {
+      editor.highlight(null);
+      editor.instructions([]);
+      editor.breakpoints([], []);
+      editor.execution(null);
+    }
     output = '';
     elapsed = 0;
     reply = '';
@@ -106,17 +138,20 @@
   function mountEditor() {
     editor?.destroy();
     line = column = 1;
+    cursorOffset = 0;
     editor = createEditor(
       editorHost,
       source,
       (next) => {
         source = next;
-        if (status !== 'ready') reset();
+        reset(true);
       },
-      (l, c) => {
+      (l, c, offset) => {
         line = l;
         column = c;
+        cursorOffset = offset;
       },
+      toggleBreakpoint,
     );
   }
 
@@ -130,6 +165,7 @@
   function loadFile(next) {
     chooser.open = false;
     reset();
+    breakpoints = new Set();
     file = next;
     saved = source = next.source;
     stdin = next.stdin ?? '';
@@ -211,10 +247,11 @@
     }
   }
 
-  async function run() {
+  async function start(debug = false) {
     expanded = false;
     reset();
-    status = 'running';
+    debugging = debug;
+    status = debug ? 'starting' : 'running';
     const current = new VmWorker();
     worker = current;
     const first = initialRun;
@@ -231,33 +268,76 @@
       output += data.text ?? '';
       elapsed += data.time ?? 0;
       status = data.type;
+      if (data.instructions) {
+        instructions = sourceInstructions(source, data.instructions);
+        editor.instructions(instructions);
+        editor.breakpoints(instructions, breakpoints);
+      }
+      if (debug && data.type !== 'running') {
+        currentInstruction = instructions[data.current];
+        stack = data.stack;
+        editor.execution(currentInstruction);
+      }
       if (status === 'error') {
         fault = diagnostic(source, data);
         editor.highlight(fault.offset);
       }
-      if (status !== 'running' && status !== 'waiting') {
+      if (!['running', 'waiting', 'paused', 'breakpoint'].includes(status)) {
         stop(status);
         report(status === 'done' && output === 'Hello, World!\n');
       }
       await tick();
-      if (status === 'waiting') inputReply?.focus();
+      if (worker === current && status === 'waiting') inputReply?.focus();
       if (consoleView) consoleView.scrollTop = consoleView.scrollHeight;
     };
     try {
       const response = await fetch(asset('charless.wasm'));
       if (!response.ok) throw new Error('load');
       const wasm = await response.arrayBuffer();
-      if (worker === current) current.postMessage({ source, stdin, wasm }, [wasm]);
+      if (worker === current) current.postMessage({
+        type: 'start', source, stdin, wasm, debug, breakpoints: [...breakpoints],
+      }, [wasm]);
     } catch {
       if (worker === current) stop('unavailable');
       report(false);
     }
   }
 
+  function run() {
+    return start();
+  }
+
+  async function startDebug() {
+    start(true);
+    await tick();
+    stepButton?.focus();
+  }
+
+  function debugCommand(type) {
+    if (type === 'pause') {
+      if (status === 'running') worker?.postMessage({ type });
+    } else if (paused) {
+      currentInstruction = stack = null;
+      editor.execution(null);
+      status = 'running';
+      worker?.postMessage({ type });
+    }
+  }
+
+  function toggleBreakpoint(index) {
+    if (!debugging || !instructions[index] || instructions[index].from === instructions[index].to) return;
+    const next = new Set(breakpoints);
+    if (next.has(index)) next.delete(index);
+    else next.add(index);
+    breakpoints = next;
+    editor.breakpoints(instructions, breakpoints);
+    worker?.postMessage({ type: 'breakpoints', breakpoints: [...next] });
+  }
+
   function resume() {
     if (!reply.trim() || status !== 'waiting') return;
     stdin += (stdin && !/\s$/.test(stdin) ? '\n' : '') + reply;
-    worker.postMessage({ stdin: reply });
+    worker.postMessage({ type: 'input', stdin: reply });
     status = 'running';
     reply = '';
   }
@@ -273,7 +353,7 @@
     if (busy || event.isComposing) return;
     if (event.key === 'Escape') {
       chooser.open = false;
-      if (active) stop();
+      if (active) stopExecution();
       else expanded = false;
       return;
     }
@@ -282,6 +362,7 @@
       event.preventDefault();
       event.stopPropagation();
       if (status === 'waiting') resume();
+      else if (paused) debugCommand('continue');
       else if (!active) run();
     } else if (event.key.toLowerCase() === 's') {
       event.preventDefault();
@@ -412,17 +493,62 @@
         <button
           class="stop"
           disabled={!active}
-          on:click={() => stop()}
+          on:click={stopExecution}
           title="停止 (Esc)"
           aria-label="停止"
         >
           <Square size={13} fill="currentColor" /><span>停止</span>
         </button>
-        <button class="run" on:click={run} disabled={active} aria-label="実行">
+        {#if !debugging}
+          <button
+            class="debug-start"
+            on:click={startDebug}
+            disabled={executing}
+            title="デバッグ開始"
+            aria-label="デバッグ開始"
+          >
+            <Bug size={17} /><span>デバッグ開始</span>
+          </button>
+        {/if}
+        <button class="run" on:click={run} disabled={executing} aria-label="実行">
           <Play size={16} fill="currentColor" />実行 <kbd>{shortcut} ↵</kbd>
         </button>
       </div>
     </div>
+
+    {#if debugging}
+      <div class="debug-bar" role="group" aria-label="デバッグ操作">
+        <button bind:this={stepButton} aria-disabled={!paused} on:click={() => debugCommand('step')}>
+          <StepForward size={16} />1ステップ
+        </button>
+        <button aria-disabled={!paused} on:click={() => debugCommand('continue')}>
+          <Play size={16} />続行
+        </button>
+        <button aria-disabled={status !== 'running'} on:click={() => debugCommand('pause')}>
+          <Pause size={16} />一時停止
+        </button>
+        <button on:click={() => start(true)}>
+          <RotateCcw size={16} />先頭から再実行
+        </button>
+      </div>
+      <div class="debug-location" role="status">
+        {#if currentInstruction}
+          <span data-current-instruction>
+            {status === 'error' ? '失敗した命令' : status === 'done' ? '終了命令' : '次の命令'}
+            <strong>{String(currentInstruction.opcode).padStart(3, '0')}</strong>
+            ・{currentInstruction.position}{#if currentInstruction.end === currentInstruction.position}
+              バイト目（ファイル末尾・暗黙の HALT）
+            {:else}
+              〜{currentInstruction.end - 1} バイト目
+            {/if}
+          </span>
+          {#if stack}
+            <span>スタック {stack.depth} 件{#if stack.top != null}・先頭 <code>{stack.top}</code>
+              {:else if stack.topLength}・先頭 {stack.topLength} 文字{/if}</span>
+          {/if}
+        {/if}
+      </div>
+    {/if}
 
     <div class="workspace">
       <section class="editor panel" aria-label="エディタ">
@@ -432,6 +558,18 @@
               ></i>{/if}
           </h2>
           <div class="tools">
+            {#if debugging}
+              <button
+                class="toggle-breakpoint"
+                title="カーソル位置のブレークポイント"
+                aria-label="カーソル位置のブレークポイント"
+                aria-pressed={breakpoints.has(cursorInstruction)}
+                disabled={cursorInstruction < 0}
+                on:click={() => toggleBreakpoint(cursorInstruction)}
+              >
+                <i></i>
+              </button>
+            {/if}
             <button title="コードをコピー" on:click={() => copy(source, 'source')}>
               {#if copied === 'source'}<Check size={16} />{:else}<Copy size={16} />{/if}
             </button>

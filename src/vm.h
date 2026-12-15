@@ -12,6 +12,7 @@ typedef enum { VM_RUNNING, VM_HALTED, VM_ERROR } VMStatus;
 VM *vm_create(const Program *program, int (*read_char)(void), int (*write_char)(int));
 void vm_destroy(VM *vm);
 VMStatus vm_step(VM *vm);
+const Instruction *vm_instruction(const VM *vm);
 Diagnostic vm_location(const VM *vm);
 size_t vm_depth(const VM *vm);
 

@@ -20,6 +20,17 @@ int main(void) {
     assert(p.items[2].position == strlen(source) + 1);
     free_program(&p);
 
+    const char *joined = "901200 日本語😀 901200\r\n5002009901200020200000 900200 end";
+    assert(!parse_program(&p, joined).code);
+    size_t first = (size_t)(strstr(joined, "500200") - joined) + 1;
+    assert(p.count == 4);
+    assert(p.items[0].position == first && p.items[0].end_position == first + 13);
+    assert(p.items[1].position == first + 13 && p.items[1].end_position == first + 19);
+    assert(p.items[2].position == first + 19 && p.items[2].end_position == first + 22);
+    assert(p.items[3].position == strlen(joined) + 1);
+    assert(p.items[3].end_position == p.items[3].position);
+    free_program(&p);
+
     char wide[113] = "500200990";
     memset(wide + 9, '9', 100);
     strcpy(wide + 109, "200");

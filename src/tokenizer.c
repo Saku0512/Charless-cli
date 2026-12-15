@@ -173,9 +173,10 @@ Diagnostic parse_program(Program *program, const char *source) {
         p.current = &program->items[program->count++];
         *p.current = (Instruction){0};
         if (!skip_comments(&p)) goto invalid;
-        p.current->position = position(&p);
+        p.current->position = p.current->end_position = position(&p);
         if (!*p.cursor) break;
         if (!read_opcode(&p) || !decode(&p, length)) goto invalid;
+        p.current->end_position = position(&p);
     }
     // Resolve zero-based byte addresses once, even in unreachable code.
     for (size_t i = 0; i < program->count; ++i) {

@@ -13,7 +13,7 @@ typedef struct {
 typedef struct {
     int opcode;
     unsigned inputs, outputs;
-    size_t position;
+    size_t position, end_position; // one-based source bytes, end exclusive
     size_t argument; // variable ID or resolved instruction index
     const char *data; // decoded bytes (010) or NUL-terminated decimal digits (500)
     size_t length;

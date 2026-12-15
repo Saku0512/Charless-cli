@@ -52,9 +52,9 @@ EXPORT(feed) void feed(unsigned char *data, size_t size) {
 // Stop before the next input instruction when no token is available.
 // An invalid token still goes through the VM and produces 6101.
 enum Result { MORE, DONE, ERROR, INPUT, OUTPUT_LIMIT };
-EXPORT(advance) int advance(void) {
+EXPORT(advance) int advance(unsigned budget) {
     if (diagnostic.code) return ERROR;
-    for (int i = 0; i < 4096; ++i) {
+    while (budget--) {
         diagnostic = vm_location(machine);
         if (diagnostic.opcode >= 100 && diagnostic.opcode <= 102) {
             while (remaining && (*input == ' ' || (*input >= '\t' && *input <= '\r')))
@@ -77,3 +77,21 @@ EXPORT(length) size_t length(void) { return written; }
 EXPORT(code) int code(void) { return diagnostic.code; }
 EXPORT(opcode) int opcode(void) { return diagnostic.opcode; }
 EXPORT(position) size_t position(void) { return diagnostic.position; }
+
+EXPORT(instruction_count) size_t instruction_count(void) { return machine ? program.count : 0; }
+EXPORT(instruction_position) size_t instruction_position(size_t index) {
+    return program.items[index].position;
+}
+EXPORT(instruction_end) size_t instruction_end(size_t index) {
+    return program.items[index].end_position;
+}
+EXPORT(instruction_opcode) int instruction_opcode(size_t index) {
+    return program.items[index].opcode;
+}
+EXPORT(current_instruction) size_t current_instruction(void) {
+    return (size_t)(vm_instruction(machine) - program.items);
+}
+EXPORT(stack_depth) size_t stack_depth(void) { return vm_depth(machine); }
+EXPORT(stack_top) size_t stack_top(char *dest, size_t size) {
+    return vm_stack(machine, 0, dest, size);
+}

@@ -4,6 +4,9 @@ import { readFile } from 'node:fs/promises';
 const run = (page) => page.getByRole('button', { name: '実行', exact: true }).click();
 const output = (page) => page.locator('pre');
 const status = (page) => page.locator('.status');
+const debug = (page) => page.getByRole('button', { name: 'デバッグ開始', exact: true }).click();
+const debugButton = (page, name) => page.getByRole('button', { name, exact: true });
+const location = (page) => page.locator('[data-current-instruction]');
 async function sample(page, name) {
   await page.locator('summary').click();
   await page.getByRole('button', { name }).click();
@@ -106,11 +109,14 @@ test('syntax errors prevent partial execution, including unreachable code', asyn
   await expect(page.locator('.fault-line')).toHaveCount(1);
 });
 
-test('mobile layout allows opening examples and rerunning', async ({ page }) => {
+test('mobile layout allows opening examples, running and debugging', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 780 });
   await sample(page, '加算');
   await run(page);
   await expect(output(page)).toHaveText('42');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  await debug(page);
+  await expect(location(page)).toContainText('次の命令 101');
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
 });
 
@@ -126,6 +132,136 @@ test('encoded bytes and a second waiting instruction use independent input', asy
   await page.getByLabel('追加入力').press('Enter');
   await expect(output(page)).toHaveText('ABC');
   await expect(status(page)).toContainText('正常終了');
+});
+
+test('debugger maps exact UTF-8 ranges and only sets breakpoints on opcodes', async ({ page }) => {
+  const prefix = '901200 123 日本語😀 901200\r\n';
+  const push = '5002009901200';
+  await open(page, prefix + push + '020200000200');
+  await debug(page);
+  const start = Buffer.byteLength(prefix) + 1;
+  await expect(location(page)).toContainText(`500 ・${start}〜${start + 12} バイト目`);
+  expect((await page.locator('.execution-range').allTextContents()).join('')).toBe(push);
+  await expect(output(page)).toBeEmpty();
+  const editor = page.locator('.cm-content');
+  await editor.getByText('日本語', { exact: false }).click();
+  await editor.locator('.syntax-value').click();
+  await expect(editor.locator('.breakpoint-mark')).toHaveCount(0);
+  await editor.locator('.debug-op').filter({ hasText: /^020$/ }).click();
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('ブレークポイントで停止');
+  await expect(location(page)).toContainText(`020 ・${start + 13}〜${start + 18} バイト目`);
+  await expect(output(page)).toBeEmpty();
+  await debugButton(page, '1ステップ').click();
+  await expect(location(page)).toContainText('次の命令 000');
+  await expect(output(page)).toHaveText('1');
+  await debugButton(page, '1ステップ').click();
+  await expect(status(page)).toContainText('正常終了');
+  await expect(location(page)).toContainText('終了命令 000');
+  await debugButton(page, '先頭から再実行').click();
+  await expect(location(page)).toContainText('次の命令 500');
+  await expect(output(page)).toBeEmpty();
+  await editor.locator('.debug-op').filter({ hasText: /^020$/ }).click();
+  await expect(editor.locator('.breakpoint-mark')).toHaveCount(0);
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('正常終了');
+});
+
+test('counters stops again on backward jumps and steps through the taken forward branch', async ({ page }) => {
+  await open(page, await readFile(new URL('../../tests/counters.63', import.meta.url), 'utf8'));
+  await page.getByLabel('標準入力').fill('39 3');
+  await debug(page);
+  await expect(location(page)).toContainText('次の命令 101');
+  await page.locator('.debug-op').filter({ hasText: /^701$/ }).click();
+  for (const n of [3, 2, 1, 0]) {
+    await debugButton(page, '続行').click();
+    await expect(status(page)).toContainText('ブレークポイントで停止');
+    await expect(location(page)).toContainText('次の命令 701');
+    await expect(page.locator('.debug-location')).toContainText(`スタック 1 件・先頭 ${n}`);
+  }
+  await debugButton(page, '1ステップ').click();
+  await expect(location(page)).toContainText('511 ・180〜192 バイト目');
+  await debugButton(page, '続行').click();
+  await expect(output(page)).toHaveText('42');
+  await expect(status(page)).toContainText('正常終了');
+});
+
+test('step through an input wait and inspect implicit HALT', async ({ page }) => {
+  await open(page, '101200020200');
+  await debug(page);
+  await expect(location(page)).toContainText('次の命令 101');
+  await expect(debugButton(page, '1ステップ')).toBeFocused();
+  await debugButton(page, '1ステップ').click();
+  await expect(status(page)).toContainText('入力待ち');
+  await page.getByLabel('追加入力').fill('42');
+  await page.getByLabel('追加入力').press('Enter');
+  await expect(status(page)).toContainText('一時停止中');
+  await expect(location(page)).toContainText('次の命令 020');
+  await expect(output(page)).toBeEmpty();
+  await debugButton(page, '1ステップ').click();
+  await expect(output(page)).toHaveText('42');
+  await expect(location(page)).toContainText('暗黙の HALT');
+  await expect(page.locator('.debug-op')).toHaveCount(2);
+  await debugButton(page, '1ステップ').click();
+  await expect(status(page)).toContainText('正常終了');
+});
+
+test('continuing from a breakpoint on an input instruction skips it once', async ({ page }) => {
+  await open(page, '101200020200');
+  await debug(page);
+  await page.locator('.debug-op').filter({ hasText: /^101$/ }).click();
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('ブレークポイントで停止');
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('入力待ち');
+  await page.getByLabel('追加入力').fill('42');
+  await page.getByLabel('追加入力').press('Enter');
+  await expect(status(page)).toContainText('正常終了');
+  await expect(output(page)).toHaveText('42');
+});
+
+test('pause a running jump loop, stop it, and invalidate positions on edit', async ({ page }) => {
+  await open(page, '7002009900200');
+  await debug(page);
+  await expect(location(page)).toContainText('次の命令 700');
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('実行中');
+  await debugButton(page, '一時停止').click();
+  await expect(status(page)).toContainText('一時停止中');
+  await expect(location(page)).toContainText('次の命令 700');
+  await page.locator('.cm-content').focus();
+  await page.keyboard.press('Home');
+  const toggle = debugButton(page, 'カーソル位置のブレークポイント');
+  await toggle.focus();
+  await page.keyboard.press('Space');
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.breakpoint-mark')).toHaveCount(1);
+  await debugButton(page, '停止').click();
+  await expect(status(page)).toHaveText('停止');
+  await expect(location(page)).toHaveCount(0);
+  await debugButton(page, '先頭から再実行').click();
+  await expect(page.locator('.breakpoint-mark')).toHaveCount(1);
+  await page.locator('.debug-op').click();
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('実行中');
+  await edit(page, '210200');
+  await expect(status(page)).toHaveText('待機中');
+  await expect(page.locator('.breakpoint-mark')).toHaveCount(0);
+  await debug(page);
+  await expect(location(page)).toContainText('次の命令 210');
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('正常終了');
+});
+
+test('debugger preserves the divide-by-zero instruction and stack on error', async ({ page }) => {
+  await open(page, '50020099072005002009900200603200');
+  await debug(page);
+  await expect(location(page)).toContainText('次の命令 500');
+  await debugButton(page, '続行').click();
+  await expect(page.getByRole('alert')).toContainText('660360327');
+  await expect(location(page)).toContainText('失敗した命令 603 ・27〜32 バイト目');
+  await expect(page.locator('.debug-location')).toContainText('スタック 2 件・先頭 0');
+  await expect(page.locator('.execution-range').first()).toBeVisible();
 });
 
 test('desktop runs offline and keeps the right document across native dialog cancellation', async ({
@@ -146,6 +282,10 @@ test('desktop runs offline and keeps the right document across native dialog can
   await page.reload();
   const calls = () => page.evaluate(() => window.calls);
   await expect.poll(calls).toContainEqual(['sample_finished', { ok: true }]);
+  await debug(page);
+  await expect(location(page)).toContainText('次の命令 010');
+  await debugButton(page, '続行').click();
+  await expect(output(page)).toHaveText('Hello, World!');
   await page.keyboard.press('ControlOrMeta+o');
   await expect(page.locator('.editor h2')).toHaveText('例.63');
   await edit(page, '210200');

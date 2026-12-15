@@ -107,7 +107,7 @@ static int execute(VM *vm, const Instruction *ins, size_t *next) {
 
 VMStatus vm_step(VM *vm) {
     if (vm->status != VM_RUNNING) return vm->status;
-    const Instruction *ins = &vm->program->items[vm->pc];
+    const Instruction *ins = vm_instruction(vm);
     if (!ins->opcode) return vm->status = VM_HALTED;
     size_t next = vm->pc + 1;
     vm->error = execute(vm, ins, &next);
@@ -116,8 +116,12 @@ VMStatus vm_step(VM *vm) {
     return VM_RUNNING;
 }
 
+const Instruction *vm_instruction(const VM *vm) {
+    return &vm->program->items[vm->pc];
+}
+
 Diagnostic vm_location(const VM *vm) {
-    const Instruction *ins = &vm->program->items[vm->pc];
+    const Instruction *ins = vm_instruction(vm);
     return (Diagnostic){vm->error, ins->opcode, ins->position};
 }
 

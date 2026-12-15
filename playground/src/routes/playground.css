@@ -79,11 +79,12 @@ summary {
   border-radius: 9px;
   transition: background 0.15s;
 }
-button:not(:disabled):hover,
+button:not(:disabled):not([aria-disabled='true']):hover,
 summary:hover {
   background: var(--hover);
 }
-button:disabled {
+button:disabled,
+.debug-bar button[aria-disabled='true'] {
   opacity: 0.45;
   cursor: default;
 }
@@ -165,7 +166,8 @@ main {
   gap: 17px;
 }
 summary,
-.stop {
+.stop,
+.debug-start {
   list-style: none;
   background: var(--panel);
   border: 1px solid var(--edge);
@@ -236,6 +238,29 @@ details {
 }
 .run:not(:disabled):hover {
   background: #5335d4;
+}
+.debug-bar,
+.debug-location {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.debug-bar button {
+  height: 34px;
+  padding-inline: 10px;
+  background: var(--panel);
+  border: 1px solid var(--edge);
+}
+.debug-location {
+  min-height: 34px;
+  padding-block: 8px;
+  color: var(--muted);
+  font: 12px var(--mono);
+  overflow-wrap: anywhere;
+}
+.debug-location strong {
+  color: var(--text);
 }
 kbd {
   font:
@@ -378,6 +403,33 @@ i {
 .fault {
   text-decoration: underline wavy #fd738f;
 }
+.debug-op {
+  cursor: pointer;
+}
+.debug-op:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.execution-range {
+  background: #fbd16532;
+  box-shadow: inset 0 -2px #fbd165;
+}
+.breakpoint-mark {
+  text-decoration: underline dotted #ff8fa5 2px;
+  text-underline-offset: 4px;
+}
+.tools .toggle-breakpoint[aria-pressed='true'] {
+  color: #ff8fa5;
+}
+.toggle-breakpoint i {
+  width: 12px;
+  height: 12px;
+  border: 2px solid currentColor;
+  background: transparent;
+}
+.toggle-breakpoint[aria-pressed='true'] i {
+  background: currentColor;
+}
 .syntax-op {
   color: #c2a0ff;
   font-weight: 700;
@@ -460,7 +512,9 @@ pre {
   color: #63dcb3;
 }
 .status[data-status='running'],
-.status[data-status='waiting'] {
+.status[data-status='waiting'],
+.status[data-status='paused'],
+.status[data-status='breakpoint'] {
   color: var(--accent);
 }
 .status:is(
@@ -676,6 +730,12 @@ footer span:last-child {
   }
   .toolbar .stop:disabled {
     display: none;
+  }
+  .debug-start span {
+    display: none;
+  }
+  .debug-bar {
+    gap: 6px;
   }
   h1 {
     font-size: 16px;
