@@ -10,6 +10,9 @@
     Copy,
     Cpu,
     Download,
+    FilePlus2,
+    Save,
+    SaveAll,
     FileCode2,
     FolderOpen,
     Keyboard,
@@ -30,7 +33,14 @@
   import { diagnostic } from '../lib/diagnostic.js';
   import { samples } from '../lib/samples.js';
   import { openSource, saveSource } from '../lib/files.js';
+  import { invoke, isTauri } from '@tauri-apps/api/core';
+  import VmWorker from '../lib/vm.worker.js?worker&inline';
   import './playground.css';
+
+  let desktop = false,
+    busy = false,
+    initialRun = true;
+  $: if (desktop) invoke('dirty', { value: modified });
 
   const repo = 'https://github.com/Saku0512/Charless-cli';
   const labels = {
@@ -110,14 +120,41 @@
     );
   }
 
+  async function safeToReplace() {
+    if (!modified) return true;
+    return desktop
+      ? await invoke('discard_changes')
+      : confirm('保存していない編集内容を破棄しますか？');
+  }
+
   function loadFile(next) {
     chooser.open = false;
-    if (modified && !confirm('保存していない編集内容を破棄してファイルを開きますか？')) return;
     reset();
     file = next;
     saved = source = next.source;
     stdin = next.stdin ?? '';
     mountEditor();
+  }
+
+  async function replace(next) {
+    if (busy) return;
+    busy = true;
+    try {
+      if (!(await safeToReplace())) return;
+      if (next) loadFile(next);
+      else {
+        const picked = await invoke('open_document');
+        if (picked) loadFile({ name: picked[0], source: picked[1], local: true });
+      }
+    } catch (err) {
+      notify(String(err));
+    } finally {
+      busy = false;
+    }
+  }
+
+  function newFile() {
+    return replace({ name: 'untitled.63', source: '' });
   }
 
   function notify(message) {
@@ -134,13 +171,31 @@
     upload.value = '';
     if (!picked) return;
     try {
-      loadFile(await openSource(picked));
+      await replace(await openSource(picked));
     } catch (err) {
       notify(err.message);
     }
   }
 
-  function save() {
+  async function save(saveAs = false) {
+    if (busy) return;
+    if (desktop) {
+      busy = true;
+      try {
+        const snapshot = source;
+        const name = await invoke('save_document', { source: snapshot, saveAs: saveAs || !file.local });
+        if (name) {
+          file = { name, local: true };
+          saved = snapshot;
+          notify(name + ' を保存しました');
+        }
+      } catch (err) {
+        notify(String(err));
+      } finally {
+        busy = false;
+      }
+      return;
+    }
     saveSource(file.name, source);
     saved = source;
     notify(file.name + ' をダウンロードしました');
@@ -156,13 +211,19 @@
     }
   }
 
-  function run() {
+  async function run() {
     expanded = false;
     reset();
     status = 'running';
-    const current = new Worker(new URL('../lib/vm.worker.js', import.meta.url), { type: 'module' });
+    const current = new VmWorker();
     worker = current;
+    const first = initialRun;
+    initialRun = false;
+    function report(ok) {
+      if (desktop && first) invoke('sample_finished', { ok });
+    }
     current.onerror = () => {
+      report(false);
       if (worker === current) stop('failed');
     };
     current.onmessage = async ({ data }) => {
@@ -174,12 +235,23 @@
         fault = diagnostic(source, data);
         editor.highlight(fault.offset);
       }
-      if (status !== 'running' && status !== 'waiting') stop(status);
+      if (status !== 'running' && status !== 'waiting') {
+        stop(status);
+        report(status === 'done' && output === 'Hello, World!\n');
+      }
       await tick();
       if (status === 'waiting') inputReply?.focus();
       if (consoleView) consoleView.scrollTop = consoleView.scrollHeight;
     };
-    current.postMessage({ source, stdin, url: new URL(asset('charless.wasm'), location.href).href });
+    try {
+      const response = await fetch(asset('charless.wasm'));
+      if (!response.ok) throw new Error('load');
+      const wasm = await response.arrayBuffer();
+      if (worker === current) current.postMessage({ source, stdin, wasm }, [wasm]);
+    } catch {
+      if (worker === current) stop('unavailable');
+      report(false);
+    }
   }
 
   function resume() {
@@ -191,7 +263,14 @@
   }
 
   function key(event) {
-    if (event.isComposing) return;
+    if (
+      desktop &&
+      (event.key === 'F5' || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'r'))
+    ) {
+      event.preventDefault();
+      return;
+    }
+    if (busy || event.isComposing) return;
     if (event.key === 'Escape') {
       chooser.open = false;
       if (active) stop();
@@ -206,11 +285,18 @@
       else if (!active) run();
     } else if (event.key.toLowerCase() === 's') {
       event.preventDefault();
-      save();
+      save(event.shiftKey);
+    } else if (desktop && event.key.toLowerCase() === 'o') {
+      event.preventDefault();
+      replace();
+    } else if (desktop && event.key.toLowerCase() === 'n') {
+      event.preventDefault();
+      newFile();
     }
   }
 
   onMount(() => {
+    desktop = isTauri();
     apple = /Mac|iPhone|iPad/.test(navigator.platform);
     try {
       dark = localStorage.getItem('charless-theme') === 'dark';
@@ -237,7 +323,7 @@
 </script>
 
 <svelte:head>
-  <title>Charless Playground</title>
+  <title>Charless {desktop ? 'Desktop' : 'Playground'}</title>
   <meta
     name="description"
     content="数字だけのプログラミング言語 Charless をブラウザで編集・実行できます。"
@@ -249,7 +335,7 @@
     if (!chooser.contains(e.target)) chooser.open = false;
   }}
   on:beforeunload={(event) => {
-    if (modified) {
+    if (modified && !desktop) {
       event.preventDefault();
       event.returnValue = true;
     }
@@ -260,7 +346,8 @@
   <header>
     <div class="wrap top">
       <h1>
-        <img src={asset('mark.svg')} width="37" height="37" alt="" />Charless <span>Playground</span>
+        <img src={asset('mark.svg')} width="37" height="37" alt="" />Charless
+        <span>{desktop ? 'Desktop' : 'Playground'}</span>
       </h1>
       <nav>
         <a
@@ -289,13 +376,13 @@
     </div>
   </header>
 
-  <main class="wrap">
+  <main class="wrap" inert={busy}>
     <div class="toolbar">
       <details bind:this={chooser}>
         <summary><Layers size={18} />サンプル<ChevronDown size={15} /></summary>
         <div class="menu">
           {#each samples as sample}
-            <button on:click={() => loadFile(sample)}>
+            <button on:click={() => replace(sample)}>
               <span>{sample.title}<small>{sample.name}</small></span>
               {#if file === sample}<Check size={16} />{/if}
             </button>
@@ -304,10 +391,22 @@
       </details>
       <div class="files">
         <input hidden type="file" accept=".63" bind:this={upload} on:change={open} />
-        <button title="開く" on:click={() => upload.click()}>
+        {#if desktop}
+          <button title="新規作成" disabled={busy} on:click={newFile}>
+            <FilePlus2 size={17} /><span>新規</span>
+          </button>
+        {/if}
+        <button title="開く" disabled={busy} on:click={() => (desktop ? replace() : upload.click())}>
           <FolderOpen size={18} /><span>開く</span>
         </button>
-        <button title="保存" on:click={save}><Download size={17} /><span>保存</span></button>
+        <button title="保存" disabled={busy} on:click={() => save()}>
+          {#if desktop}<Save size={17} />{:else}<Download size={17} />{/if}<span>保存</span>
+        </button>
+        {#if desktop}
+          <button class="save-as" title="名前を付けて保存" disabled={busy} on:click={() => save(true)}>
+            <SaveAll size={17} /><span>名前を付けて保存</span>
+          </button>
+        {/if}
       </div>
       <div class="actions">
         <button
@@ -427,7 +526,11 @@
     </div>
     <footer>
       <span><Cpu size={16} /> WebAssembly VM</span>
-      <span><ShieldCheck size={16} />コードはブラウザ内で実行されます</span>
+      <span>
+        <ShieldCheck size={16} />{desktop
+          ? 'コードは端末内で実行されます'
+          : 'コードはブラウザ内で実行されます'}
+      </span>
       <span><Keyboard size={16} />{shortcut} + Enter で実行</span>
     </footer>
   </main>

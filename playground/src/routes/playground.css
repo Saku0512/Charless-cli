@@ -552,6 +552,11 @@ footer span:last-child {
     min-height: 0;
   }
 }
+@media (max-width: 950px) {
+  .files .save-as span {
+    display: none;
+  }
+}
 @media (max-width: 1000px) {
   .wrap {
     width: 94%;

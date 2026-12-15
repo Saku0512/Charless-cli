@@ -31,7 +31,8 @@ test.beforeEach(async ({ page }) => {
 test('samples, 64-bit heap addresses and large integers run locally', async ({ page, baseURL }) => {
   const unexpected = [];
   page.on('request', (request) => {
-    if (!request.url().startsWith(baseURL) || request.method() !== 'GET')
+    const localWorker = request.url().startsWith('blob:' + new URL(baseURL).origin + '/');
+    if ((!localWorker && !request.url().startsWith(baseURL)) || request.method() !== 'GET')
       unexpected.push(request.url());
   });
   await expect(page.locator('.syntax-comment').first()).toContainText('900200');
@@ -125,4 +126,41 @@ test('encoded bytes and a second waiting instruction use independent input', asy
   await page.getByLabel('追加入力').press('Enter');
   await expect(output(page)).toHaveText('ABC');
   await expect(status(page)).toContainText('正常終了');
+});
+
+test('desktop runs offline and keeps the right document across native dialog cancellation', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    window.isTauri = true;
+    window.calls = [];
+    window.__TAURI_INTERNALS__ = {
+      async invoke(cmd, args) {
+        window.calls.push([cmd, args]);
+        if (cmd === 'open_document') return ['例.63', '000200'];
+        if (cmd === 'discard_changes') return !!window.discard;
+        if (cmd === 'save_document') return args.saveAs ? 'コピー.63' : '例.63';
+      },
+    };
+  });
+  await page.reload();
+  const calls = () => page.evaluate(() => window.calls);
+  await expect.poll(calls).toContainEqual(['sample_finished', { ok: true }]);
+  await page.keyboard.press('ControlOrMeta+o');
+  await expect(page.locator('.editor h2')).toHaveText('例.63');
+  await edit(page, '210200');
+  await expect.poll(calls).toContainEqual(['dirty', { value: true }]);
+  await page.keyboard.press('ControlOrMeta+n');
+  await expect.poll(calls).toContainEqual(['discard_changes', {}]);
+  await expect(page.locator('.cm-content')).toHaveText('210200');
+  await page.keyboard.press('ControlOrMeta+s');
+  await expect.poll(calls).toContainEqual(['save_document', { source: '210200', saveAs: false }]);
+  await page.keyboard.press('ControlOrMeta+Shift+s');
+  await expect(page.locator('.editor h2')).toHaveText('コピー.63');
+  await edit(page, '101200');
+  await page.evaluate(() => (window.discard = true));
+  await page.keyboard.press('ControlOrMeta+n');
+  await expect(page.locator('.editor h2')).toHaveText('untitled.63');
+  await page.keyboard.press('ControlOrMeta+s');
+  await expect.poll(calls).toContainEqual(['save_document', { source: '', saveAs: true }]);
 });

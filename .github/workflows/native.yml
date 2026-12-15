@@ -20,13 +20,14 @@ jobs:
       - uses: actions/checkout@v4
       - run: uname -sm && make CC=cc test-vm
 
-  build:
+  version:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.metadata.outputs.version }}
       rc: ${{ steps.metadata.outputs.rc }}
       stable: ${{ steps.metadata.outputs.stable }}
-      installer_id: ${{ steps.unsigned.outputs.artifact-id }}
+      package: ${{ steps.metadata.outputs.package }}
+      build_tag: ${{ steps.metadata.outputs.build_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,8 +51,33 @@ jobs:
               fi
             fi
           fi
+          echo "build_tag=${CHARLESS_STABLE:-}" >> "$GITHUB_OUTPUT"
           version=$(bash windows/version.sh)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          package=${version%.0}
+          if [[ -n ${CHARLESS_RC:-} ]]; then package=${CHARLESS_RC#v}; fi
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    needs: version
+    uses: ./.github/workflows/desktop.yml
+    with:
+      version: ${{ needs.version.outputs.package }}
+
+  build:
+    runs-on: ubuntu-24.04
+    needs: [version, desktop]
+    outputs:
+      version: ${{ needs.version.outputs.version }}
+      rc: ${{ needs.version.outputs.rc }}
+      stable: ${{ needs.version.outputs.stable }}
+      installer_id: ${{ steps.unsigned.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-gui
+          path: dist
       - name: Check VM memory safety
         run: |
           make test-vm CFLAGS='-std=c11 -Wall -Wextra -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie'
@@ -71,6 +97,10 @@ jobs:
           test "$("$CHARLESS_PREFIX/bin/63" run sample.63)" = 42
       - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 fasm nsis libc6-i386
       - name: Build Windows installer with NSIS
+        env:
+          CHARLESS_STABLE: ${{ needs.version.outputs.build_tag }}
+          CHARLESS_RC: ${{ needs.version.outputs.rc }}
+          CHARLESS_GUI: '1'
         run: make windows-setup
       - name: Rehearse the release offline
         run: |
@@ -117,7 +147,12 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.installer_id }}
           merge-multiple: true
           path: release-assets
-      - name: Compare both draft assets before publishing
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'Charless-*-*'
+          merge-multiple: true
+          path: release-assets
+      - name: Compare all draft assets before publishing
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -139,6 +174,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.build.outputs.installer_id }}
+          merge-multiple: true
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'Charless-*-*'
           merge-multiple: true
           path: release-assets
       - name: Verify and publish unsigned release candidate

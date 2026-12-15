@@ -9,10 +9,7 @@ notes="$(dirname "$0")/../releases/$tag.md"
 test -s "$notes"
 grep -q '未署名' "$notes"
 grep -q 'Code signing policy' "$notes"
-exe=Charless-Setup.exe
-sum=$exe.sha256
-test -s "$exe"
-sha256sum "$exe" | cmp - "$sum"
+source "$(dirname "$0")/installer-assets.sh"
 
 # Refuse to adopt a pre-existing tag, release or draft.
 refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
@@ -21,16 +18,11 @@ if grep -Fxq "refs/tags/$tag" <<<"$refs" || gh release view "$tag" >/dev/null 2>
     exit 1
 fi
 opts=(--target "$GITHUB_SHA" --prerelease --latest=false)
-gh release create "$tag" --draft "${opts[@]}" --title "Charless $tag (unsigned Windows RC)" \
-    --notes-file "$notes" "$exe" "$sum"
-verify_assets() {
-    gh release download "$tag" --dir "$1" --pattern "$exe" --pattern "$sum"
-    cmp "$exe" "$1/$exe"
-    cmp "$sum" "$1/$sum"
-}
+gh release create "$tag" --draft "${opts[@]}" --title "Charless $tag (unsigned RC)" \
+    --notes-file "$notes" "${assets[@]}"
 verify_assets draft
 # Publishing the verified draft creates the new tag at the tested SHA.
 gh release edit "$tag" --draft=false "${opts[@]}"
 verify_assets published
 test "$(gh release view "$tag" --json isDraft,isPrerelease --jq '.isPrerelease and (.isDraft | not)')" = true
-sha256sum "$exe"
+sha256sum "${installers[@]}"

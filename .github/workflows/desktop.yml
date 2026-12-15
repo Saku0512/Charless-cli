@@ -1,0 +1,121 @@
+name: Desktop installers
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: playground/package-lock.json
+      - name: Build self-contained desktop assets
+        working-directory: playground
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/compiler" ziglang==0.14.1
+          npm ci
+          ZIG="$RUNNER_TEMP/compiler/ziglang/zig" BASE_PATH='' npm run build
+          npm run icons
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-ui
+          path: |
+            playground/build
+            playground/src-tauri/icons
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    needs: ui
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: windows }
+          - { os: macos-latest, target: macos-arm64 }
+          - { os: ubuntu-24.04, target: linux-amd64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      VERSION: ${{ inputs.version }}
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-ui
+          path: playground
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb xauth
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry
+            playground/src-tauri/target
+          key: desktop-${{ matrix.os }}-${{ hashFiles('playground/src-tauri/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: desktop-${{ matrix.os }}-${{ hashFiles('playground/src-tauri/Cargo.lock') }}-
+      - name: Build desktop and test document operations
+        working-directory: playground/src-tauri
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            playground/src-tauri/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - if: runner.os == 'Windows'
+        name: Stage GUI and verified Microsoft WebView2 bootstrapper
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item playground/src-tauri/target/release/charless-desktop.exe dist/Charless.exe
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile dist/WebView2Setup.exe
+          $signature = Get-AuthenticodeSignature dist/WebView2Setup.exe
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') {
+              throw 'Invalid WebView2 bootstrapper signature'
+          }
+      - if: runner.os == 'Linux'
+        name: Install Debian package and run both entry points
+        run: |
+          bash desktop/linux.sh "$VERSION"
+          (cd dist && sha256sum -c *.deb.sha256)
+          sudo apt-get install -y ./dist/*.deb
+          test "$( /usr/bin/63 run tests/heap.63 )" = 42
+          if [ "$(uname -m)" = x86_64 ]; then
+            /usr/bin/63 tests/heap.63
+            test "$(./63.out)" = 42
+          fi
+          WEBKIT_DISABLE_COMPOSITING_MODE=1 timeout 90 xvfb-run -a /usr/bin/charless --smoke-test
+          sudo apt-get remove -y charless
+          test ! -e /usr/bin/charless && test ! -e /usr/bin/63
+      - if: runner.os == 'macOS'
+        name: Install macOS package and run both entry points
+        run: |
+          bash desktop/macos.sh "$VERSION"
+          (cd dist && shasum -a 256 -c *.pkg.sha256)
+          sudo installer -pkg dist/Charless-macos-arm64.pkg -target /
+          codesign --verify --deep --strict /Applications/Charless.app
+          test "$(/usr/local/bin/63 run tests/heap.63)" = 42
+          python3 -c 'import subprocess; subprocess.run(["/Applications/Charless.app/Contents/MacOS/Charless", "--smoke-test"], timeout=90, check=True)'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target == 'windows' && 'windows-gui' || format('Charless-{0}', matrix.target) }}
+          path: dist/*
+          if-no-files-found: error

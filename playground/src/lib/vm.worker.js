@@ -46,9 +46,7 @@ function execute(stdin) {
 self.onmessage = async ({ data }) => {
   try {
     if (!vm) {
-      const response = await fetch(data.url);
-      if (!response.ok) throw new Error('load');
-      const { instance } = await WebAssembly.instantiate(await response.arrayBuffer());
+      const { instance } = await WebAssembly.instantiate(data.wasm);
       vm = instance.exports;
       vm._initialize();
       const source = bytes(data.source);

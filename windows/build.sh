@@ -33,5 +33,10 @@ flags=(-std=c11 -Wall -Wextra -municode -Os -s -static -Wl,--no-insert-timestamp
 "$cc" "${flags[@]}" -o "$out/path.exe" windows/path.c -ladvapi32 -luser32
 display=$version
 if [[ -n ${CHARLESS_RC:-} ]]; then display=${CHARLESS_RC#v}; fi
-makensis -V2 -DCHARLESS_DISPLAY="$display" -DCHARLESS_VERSION="$version" -INPUTCHARSET UTF8 windows/setup.nsi
+gui=()
+if [[ ${CHARLESS_GUI:-0} == 1 ]]; then
+    test -s "$out/Charless.exe" && test -s "$out/WebView2Setup.exe" || exit 1
+    gui=(-DWITH_DESKTOP)
+fi
+makensis -V2 "${gui[@]}" -DCHARLESS_DISPLAY="$display" -DCHARLESS_VERSION="$version" -INPUTCHARSET UTF8 windows/setup.nsi
 (cd "$out" && sha256sum Charless-Setup.exe > Charless-Setup.exe.sha256)

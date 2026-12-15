@@ -50,18 +50,19 @@ gh() {
             else
                 [[ "${*:4:2}" == '--draft --verify-tag' ]] || return 2
             fi
-            [[ "${*: -2}" == 'Charless-Setup.exe Charless-Setup.exe.sha256' ]] || return 2
+            [[ "${*: -8:2}" == 'Charless-Setup.exe Charless-Setup.exe.sha256' ]] || return 2
             [[ "$*" == *'--notes-file '*'/releases/v1.0.0.md '* ]] || return 2
             [[ $scenario != upload-error ]] || return 1
             mkdir remote
-            cp "${@: -2}" remote/
+            cp "${@: -8}" remote/
             ;;
         download)
             [[ $4 == --dir && $6 == --pattern && $8 == --pattern ]] || return 2
             mkdir "$5"
-            cp "remote/$7" "remote/$9" "$5/"
+            [[ $# == 21 ]] || return 2
+            for i in {7..21..2}; do cp "remote/${!i}" "$5/"; done
             if [[ $scenario == corrupt && $5 == draft ]]; then echo bad >> "$5/$7"; fi
-            if [[ $scenario == missing && $5 == draft ]]; then rm "$5/$9"; fi
+            if [[ $scenario == missing && $5 == draft ]]; then rm "$5/Charless-linux-amd64.deb.sha256"; fi
             if [[ $scenario == changed && $5 == published ]]; then echo bad >> "$5/$9"; fi
             ;;
         edit)
@@ -77,11 +78,16 @@ gh() {
 }
 export -f gh
 export scenario
-for scenario in ok tag existing-tag pr mismatch bad-hash existing upload-error corrupt missing changed; do
+for scenario in ok incomplete tag existing-tag pr mismatch bad-hash existing upload-error corrupt missing changed; do
     mkdir "$work/$scenario"
     cd "$work/$scenario"
     cp "$assets"/Charless-Setup.exe{,.sha256} .
     if [[ $scenario == bad-hash ]]; then echo bad >>Charless-Setup.exe; fi
+    for f in Charless-linux-amd64.deb Charless-linux-arm64.deb Charless-macos-arm64.pkg; do
+        printf 'fixture %s' "$f" >"$f"
+        sha256sum "$f" >"$f.sha256"
+    done
+    if [[ $scenario == incomplete ]]; then rm Charless-linux-arm64.deb; fi
     touch calls
     status=0
     export GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=push

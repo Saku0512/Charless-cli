@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Charless",
+  "identifier": "com.saku0512.charless",
+  "build": { "frontendDist": "../build" },
+  "app": {
+    "windows": [
+      {
+        "title": "Charless",
+        "width": 1150,
+        "height": 780,
+        "minWidth": 820,
+        "minHeight": 610,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; worker-src 'self' blob:; object-src 'none'; base-uri 'none'",
+      "capabilities": [
+        { "identifier": "main-window", "windows": ["main"], "permissions": [] }
+      ]
+    }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"] }
+}
