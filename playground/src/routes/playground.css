@@ -189,6 +189,8 @@ details {
   position: absolute;
   top: 47px;
   width: 233px;
+  max-height: max(120px, 100dvh - 165px);
+  overflow-y: auto;
   z-index: 10;
   background: var(--panel);
   padding: 6px;

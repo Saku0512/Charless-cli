@@ -97,7 +97,11 @@ try {
         $direct = Invoke-Program $cc $stdinText '例 1.63'
         if ($direct -cne $actual) { throw "VM produced [$direct] for $code" }
     }
-    Test-Program '01020027231013108310831112442322873111311431083100233200' 'Hello, World!'
+    Test-Program ([IO.File]::ReadAllText("$PSScriptRoot\001.63")) 'Hello, World!'
+    Test-Program ([IO.File]::ReadAllText("$PSScriptRoot\002.63")) '2'
+    Test-Program ([IO.File]::ReadAllText("$PSScriptRoot\004.63")) '1' '265 265'
+    Test-Program ([IO.File]::ReadAllText("$PSScriptRoot\006.63")) '42'
+    Test-Program ([IO.File]::ReadAllText("$PSScriptRoot\007.63")) '42' '39 3'
     Test-Program '5002009904294967296200020200' '4294967296'
     $wide = '9' * 1200
     Test-Program ('500200990' + $wide + '200020200') $wide
@@ -107,7 +111,7 @@ try {
     Test-Program '101200101200604200020200' '-1' '-340282366920938463463374607431768211457 18446744073709551616'
     Test-Program '101200101200802200020200' '1' '18446744073709551616 0'
     Test-Program '101200702200990262002102005002009901200020200' '1' '18446744073709551616'
-    $counters = [IO.File]::ReadAllText("$PSScriptRoot\counters.63")
+    $counters = [IO.File]::ReadAllText("$PSScriptRoot\005.63")
     Test-Program $counters '18446744073709551618' '18446744073709551615 3'
     Test-Program $counters '42' '42 0'
     Test-Program '500200990102005002009909920050120050020099032200600200020200000200' '42'
@@ -118,22 +122,22 @@ try {
     Test-Program '102200102200800200020200' '0' '265 266'
     Test-Program '102200102200800200020200' '0' '265 265266'
     Test-Program '102200102200800200020200' '1' '10 10'
-    $heap = [IO.File]::ReadAllText("$PSScriptRoot\heap.63")
+    $heap = [IO.File]::ReadAllText("$PSScriptRoot\003.63")
     Test-Program $heap '42'
     $alloc = '5002009902200 520200 5102009900200'
     $ptr = '5112009900200'
     Test-Program "$alloc $ptr 101200 523200 $ptr 524200 020200 $ptr 521200" $wide $wide
     Test-Program "$alloc $ptr 50020099065200 523200 $ptr 030200 $ptr 521200" 'A'
     function Test-HeapError($prefix, $op, $expected) {
-        Set-Content 'heap.63' ("$prefix" + $op + '200') -Encoding ascii
-        & $cc heap.63
+        Set-Content '003.63' ("$prefix" + $op + '200') -Encoding ascii
+        & $cc '003.63'
         if ($LASTEXITCODE) { throw "Failed to compile heap test $op" }
         & .\63.out.exe 2>err
         $diagnostic = "$expected$op" + ($prefix.Length + 1)
         if ($LASTEXITCODE -ne 1 -or (Get-Content err) -ne $diagnostic) {
             throw "Expected heap diagnostic $diagnostic"
         }
-        & $cc run heap.63 2>err
+        & $cc run '003.63' 2>err
         if ($LASTEXITCODE -ne 1 -or (Get-Content err) -ne $diagnostic) {
             throw "Expected VM diagnostic $diagnostic"
         }

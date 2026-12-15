@@ -219,7 +219,9 @@
       busy = true;
       try {
         const snapshot = source;
-        const name = await invoke('save_document', { source: snapshot, saveAs: saveAs || !file.local });
+        const options = { source: snapshot, saveAs: saveAs || !file.local };
+        if (samples.includes(file)) options.sampleName = file.name;
+        const name = await invoke('save_document', options);
         if (name) {
           file = { name, local: true };
           saved = snapshot;

@@ -34,8 +34,15 @@ check '70020099014200' '' ''
 check '500200990120070220099028200 010200265200' '' 'A'
 check '70020099023200900200 x
 010200265200' '' 'A'
-test "$(printf '0 10000\n' | "$vm" run "$root/tests/counters.63")" = 10000
-test "$("$vm" run "$root/tests/heap.63")" = 42
+"$vm" run "$root/tests/001.63" </dev/null >actual
+printf 'Hello, World!\n' >expected
+cmp expected actual
+test "$("$vm" run "$root/tests/002.63" </dev/null)" = 2
+test "$(printf '265 265\n' | "$vm" run "$root/tests/004.63")" = 1
+test "$("$vm" run "$root/tests/006.63" </dev/null)" = 42
+test "$(printf '39 3\n' | "$vm" run "$root/tests/007.63")" = 42
+test "$(printf '0 10000\n' | "$vm" run "$root/tests/005.63")" = 10000
+test "$("$vm" run "$root/tests/003.63")" = 42
 # Grow the stack beyond the former 256-word limit.
 awk 'BEGIN { for (i=0;i<512;i++) printf "5002009901200"; print "020200" }' > deep.63
 test "$("$vm" run deep.63)" = 1

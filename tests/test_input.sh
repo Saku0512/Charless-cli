@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 compiler="$PWD/63"
-sample="$PWD/tests/eqs.63"
+sample="$PWD/tests/004.63"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -17,7 +17,7 @@ check() {
 }
 
 "$compiler" -s "$sample" >/dev/null
-"$compiler" eqs.s -o eqs >/dev/null
+"$compiler" 004.s -o eqs >/dev/null
 test "$(printf '265 265\n' | ./eqs)" = 1
 test "$(printf '265 266\n' | ./eqs)" = 0
 

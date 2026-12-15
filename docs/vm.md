@@ -3,14 +3,14 @@
 開発版の `63 run` は `.63` ファイルを読み込み、VM 上で直接実行します。v1.0.0 には含まれていません。
 
 ```sh
-63 run hello.63
+63 run 001.63
 ```
 
-PowerShell では `63.exe run hello.63` と入力します。
+PowerShell では `63.exe run '001.63'` と入力します。
 
 実行中に GCC や FASM を呼び出さず、アセンブリ、一時ファイル、実行ファイルも作りません。標準入力から値を読み、プログラムの出力だけを標準出力に書きます。構文とジャンプ先は実行前にファイル全体を検証します。エラー時は[数値診断](errors.md)を標準エラー出力に書き、終了ステータス `1` を返します。
 
-Windows x64 と Linux x86-64 の通常版では、`63 hello.63` で実行ファイルを生成する従来の方法も使えます。`-s`、`-o`、`.s` 入力はコンパイル時専用です。
+Windows x64 と Linux x86-64 の通常版では、`63 001.63` で実行ファイルを生成する従来の方法も使えます。`-s`、`-o`、`.s` 入力はコンパイル時専用です。
 
 ## Linux ARM64・macOS でのビルド
 
@@ -18,7 +18,7 @@ Windows x64 と Linux x86-64 の通常版では、`63 hello.63` で実行ファ�
 
 ```sh
 make CC=cc vm
-printf '39 3\n' | ./build/vm/63 run tests/counters.63
+printf '39 3\n' | ./build/vm/63 run tests/005.63
 make CC=cc test-vm
 ```
 

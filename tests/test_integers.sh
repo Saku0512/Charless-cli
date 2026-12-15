@@ -44,8 +44,8 @@ done
 check_integer '101200702200990262002102005002009901200020200' '18446744073709551616' '1'
 
 # Two-counter transfer loop, including a zero-iteration path and an assembly round trip.
-"$root/63" -s "$root/tests/counters.63" >/dev/null
-"$root/63" counters.s -o counters >/dev/null
+"$root/63" -s "$root/tests/005.63" >/dev/null
+"$root/63" 005.s -o counters >/dev/null
 test "$(printf '18446744073709551615 3\n' | ./counters)" = '18446744073709551618'
 test "$(printf '42 0\n' | ./counters)" = 42
 test "$(printf '0 10000\n' | ./counters)" = 10000
