@@ -94,7 +94,7 @@
           <button
             aria-label="前のページ"
             disabled={!memory.start}
-            on:click={() => move(memory.start - memory.pageSize)}><ChevronLeft size={15} /></button>
+            on:click={() => inspect({ kind: memory.kind, direction: -1 })}><ChevronLeft size={15} /></button>
           {#if pageCount <= 33}
             <select
               aria-label="表示ページ"
@@ -121,7 +121,7 @@
           <button
             aria-label="次のページ"
             disabled={memory.start === memory.last}
-            on:click={() => move(memory.start + memory.pageSize)}><ChevronRight size={15} /></button>
+            on:click={() => inspect({ kind: memory.kind, direction: 1 })}><ChevronRight size={15} /></button>
         </div>
       {/if}
     </div>

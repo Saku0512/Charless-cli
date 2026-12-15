@@ -50,6 +50,13 @@ function instructionTable(count) {
 function inspect(view) {
   selected = view.kind;
   const saved = pages.get(selected);
+  // A blur can submit a jump immediately before an arrow click. Resolve
+  // relative moves in message order, even if the UI still shows the old page.
+  if (view.direction && saved) {
+    const { start, pageSize, last, block } = saved.page;
+    const target = Math.max(0, Math.min(last, start + view.direction * pageSize));
+    view = { kind: selected, block, start: target };
+  }
   const restore = view.start === undefined && saved;
   if (restore && saved.stop === stopNumber) return saved.page;
 

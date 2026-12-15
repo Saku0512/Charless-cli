@@ -757,3 +757,35 @@ test('input tab restores long stdin scroll without leaking into later runs', asy
   await tab(page, '入力');
   await expect.poll(scroll).toBe(0);
 });
+
+test('page arrows follow the submitted jump even before the worker replies', async ({ page }) => {
+  await open(page, '5002009901000000200 520200');
+  await debug(page);
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('正常終了');
+  await tab(page, 'ヒープ');
+  const field = page.getByLabel('移動先ページ');
+  const first = page.locator('.inspector .row').first();
+  for (const [button, expected] of [['次のページ', 7201], ['前のページ', 7199]]) {
+    for (const waitForReply of [false, true]) {
+      await field.fill('132');
+      await field.press('Enter');
+      await expect(first).toHaveAttribute('data-index', '2096');
+      await field.fill('7200');
+      const arrow = debugButton(page, button);
+      if (waitForReply) {
+        await field.blur();
+        await expect(first).toHaveAttribute('data-index', '115184');
+        await arrow.click();
+      } else {
+        // Blur and click in one task so a worker reply cannot run between them.
+        await arrow.evaluate((node) => {
+          if (document.activeElement instanceof HTMLInputElement) document.activeElement.blur();
+          if (node instanceof HTMLButtonElement) node.click();
+        });
+      }
+      await expect(field).toHaveValue(String(expected));
+      await expect(first).toHaveAttribute('data-index', String((expected - 1) * 16));
+    }
+  }
+});
