@@ -6,6 +6,7 @@ let input;
 let offset = 0;
 let debug = false;
 const pages = new Map();
+const changedRows = new Set();
 let selected = 'stack';
 let stopNumber = 0;
 let phase = 'starting';
@@ -44,8 +45,8 @@ function instructionTable(count) {
   return table;
 }
 
-// One page per tab, scoped to this worker. A tab switch at the same stop
-// preserves the change markers. After execution, reread only on demand.
+// Keep only the last page per tab. Remember changed row identities separately
+// so revisiting a page or block at this stop does not require caching its values.
 function inspect(view) {
   selected = view.kind;
   const saved = pages.get(selected);
@@ -54,6 +55,11 @@ function inspect(view) {
 
   const previous = restore && saved.stop === stopNumber - 1 ? saved.page : undefined;
   const page = memoryPage(vm, restore ? saved.page : view, previous);
+  for (const row of page.rows) {
+    const key = `${page.kind}/${page.base}/${row.index}`;
+    if (row.changed) changedRows.add(key);
+    else row.changed = changedRows.has(key);
+  }
   pages.set(selected, { stop: stopNumber, page });
   return page;
 }
@@ -74,6 +80,7 @@ function publish(type, instructions) {
   if (debug && type !== 'running' && vm.instruction_count()) {
     message.current = vm.current_instruction();
     message.stack = stackSummary(vm);
+    changedRows.clear();
     stopNumber++;
     message.memory = inspect({ kind: selected });
   }

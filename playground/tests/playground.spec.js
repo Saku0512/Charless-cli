@@ -614,6 +614,12 @@ test('variable tab restores the changed row, page and scroll until the next stop
     await expect(last).toBeInViewport();
     await expect(page.locator('.inspector .changed dd')).toHaveText(['7']);
   }
+  await debugButton(page, '前のページ').click();
+  await expect(page.locator('.inspector [data-index="224"]')).toBeVisible();
+  await expect(page.locator('.inspector .changed')).toHaveCount(0);
+  await debugButton(page, '次のページ').click();
+  await expect(page.locator('.inspector .changed dd')).toHaveText(['7']);
+  await last.scrollIntoViewIfNeeded();
   await tab(page, 'スタック');
   await step(page);
   await tab(page, '変数');
@@ -632,7 +638,7 @@ test('variable tab restores the changed row, page and scroll until the next stop
 test('heap tab restores its selection and rechecks addresses after hidden steps', async ({ page }) => {
   await open(page, [
     '50020099032200 520200 5102009900200', // A
-    '5002009901200 520200 5102009901200', // B
+    '50020099032200 520200 5102009901200', // B has the same indices as A
     '5112009900200 50020099016200 600200 50020099042200 523200',
     '5002009901200 520200', // C moves A to a different list index
     '5112009900200 521200', // free A while inspecting the stack
@@ -651,6 +657,16 @@ test('heap tab restores its selection and rechecks addresses after hidden steps'
   await tab(page, 'スタック');
   await tab(page, 'ヒープ');
   await expect(address).toHaveText('4294967296');
+  await expect(page.locator('.inspector .changed dd')).toHaveText(['42']);
+  await debugButton(page, '前のブロック').click();
+  await expect(address).toHaveText('8589934592');
+  await debugButton(page, '次のページ').click();
+  await expect(cell).toHaveText('0');
+  await expect(page.locator('.inspector .changed')).toHaveCount(0);
+  await debugButton(page, '次のブロック').click();
+  await expect(address).toHaveText('4294967296');
+  await expect(page.locator('.inspector .changed')).toHaveCount(0);
+  await debugButton(page, '次のページ').click();
   await expect(page.locator('.inspector .changed dd')).toHaveText(['42']);
   await tab(page, 'スタック');
   await step(page);
@@ -693,4 +709,51 @@ test('jump directly into a million-cell heap without rendering the intervening p
   await expect(debugButton(page, '次のページ')).toBeDisabled();
   await debugButton(page, '前のページ').click();
   await expect(jump).toHaveValue('62499');
+});
+
+test('commit a pending heap page before the continue shortcut', async ({ page }) => {
+  const prefix = '5002009901000000200 520200 ';
+  await open(page, prefix + `700200990${prefix.length}200`);
+  await debug(page);
+  await step(page);
+  await step(page);
+  await tab(page, 'ヒープ');
+  const field = page.getByRole('spinbutton', { name: '移動先ページ' });
+  const first = page.locator('.inspector .row').first();
+  for (const shortcut of ['Control+Enter', 'Meta+Enter']) {
+    await field.fill('31251');
+    await field.press('Enter');
+    await expect(first).toHaveAttribute('data-index', '500000');
+    await field.fill('12');
+    await field.press(shortcut);
+    await expect(status(page)).toHaveAttribute('data-status', 'running');
+    await debugButton(page, '一時停止').click();
+    await expect(status(page)).toHaveAttribute('data-status', 'paused');
+    await expect(field).toHaveValue('12');
+    await expect(first).toHaveAttribute('data-index', '176');
+    await debugButton(page, '次のページ').click();
+    await expect(field).toHaveValue('13');
+    await expect(first).toHaveAttribute('data-index', '192');
+  }
+  await debugButton(page, '停止').click();
+});
+
+test('input tab restores long stdin scroll without leaking into later runs', async ({ page }) => {
+  const lines = Array.from({ length: 100 }, (_, i) => i + 1).join('\n');
+  await open(page, '101200 020200');
+  const stdin = page.getByLabel('標準入力');
+  await stdin.fill(lines);
+  await debug(page);
+  await tab(page, '入力');
+  const scroll = () => stdin.evaluate((node) => node.scrollTop);
+  await stdin.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+  const bottom = await scroll();
+  expect(bottom).toBeGreaterThan(0);
+  await tab(page, '変数');
+  await tab(page, '入力');
+  await expect.poll(scroll).toBe(bottom);
+  await expect(stdin).toHaveValue(lines);
+  await debugButton(page, '先頭から再実行').click();
+  await tab(page, '入力');
+  await expect.poll(scroll).toBe(0);
 });

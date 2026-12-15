@@ -1,4 +1,5 @@
 <script>
+  import { tick } from 'svelte';
   import { ChevronLeft, ChevronRight, Database, Layers, ListOrdered, TextCursorInput, Trash2 } from '@lucide/svelte';
 
   export let memory;
@@ -19,12 +20,16 @@
   $: pageCount = memory.last / memory.pageSize + 1;
   $: kind = input ? 'input' : memory.kind;
 
-  // Each keyed list has a fixed tab, page and block for its lifetime.
+  // Restore only the same tab and region. Standard input has no page or block.
   function keepScroll(node, { kind, start, base }) {
     const saved = scrollPositions.get(kind);
-    if (saved?.start === start && saved.base === base) node.scrollTop = saved.top;
     const save = () => scrollPositions.set(kind, { start, base, top: node.scrollTop });
-    save();
+    // The textarea cannot scroll until bind:value has populated its contents.
+    tick().then(() => {
+      if (!node.isConnected) return;
+      if (saved && saved.start === start && saved.base === base) node.scrollTop = saved.top;
+      save();
+    });
     node.addEventListener('scroll', save);
     return { destroy: () => node.removeEventListener('scroll', save) };
   }
@@ -57,7 +62,8 @@
     {/each}
   </div>
   {#if input}
-    <textarea readonly={active} bind:value={stdin} aria-label="標準入力" spellcheck="false"
+    <textarea use:keepScroll={{ kind: 'input' }} readonly={active} bind:value={stdin}
+      aria-label="標準入力" spellcheck="false"
       placeholder="入力値をスペースまたは改行で区切って入力"></textarea>
     {#if !active}
       <button class="clear" disabled={!stdin} on:click={() => (stdin = '')}>

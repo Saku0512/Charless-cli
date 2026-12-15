@@ -386,6 +386,11 @@
     if (event.key === 'Enter') {
       event.preventDefault();
       event.stopPropagation();
+      // This capture handler runs before the page field's keydown. Commit
+      // its change now so the worker receives inspect before continue/input.
+      if (event.target instanceof HTMLInputElement && event.target.type === 'number') {
+        event.target.blur();
+      }
       if (status === 'waiting') resume();
       else if (paused) debugCommand('continue');
       else if (!active) run();
