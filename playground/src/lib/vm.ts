@@ -33,7 +33,7 @@ export type VmExports = {
 
 export type VmCommand =
   | { type: 'start'; wasm: ArrayBuffer; source: string; stdin: string; debug: boolean; breakpoints: number[] }
-  | { type: 'inspect'; view: MemoryView }
+  | { type: 'inspect'; id: number; view: MemoryView }
   | { type: 'breakpoints'; breakpoints: number[] }
   | { type: 'input'; stdin: string }
   | { type: 'step' | 'continue' | 'pause' };
@@ -51,6 +51,6 @@ export type VmUpdate = VmDiagnostic & {
 };
 export type VmEvent =
   | VmUpdate
-  | { type: 'memory'; memory: MemoryPage }
+  | { type: 'memory'; id: number; memory: MemoryPage }
   | { type: 'failed' }
   | { type: 'unavailable' };

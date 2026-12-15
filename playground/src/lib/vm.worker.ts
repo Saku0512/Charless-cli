@@ -54,20 +54,28 @@ function instructionTable(count: number) {
 // Keep only the last page per tab. Remember changed row identities separately
 // so revisiting a page or block at this stop does not require caching its values.
 function inspect(view: MemoryView) {
-  selected = view.kind;
+  if (view.action === 'select') selected = view.kind;
   const saved = pages.get(selected);
-  // A blur can submit a jump immediately before an arrow click. Resolve
-  // relative moves in message order, even if the UI still shows the old page.
-  if ('direction' in view && saved) {
-    const { start, pageSize, last, block } = saved.page;
-    const target = Math.max(0, Math.min(last, start + view.direction * pageSize));
-    view = { kind: selected, block, start: target };
+  let page: MemoryPage;
+  if (!saved) {
+    page = memoryPage(vm, { kind: selected });
+  } else if (view.action === 'select') {
+    if (saved.stop === stopNumber) return saved.page;
+    const previous = saved.stop === stopNumber - 1 ? saved.page : undefined;
+    page = memoryPage(vm, saved.page, previous);
+  } else {
+    // Resolve each action against the preceding one, not the rendered page.
+    const { block, moreBlocks, start, pageSize, last } = saved.page;
+    if (view.action === 'block') {
+      if (selected !== 'heap' || (view.direction < 0 ? block === 0 : !moreBlocks)) return saved.page;
+      page = memoryPage(vm, { kind: selected, block: block + view.direction, start: 0 });
+    } else {
+      const target = view.action === 'jump' ? view.start : start + view.direction * pageSize;
+      const next = Math.max(0, Math.min(last, target));
+      if (next === start) return saved.page;
+      page = memoryPage(vm, { kind: selected, block, start: next });
+    }
   }
-  const restore = !('start' in view) && saved;
-  if (restore && saved.stop === stopNumber) return saved.page;
-
-  const previous = restore && saved.stop === stopNumber - 1 ? saved.page : undefined;
-  const page = memoryPage(vm, restore ? saved.page : view, previous);
   for (const row of page.rows) {
     const key = `${page.kind}/${page.base}/${row.index}`;
     if (row.changed) changedRows.add(key);
@@ -95,7 +103,7 @@ function publish(type: VmPhase, instructions?: Uint32Array<ArrayBuffer>) {
     message.stack = stackSummary(vm);
     changedRows.clear();
     stopNumber++;
-    message.memory = inspect({ kind: selected });
+    message.memory = inspect({ action: 'select', kind: selected });
   }
   if (instructions) message.instructions = instructions;
   send(message, instructions ? [instructions.buffer] : []);
@@ -155,7 +163,7 @@ self.onmessage = async ({ data }: MessageEvent<VmCommand>) => {
         else execute('continue');
       }
     } else if (data.type === 'inspect' && stopNumber && phase !== 'running') {
-      send({ type: 'memory', memory: inspect(data.view) });
+      send({ type: 'memory', id: data.id, memory: inspect(data.view) });
     } else if (data.type === 'breakpoints') {
       breakpoints = new Set(data.breakpoints);
     } else if (data.type === 'pause' && phase === 'running' && debug) {

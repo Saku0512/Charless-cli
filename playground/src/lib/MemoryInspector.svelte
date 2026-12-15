@@ -11,6 +11,7 @@
   export let stdin: string;
   export let active: boolean;
   export let running: boolean;
+  export let pending: boolean;
   export let inspect: (view: MemoryView) => void;
 
   const views = [
@@ -21,11 +22,15 @@
   ] as const;
   const scrollPositions = new Map<Tab, Omit<Region, 'kind'> & { top: number }>();
   let input = false;
+  let editing = false;
   let destination: number | undefined;
+  let selectedStart: number;
   $: pageNumber = memory.start / memory.pageSize + 1;
   $: pageCount = memory.last / memory.pageSize + 1;
-  // A valid draft is applied on blur, before the arrow's click event.
-  $: destination = pageNumber;
+  // Resync both controls even if queued actions return to the same page.
+  // A reply to the previous jump must not overwrite a newer draft.
+  $: if (!pending) selectedStart = memory.start;
+  $: if (!editing && !pending) destination = pageNumber;
   $: pendingJump = validPage(destination, pageCount) && destination !== pageNumber;
   $: kind = input ? 'input' : memory.kind;
 
@@ -45,11 +50,11 @@
 
   function select(next: Tab) {
     input = next === 'input';
-    if (next !== 'input' && next !== memory.kind) inspect({ kind: next });
+    if (next !== 'input') inspect({ action: 'select', kind: next });
   }
 
-  function move(start: number, block = memory.block) {
-    if (block !== memory.block || start !== memory.start) inspect({ kind: memory.kind, start, block });
+  function move(start: number) {
+    inspect({ action: 'jump', start });
   }
 
   function validPage(page: number | undefined, count: number): page is number {
@@ -57,6 +62,8 @@
   }
 
   function jump() {
+    if (!editing) return;
+    editing = false;
     if (!validPage(destination, pageCount)) {
       destination = pageNumber;
       return;
@@ -89,13 +96,13 @@
       <div class="blocks">
         <button
           aria-label="前のブロック"
-          disabled={memory.block === 0}
-          on:click={() => move(0, memory.block - 1)}><ChevronLeft size={16} /></button>
+          disabled={memory.block === 0 && !pending}
+          on:click={() => inspect({ action: 'block', direction: -1 })}><ChevronLeft size={16} /></button>
         <span>先頭 <code>{memory.base}</code> ・ {memory.total} セル</span>
         <button
           aria-label="次のブロック"
-          disabled={!memory.moreBlocks}
-          on:click={() => move(0, memory.block + 1)}><ChevronRight size={16} /></button>
+          disabled={!memory.moreBlocks && !pending}
+          on:click={() => inspect({ action: 'block', direction: 1 })}><ChevronRight size={16} /></button>
       </div>
     {/if}
     <div class="columns">
@@ -105,12 +112,12 @@
         <div class="pages">
           <button
             aria-label="前のページ"
-            disabled={!memory.start && !pendingJump}
-            on:click={() => inspect({ kind: memory.kind, direction: -1 })}><ChevronLeft size={15} /></button>
+            disabled={!memory.start && !pendingJump && !pending}
+            on:click={() => inspect({ action: 'page', direction: -1 })}><ChevronLeft size={15} /></button>
           {#if pageCount <= 33}
             <select
               aria-label="表示ページ"
-              value={memory.start}
+              bind:value={selectedStart}
               on:change={(event) => move(Number(event.currentTarget.value))}>
               {#each Array(pageCount) as _, i}
                 <option value={i * memory.pageSize}>{i + 1} / {pageCount}</option>
@@ -120,7 +127,8 @@
             <input
               type="number" inputmode="numeric" min="1" max={pageCount}
               aria-label="移動先ページ" bind:value={destination}
-              on:change={jump}
+              on:input={() => (editing = true)}
+              on:blur={jump}
               on:keydown={(event) => {
                 if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey) {
                   event.preventDefault();
@@ -132,8 +140,8 @@
           {/if}
           <button
             aria-label="次のページ"
-            disabled={memory.start === memory.last && !pendingJump}
-            on:click={() => inspect({ kind: memory.kind, direction: 1 })}><ChevronRight size={15} /></button>
+            disabled={memory.start === memory.last && !pendingJump && !pending}
+            on:click={() => inspect({ action: 'page', direction: 1 })}><ChevronRight size={15} /></button>
         </div>
       {/if}
     </div>

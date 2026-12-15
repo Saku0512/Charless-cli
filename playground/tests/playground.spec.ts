@@ -834,3 +834,113 @@ test('a jump away from either end enables arrows and queued clicks stop at the b
     await expect(arrow).toBeDisabled();
   }
 });
+
+// Queue related UI events in one task. A worker reply cannot be rendered in
+// between, and a subsequent step fences earlier requests when checking a return
+// to the original page or tab.
+async function inspectHeap(page: Page, program: string) {
+  await open(page, program + ' 210200');
+  await debug(page);
+  await page.locator('.debug-op').filter({ hasText: '210' }).click();
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toHaveAttribute('data-status', 'breakpoint');
+  await tab(page, 'ヒープ');
+}
+
+test('queued block then page selection uses the new block', async ({ page }) => {
+  await inspectHeap(page, '50020099032200 520200 '.repeat(3));
+  await debugButton(page, '次のブロック').evaluate((button) => {
+    if (!(button instanceof HTMLButtonElement)) throw new Error('Missing block button');
+    button.click();
+    const select = document.querySelector<HTMLSelectElement>('.inspector select')!;
+    select.value = '16';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await expect(page.locator('.inspector .row').first()).toHaveAttribute('data-index', '16');
+  await expect(page.locator('.blocks code')).toHaveText('8589934592');
+});
+
+test('queued block arrows advance in order and stop at both ends', async ({ page }) => {
+  await inspectHeap(page, '50020099032200 520200 '.repeat(3));
+  for (const [label, base] of [['次のブロック', '4294967296'], ['前のブロック', '12884901888']]) {
+    const arrow = debugButton(page, label);
+    await arrow.evaluate((button) => {
+      if (!(button instanceof HTMLButtonElement)) throw new Error('Missing block button');
+      for (let i = 0; i < 3; i++) button.click();
+    });
+    await expect(page.locator('.blocks code')).toHaveText(base);
+    await expect(arrow).toBeDisabled();
+  }
+});
+
+async function queuePageNumbers(page: Page, first: string, second: string, commitBoth: boolean) {
+  const field = page.getByLabel('移動先ページ');
+  await field.fill(first);
+  await field.evaluate((input, { second, commitBoth }) => {
+    if (!(input instanceof HTMLInputElement)) throw new Error('Missing page input');
+    const enter = () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    enter();
+    input.value = second;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    if (commitBoth) enter();
+  }, { second, commitBoth });
+}
+
+test('queued jump reply preserves a newer unsubmitted page number', async ({ page }) => {
+  await inspectHeap(page, '5002009901000000200 520200');
+  const first = page.locator('.inspector .row').first();
+  await queuePageNumbers(page, '710', '768', false);
+  await expect(first).toHaveAttribute('data-index', '11344');
+  const field = page.getByLabel('移動先ページ');
+  await expect(field).toHaveValue('768');
+  await field.press('Enter');
+  await expect(first).toHaveAttribute('data-index', '12272');
+});
+
+test('queued jump back to the displayed page wins over the first jump', async ({ page }) => {
+  await inspectHeap(page, '5002009901000000200 520200');
+  const field = page.getByLabel('移動先ページ');
+  const first = page.locator('.inspector .row').first();
+  await field.fill('132');
+  await field.press('Enter');
+  await expect(first).toHaveAttribute('data-index', '2096');
+  await queuePageNumbers(page, '7200', '132', true);
+  await step(page);
+  await expect(first).toHaveAttribute('data-index', '2096');
+  await expect(field).toHaveValue('132');
+});
+
+test('queued tab round trip keeps the last tab and its page after a step', async ({ page }) => {
+  await inspectHeap(page, '50020099032200 520200');
+  await debugButton(page, '次のページ').click();
+  const first = page.locator('.inspector .row').first();
+  await expect(first).toHaveAttribute('data-index', '16');
+  await page.locator('.views').evaluate((tabs) => {
+    const buttons = [...tabs.querySelectorAll('button')];
+    for (const name of ['スタック', 'ヒープ']) {
+      buttons.find((button) => button.textContent?.trim() === name)!.click();
+    }
+  });
+  await step(page);
+  await expect(debugButton(page, 'ヒープ')).toHaveAttribute('aria-pressed', 'true');
+  await expect(first).toHaveAttribute('data-index', '16');
+  await expect(page.locator('.blocks code')).toHaveText('4294967296');
+});
+
+test('queued select and arrow back restore the page control as well as the rows', async ({ page }) => {
+  await inspectHeap(page, '50020099048200 520200');
+  const select = page.getByLabel('表示ページ');
+  const first = page.locator('.inspector .row').first();
+  await select.selectOption('16');
+  await expect(first).toHaveAttribute('data-index', '16');
+  await debugButton(page, '前のページ').evaluate((button) => {
+    if (!(button instanceof HTMLButtonElement)) throw new Error('Missing page button');
+    const select = document.querySelector<HTMLSelectElement>('.inspector select')!;
+    select.value = '32';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    button.click();
+  });
+  await step(page);
+  await expect(first).toHaveAttribute('data-index', '16');
+  await expect(select).toHaveValue('16');
+});

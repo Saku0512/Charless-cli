@@ -41,7 +41,7 @@
   import MemoryInspector from '../lib/MemoryInspector.svelte';
   import wasmUrl from '../lib/charless.wasm?url';
   import VmWorker from '../lib/vm.worker.ts?worker&inline';
-  import type { MemoryPage, StackSummary } from '../lib/memory';
+  import type { MemoryPage, MemoryView, StackSummary } from '../lib/memory';
   import type { VmCommand, VmEvent } from '../lib/vm';
   import './playground.css';
 
@@ -94,6 +94,8 @@
   let breakpoints = new Set<number>();
   let currentInstruction: Instruction | null = null;
   let memory: MemoryPage | undefined;
+  let inspectionId = 0;
+  let inspecting = false;
   let stack: StackSummary | null = null;
   let chooser: HTMLDetailsElement;
   let upload: HTMLInputElement;
@@ -119,10 +121,17 @@
   $: bytes = new TextEncoder().encode(source).length;
   $: shortcut = apple ? '⌘' : 'Ctrl';
 
+  function inspect(view: MemoryView) {
+    if (!worker || status === 'running') return;
+    inspecting = true;
+    worker.postMessage({ type: 'inspect', id: ++inspectionId, view });
+  }
+
   function stop(next: Status = 'stopped') {
     worker?.terminate();
     worker = null;
     memory = undefined;
+    inspecting = false;
     status = next;
   }
 
@@ -286,6 +295,9 @@
     current.onmessage = async ({ data }) => {
       if (worker !== current) return;
       if (data.type === 'memory') {
+        // All actions run in order, but only render the latest requested view.
+        if (data.id !== inspectionId) return;
+        inspecting = false;
         memory = data.memory;
         return;
       }
@@ -646,7 +658,8 @@
           bind:stdin
           {active}
           running={status === 'running'}
-          inspect={(view) => worker?.postMessage({ type: 'inspect', view })}
+          {inspect}
+          pending={inspecting}
         />
       {:else}
         <section class="input panel">

@@ -1,10 +1,11 @@
 import type { ReadValue, VmExports } from './vm';
 
 export type MemoryKind = 'stack' | 'variables' | 'heap';
+// Only the worker knows which block and page are current when actions queue.
 export type MemoryView =
-  | { kind: MemoryKind }
-  | { kind: MemoryKind; start: number; block: number }
-  | { kind: MemoryKind; direction: -1 | 1 };
+  | { action: 'select'; kind: MemoryKind }
+  | { action: 'jump'; start: number }
+  | { action: 'page' | 'block'; direction: -1 | 1 };
 
 type MemoryRow = { index: number; value: string | null; changed: boolean };
 export type MemoryPage = {
