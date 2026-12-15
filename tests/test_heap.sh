@@ -40,8 +40,8 @@ fault() {
     }
 }
 
-"$root/63" -s "$root/tests/heap.63" >/dev/null
-"$root/63" heap.s -o heap >/dev/null
+"$root/63" -s "$root/tests/003.63" >/dev/null
+"$root/63" 003.s -o heap >/dev/null
 test "$(./heap)" = 42
 
 zero=5002009900200

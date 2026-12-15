@@ -1,7 +1,7 @@
 export const samples = [
   {
     title: 'Hello, World!',
-    name: 'hello.63',
+    name: '001.63',
     source: `900200 Hello, World!
 
 900200 Print "Hello, "
@@ -15,7 +15,7 @@ export const samples = [
   },
   {
     title: '2つの整数の加算',
-    name: 'add.63',
+    name: '002.63',
     stdin: '39 3',
     source: `900200 Read two integers
 101200
@@ -28,7 +28,7 @@ export const samples = [
   },
   {
     title: 'ヒープの読み書き',
-    name: 'heap.63',
+    name: '003.63',
     source: `900200 Allocate two cells
 5002009902200 520200 5102009900200
 

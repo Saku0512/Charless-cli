@@ -31,6 +31,20 @@ test.beforeEach(async ({ page }) => {
   await expect(status(page)).toContainText('正常終了');
 });
 
+test('built-in samples keep their numeric names when downloaded', async ({ page }) => {
+  for (const [title, name] of [
+    ['Hello, World!', '001.63'],
+    ['加算', '002.63'],
+    ['ヒープ', '003.63'],
+  ]) {
+    await sample(page, title);
+    await expect(page.locator('.editor h2')).toHaveText(name);
+    const download = page.waitForEvent('download');
+    await page.getByTitle('保存', { exact: true }).click();
+    expect((await download).suggestedFilename()).toBe(name);
+  }
+});
+
 test('samples, 64-bit heap addresses and large integers run locally', async ({ page, baseURL }) => {
   const unexpected = [];
   page.on('request', (request) => {
@@ -168,7 +182,7 @@ test('debugger maps exact UTF-8 ranges and only sets breakpoints on opcodes', as
 });
 
 test('counters stops again on backward jumps and steps through the taken forward branch', async ({ page }) => {
-  await open(page, await readFile(new URL('../../tests/counters.63', import.meta.url), 'utf8'));
+  await open(page, await readFile(new URL('../../tests/005.63', import.meta.url), 'utf8'));
   await page.getByLabel('標準入力').fill('39 3');
   await debug(page);
   await expect(location(page)).toContainText('次の命令 101');
@@ -286,6 +300,11 @@ test('desktop runs offline and keeps the right document across native dialog can
   await expect(location(page)).toContainText('次の命令 010');
   await debugButton(page, '続行').click();
   await expect(output(page)).toHaveText('Hello, World!');
+  await page.keyboard.press('ControlOrMeta+s');
+  await expect.poll(calls).toContainEqual([
+    'save_document',
+    expect.objectContaining({ sampleName: '001.63', saveAs: true }),
+  ]);
   await page.keyboard.press('ControlOrMeta+o');
   await expect(page.locator('.editor h2')).toHaveText('例.63');
   await edit(page, '210200');

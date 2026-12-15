@@ -86,6 +86,16 @@ async fn open_document(
     Ok(Some((name, source)))
 }
 
+// A suggested sample name may never specify a directory.
+fn suggested_name(sample: Option<&str>) -> &str {
+    sample
+        .filter(|name| {
+            name.strip_suffix(".63")
+                .is_some_and(|stem| stem.len() == 3 && stem.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .unwrap_or("untitled.63")
+}
+
 // No path comes from the renderer. Only a native picker can grant a new destination.
 #[tauri::command]
 async fn save_document(
@@ -93,6 +103,7 @@ async fn save_document(
     doc: State<'_, Document>,
     source: String,
     save_as: bool,
+    sample_name: Option<String>,
 ) -> Result<Option<String>, Error> {
     let current = doc.path.lock().unwrap().clone();
     let path = match current {
@@ -102,7 +113,7 @@ async fn save_document(
                 .dialog()
                 .file()
                 .add_filter("Charless", &["63"])
-                .set_file_name("untitled.63")
+                .set_file_name(suggested_name(sample_name.as_deref()))
                 .blocking_save_file()
             else {
                 return Ok(None);
@@ -196,6 +207,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suggests_only_numeric_sample_names() {
+        assert_eq!(suggested_name(Some("003.63")), "003.63");
+        for name in [None, Some("../003.63"), Some("abc.63"), Some("003.txt")] {
+            assert_eq!(suggested_name(name), "untitled.63");
+        }
+    }
+
     #[test]
     fn preserves_bytes_and_failed_save() {
         let dir = tempfile::tempdir().unwrap();

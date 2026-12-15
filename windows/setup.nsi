@@ -21,7 +21,7 @@ SetCompressor /SOLID lzma
 !endif
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_TEXT "新しいコマンドプロンプトを開いて、63 hello.63 でコンパイルできます。$\r$\n$\r$\n生成した 63.out.exe は単体で実行できます。"
+!define MUI_FINISHPAGE_TEXT "新しいコマンドプロンプトを開いて、63 001.63 でコンパイルできます。$\r$\n$\r$\n生成した 63.out.exe は単体で実行できます。"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
