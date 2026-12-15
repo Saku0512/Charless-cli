@@ -1,47 +1,17 @@
+import hello from '../../../tests/001.63?raw';
+import onePlusOne from '../../../tests/002.63?raw';
+import heap from '../../../tests/003.63?raw';
+import compare from '../../../tests/004.63?raw';
+import counters from '../../../tests/005.63?raw';
+import check from '../../../tests/006.63?raw';
+import add from '../../../tests/007.63?raw';
+
 export const samples = [
-  {
-    title: 'Hello, World!',
-    name: '001.63',
-    source: `900200 Hello, World!
-
-900200 Print "Hello, "
-0102002723101310831083111244232200
-
-900200 Print "World!"
-0102002873111311431083100233200
-
-210200
-000200`,
-  },
-  {
-    title: '2つの整数の加算',
-    name: '002.63',
-    stdin: '39 3',
-    source: `900200 Read two integers
-101200
-101200
-
-900200 Add and print
-600200
-020200
-000200`,
-  },
-  {
-    title: 'ヒープの読み書き',
-    name: '003.63',
-    source: `900200 Allocate two cells
-5002009902200 520200 5102009900200
-
-900200 Store 42 in the second cell
-5112009900200 5002009901200 600200
-50020099042200 523200
-
-900200 Read and print
-5112009900200 5002009901200 600200
-524200 020200
-
-900200 Free the block
-5112009900200 521200
-000200`,
-  },
+  { title: 'Hello, World!', name: '001.63', source: hello },
+  { title: '1 + 1', name: '002.63', source: onePlusOne },
+  { title: 'ヒープの読み書き', name: '003.63', source: heap },
+  { title: '文字列の比較', name: '004.63', source: compare, stdin: '265 265' },
+  { title: '2個のカウンタ', name: '005.63', source: counters, stdin: '39 3' },
+  { title: '42 を出力', name: '006.63', source: check },
+  { title: '2つの整数の加算', name: '007.63', source: add, stdin: '39 3' },
 ];

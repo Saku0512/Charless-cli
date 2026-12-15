@@ -97,7 +97,11 @@ try {
         $direct = Invoke-Program $cc $stdinText '例 1.63'
         if ($direct -cne $actual) { throw "VM produced [$direct] for $code" }
     }
-    Test-Program '01020027231013108310831112442322873111311431083100233200' 'Hello, World!'
+    Test-Program ([IO.File]::ReadAllText("$PSScriptRoot\001.63")) 'Hello, World!'
+    Test-Program ([IO.File]::ReadAllText("$PSScriptRoot\002.63")) '2'
+    Test-Program ([IO.File]::ReadAllText("$PSScriptRoot\004.63")) '1' '265 265'
+    Test-Program ([IO.File]::ReadAllText("$PSScriptRoot\006.63")) '42'
+    Test-Program ([IO.File]::ReadAllText("$PSScriptRoot\007.63")) '42' '39 3'
     Test-Program '5002009904294967296200020200' '4294967296'
     $wide = '9' * 1200
     Test-Program ('500200990' + $wide + '200020200') $wide

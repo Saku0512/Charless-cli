@@ -90,8 +90,8 @@ jobs:
         run: |
           sh install.sh
           cmp LICENSE "$CHARLESS_PREFIX/share/licenses/Charless/LICENSE"
+          cp tests/006.63 "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
-          echo 50020099042200020200 > 006.63
           "$CHARLESS_PREFIX/bin/63" 006.63
           test "$(./63.out)" = 42
           test "$("$CHARLESS_PREFIX/bin/63" run 006.63)" = 42

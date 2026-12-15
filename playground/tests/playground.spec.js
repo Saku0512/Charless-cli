@@ -31,17 +31,41 @@ test.beforeEach(async ({ page }) => {
   await expect(status(page)).toContainText('正常終了');
 });
 
-test('built-in samples keep their numeric names when downloaded', async ({ page }) => {
-  for (const [title, name] of [
-    ['Hello, World!', '001.63'],
-    ['加算', '002.63'],
-    ['ヒープ', '003.63'],
+async function sampleSource(name) {
+  return readFile(new URL('../../tests/' + name, import.meta.url), 'utf8');
+}
+
+test('the introductory examples match the CLI sources byte for byte', async () => {
+  for (const [doc, name] of [
+    ['README.md', '001.63'],
+    ['docs/usage.md', '002.63'],
   ]) {
-    await sample(page, title);
+    const markdown = await readFile(new URL('../../' + doc, import.meta.url), 'utf8');
+    expect(markdown).toContain('```text\n' + (await sampleSource(name)) + '```');
+  }
+});
+
+test('sample downloads and output match the CLI examples', async ({ page }) => {
+  for (const [name, stdin, expected] of [
+    ['001.63', '', 'Hello, World!\n'],
+    ['002.63', '', '2\n'],
+    ['003.63', '', '42\n'],
+    ['004.63', '265 265', '1\n'],
+    ['005.63', '39 3', '42\n'],
+    ['006.63', '', '42\n'],
+    ['007.63', '39 3', '42\n'],
+  ]) {
+    await sample(page, name);
     await expect(page.locator('.editor h2')).toHaveText(name);
+    await expect(page.getByLabel('標準入力')).toHaveValue(stdin);
+    await run(page);
+    await expect(status(page)).toContainText('正常終了');
+    expect(await output(page).textContent()).toBe(expected);
     const download = page.waitForEvent('download');
     await page.getByTitle('保存', { exact: true }).click();
-    expect((await download).suggestedFilename()).toBe(name);
+    const saved = await download;
+    expect(saved.suggestedFilename()).toBe(name);
+    expect(await readFile(await saved.path(), 'utf8')).toBe(await sampleSource(name));
   }
 });
 
@@ -52,11 +76,11 @@ test('samples, 64-bit heap addresses and large integers run locally', async ({ p
     if ((!localWorker && !request.url().startsWith(baseURL)) || request.method() !== 'GET')
       unexpected.push(request.url());
   });
-  await expect(page.locator('.syntax-comment').first()).toContainText('900200');
   await expect(page.locator('.syntax-op').first()).toHaveText('010');
   await expect(page.locator('.syntax-separator').first()).toHaveText('200');
   await expect(page.locator('.syntax-value').first()).toHaveText('2723101310831083111244232');
-  await sample(page, '加算');
+  await sample(page, '007.63');
+  await expect(page.locator('.syntax-comment').first()).toContainText('900200');
   await run(page);
   await expect(output(page)).toHaveText('42');
   await page.getByLabel('標準入力').fill('9'.repeat(1200) + ' 1');
@@ -182,7 +206,7 @@ test('debugger maps exact UTF-8 ranges and only sets breakpoints on opcodes', as
 });
 
 test('counters stops again on backward jumps and steps through the taken forward branch', async ({ page }) => {
-  await open(page, await readFile(new URL('../../tests/005.63', import.meta.url), 'utf8'));
+  await open(page, await sampleSource('005.63'));
   await page.getByLabel('標準入力').fill('39 3');
   await debug(page);
   await expect(location(page)).toContainText('次の命令 101');
@@ -303,7 +327,7 @@ test('desktop runs offline and keeps the right document across native dialog can
   await page.keyboard.press('ControlOrMeta+s');
   await expect.poll(calls).toContainEqual([
     'save_document',
-    expect.objectContaining({ sampleName: '001.63', saveAs: true }),
+    { sampleName: '001.63', saveAs: true, source: await sampleSource('001.63') },
   ]);
   await page.keyboard.press('ControlOrMeta+o');
   await expect(page.locator('.editor h2')).toHaveText('例.63');
