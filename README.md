@@ -78,6 +78,7 @@ Hello, World!
 ## ドキュメント
 
 - [Playground の使い方と開発手順](playground/README.md)
+- [デバッガでスタック・変数・ヒープを確認する](playground/README.md#メモリの確認)
 - [インストール・更新・削除](docs/install.md) — `install.bat`、バージョン指定、配置先
 - [コンパイラの使い方とサンプル](docs/usage.md) — 計算、文字列比較、配列、アセンブリ出力
 - [言語仕様と命令セット](command-set.md) · [エラーコード一覧](docs/errors.md)

@@ -322,6 +322,8 @@ test('desktop runs offline and keeps the right document across native dialog can
   await expect.poll(calls).toContainEqual(['sample_finished', { ok: true }]);
   await debug(page);
   await expect(location(page)).toContainText('次の命令 010');
+  await tab(page, '変数');
+  await expect(values(page).first()).toHaveText('0');
   await debugButton(page, '続行').click();
   await expect(output(page)).toHaveText('Hello, World!');
   await page.keyboard.press('ControlOrMeta+s');
@@ -346,4 +348,151 @@ test('desktop runs offline and keeps the right document across native dialog can
   await expect(page.locator('.editor h2')).toHaveText('untitled.63');
   await page.keyboard.press('ControlOrMeta+s');
   await expect.poll(calls).toContainEqual(['save_document', { source: '', saveAs: true }]);
+});
+
+const values = (page) => page.locator('.inspector dd');
+const tab = async (page, name) => {
+  const button = page.locator('.inspector').getByRole('button', { name, exact: true });
+  await button.click();
+  await expect(button).toHaveAttribute('aria-pressed', 'true');
+};
+
+async function step(page) {
+  await expect(debugButton(page, '1ステップ')).toHaveAttribute('aria-disabled', 'false');
+  await debugButton(page, '1ステップ').click();
+  await expect(status(page)).toContainText('一時停止中');
+}
+
+test('stack is top-first after push, binary arithmetic and pop', async ({ page }) => {
+  await open(page, '5002009907200 5002009903200 601200 020200');
+  await debug(page);
+  await expect(page.locator('.inspector')).toContainText('スタックは空');
+  await step(page);
+  await expect(values(page)).toHaveText(['7']);
+  await step(page);
+  await expect(values(page)).toHaveText(['3', '7']);
+  await expect(page.locator('.inspector .changed dd')).toHaveText(['3']);
+  await expect(page.locator('.inspector dt').first()).toContainText('先頭');
+  await step(page);
+  await expect(values(page)).toHaveText(['4']);
+  await step(page);
+  await expect(values(page)).toHaveCount(0);
+  await expect(output(page)).toHaveText('4');
+});
+
+test('variable 255 preserves 1200 digits on STORE and resets on restart', async ({ page }) => {
+  const big = '-' + '9'.repeat(1200);
+  await open(page, '101200 510200990255200 511200990255200');
+  await page.getByLabel('標準入力').fill(big);
+  await debug(page);
+  await step(page);
+  await expect(values(page)).toHaveText([big]);
+  await tab(page, '変数');
+  await expect(values(page)).toHaveCount(16);
+  await expect(values(page).first()).toHaveText('0');
+  await page.getByLabel('表示ページ').selectOption('240');
+  const last = page.locator('.inspector [data-index="255"] dd');
+  await expect(last).toHaveText('0');
+  await step(page);
+  await expect(last).toHaveText(big);
+  await page.setViewportSize({ width: 360, height: 800 });
+  await expect(last).toBeVisible();
+  expect(await last.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(page.locator('.inspector .changed dd')).toHaveText([big]);
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('正常終了');
+  await tab(page, 'スタック');
+  await expect(values(page)).toHaveText([big]);
+  await debugButton(page, '先頭から再実行').click();
+  await expect(page.locator('.inspector')).toContainText('スタックは空');
+  await tab(page, '変数');
+  await page.getByLabel('表示ページ').selectOption('240');
+  await expect(last).toHaveText('0');
+});
+
+test('003.63 shows the live heap before and after allocation, store, realloc and free', async ({ page }) => {
+  await sample(page, '003.63');
+  await debug(page);
+  await tab(page, 'ヒープ');
+  await expect(page.locator('.inspector')).toContainText('確保中のブロックはありません');
+  for (const op of ['510', '522', '521']) {
+    await page.locator('.debug-op').filter({ hasText: op }).first().click();
+  }
+  await debugButton(page, '続行').click();
+  await expect(values(page)).toHaveText(['0', '0']);
+  await expect(page.locator('.blocks code')).toHaveText('4294967296');
+  await debugButton(page, '続行').click();
+  await expect(values(page)).toHaveText(['0', '42']);
+  await step(page);
+  await expect(values(page)).toHaveText(['0', '42', '0']);
+  await expect(page.locator('.blocks code')).toHaveText('8589934592');
+  await debugButton(page, '続行').click();
+  await expect(location(page)).toContainText('次の命令 521');
+  await step(page);
+  await expect(page.locator('.inspector')).toContainText('確保中のブロックはありません');
+  await expect(values(page)).toHaveCount(0);
+  await expect(output(page)).toHaveText('42');
+});
+
+test('heap pages, signed integers and stack are readable after use-after-free fails', async ({ page }) => {
+  const big = '-9007199254740993';
+  await open(page, [
+    '5002009901024200 520200 5102009900200',
+    '5112009900200 50020099016200 600200 101200 523200',
+    '5002009901200 520200 5102009901200',
+    '5002009901200 520200 5102009902200',
+    '5112009902200 521200 5112009902200 524200',
+  ].join('\n'));
+  await page.getByLabel('標準入力').fill(big);
+  await debug(page);
+  await debugButton(page, '続行').click();
+  await expect(page.getByRole('alert')).toContainText('5203524');
+  await expect(values(page)).toHaveText(['12884901888']);
+  await tab(page, 'ヒープ');
+  await expect(page.locator('.blocks code')).toHaveText('8589934592');
+  await debugButton(page, '次のブロック').click();
+  await expect(page.locator('.blocks code')).toHaveText('4294967296');
+  await expect(values(page)).toHaveCount(16);
+  await debugButton(page, '次のページ').click();
+  await expect(page.locator('.inspector [data-index="16"] dd')).toHaveText(big);
+  await expect(values(page)).toHaveCount(16);
+  await debugButton(page, '前のブロック').click();
+  await expect(values(page)).toHaveText(['0']);
+  await expect(status(page)).toHaveAttribute('data-status', 'error');
+  await edit(page, '000200');
+  await expect(page.locator('.inspector')).toHaveCount(0);
+});
+
+test('pause refreshes a deep stack, with only the selected page shown', async ({ page }) => {
+  const pushes = Array.from({ length: 18 }, (_, i) => `500200990${i + 1}200 `).join('');
+  await open(page, pushes + `700200990${pushes.length}200`);
+  await debug(page);
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toContainText('実行中');
+  await debugButton(page, '一時停止').click();
+  await expect(status(page)).toContainText('一時停止中');
+  await expect(page.locator('.debug-location')).toContainText('スタック 18 件・先頭 18');
+  await expect(values(page)).toHaveCount(16);
+  await expect(values(page).first()).toHaveText('18');
+  await debugButton(page, '次のページ').click();
+  await expect(values(page)).toHaveText(['2', '1']);
+  await debugButton(page, '停止').click();
+  await expect(page.locator('.inspector')).toHaveCount(0);
+});
+
+test('input is read-only while debugging and editable again after HALT', async ({ page }) => {
+  await open(page, '101200 020200');
+  await page.getByLabel('標準入力').fill('17');
+  await debug(page);
+  await tab(page, '入力');
+  const stdin = page.getByLabel('標準入力');
+  await expect(stdin).not.toBeEditable();
+  await debugButton(page, '続行').click();
+  await expect(output(page)).toHaveText('17');
+  await expect(stdin).toBeEditable();
+  await stdin.fill('29');
+  await debugButton(page, '先頭から再実行').click();
+  await debugButton(page, '続行').click();
+  await expect(output(page)).toHaveText('29');
 });

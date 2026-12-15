@@ -1,8 +1,11 @@
+import { memoryPage, stackSummary } from './memory.js';
+
 // Only the VM binary is fetched. Source, input, and output stay in this worker.
 let vm;
 let input;
 let offset = 0;
 let debug = false;
+let memory;
 let phase = 'starting';
 let action;
 let skipBreakpoint = false;
@@ -39,18 +42,6 @@ function instructionTable(count) {
   return table;
 }
 
-function snapshot() {
-  const depth = vm.stack_depth();
-  const size = vm.stack_top(0, 0);
-  if (size === 0 || size > 256) return { depth, top: null, topLength: Math.max(0, size - 1) };
-  const ptr = vm.allocate(size);
-  if (!ptr) return { depth, top: null, topLength: size - 1 };
-  vm.stack_top(ptr, size);
-  const top = new TextDecoder().decode(new Uint8Array(vm.memory.buffer, ptr, size - 1));
-  vm.release(ptr);
-  return { depth, top };
-}
-
 function publish(type, instructions) {
   phase = type;
   const resumable = ['running', 'waiting', 'paused', 'breakpoint'].includes(type);
@@ -66,7 +57,9 @@ function publish(type, instructions) {
   };
   if (debug && type !== 'running' && vm.instruction_count()) {
     message.current = vm.current_instruction();
-    message.stack = snapshot();
+    message.stack = stackSummary(vm);
+    memory = memoryPage(vm, memory, memory);
+    message.memory = memory;
   }
   if (instructions) message.instructions = instructions;
   self.postMessage(message, instructions ? [instructions.buffer] : []);
@@ -124,6 +117,9 @@ self.onmessage = async ({ data }) => {
         if (debug) publish('paused', instructionTable(vm.instruction_count()));
         else execute('continue');
       }
+    } else if (data.type === 'inspect' && memory && phase !== 'running') {
+      memory = memoryPage(vm, data.view);
+      self.postMessage({ type: 'memory', memory });
     } else if (data.type === 'breakpoints') {
       breakpoints = new Set(data.breakpoints);
     } else if (data.type === 'pause' && phase === 'running' && debug) {

@@ -38,6 +38,7 @@
   import { samples } from '../lib/samples.js';
   import { openSource, saveSource } from '../lib/files.js';
   import { invoke, isTauri } from '@tauri-apps/api/core';
+  import MemoryInspector from '../lib/MemoryInspector.svelte';
   import VmWorker from '../lib/vm.worker.js?worker&inline';
   import './playground.css';
 
@@ -80,6 +81,7 @@
     instructions = [],
     breakpoints = new Set(),
     currentInstruction,
+    memory,
     stack;
   let chooser,
     upload,
@@ -108,6 +110,7 @@
   function stop(next = 'stopped') {
     worker?.terminate();
     worker = null;
+    memory = null;
     status = next;
   }
 
@@ -267,6 +270,10 @@
     };
     current.onmessage = async ({ data }) => {
       if (worker !== current) return;
+      if (data.type === 'memory') {
+        memory = data.memory;
+        return;
+      }
       output += data.text ?? '';
       elapsed += data.time ?? 0;
       status = data.type;
@@ -278,6 +285,7 @@
       if (debug && data.type !== 'running') {
         currentInstruction = instructions[data.current];
         stack = data.stack;
+        memory = data.memory;
         editor.execution(currentInstruction);
       }
       if (status === 'error') {
@@ -285,7 +293,9 @@
         editor.highlight(fault.offset);
       }
       if (!['running', 'waiting', 'paused', 'breakpoint'].includes(status)) {
-        stop(status);
+        // Keep the final VM readable after HALT or a runtime error. Reset,
+        // editing, a new run and unmount still terminate the worker.
+        if (!data.memory) stop(status);
         report(status === 'done' && output === 'Hello, World!\n');
       }
       await tick();
@@ -339,6 +349,8 @@
   function resume() {
     if (!reply.trim() || status !== 'waiting') return;
     stdin += (stdin && !/\s$/.test(stdin) ? '\n' : '') + reply;
+    currentInstruction = stack = null;
+    editor.execution(null);
     worker.postMessage({ type: 'input', stdin: reply });
     status = 'running';
     reply = '';
@@ -552,7 +564,7 @@
       </div>
     {/if}
 
-    <div class="workspace">
+    <div class="workspace" class:inspecting={!!memory}>
       <section class="editor panel" aria-label="エディタ">
         <div class="bar">
           <h2>
@@ -592,22 +604,32 @@
         </div>
       </section>
 
-      <section class="input panel">
-        <div class="bar">
-          <h2><TextCursorInput size={18} />標準入力 <small>stdin</small></h2>
-          <div class="tools">
-            <button title="入力をクリア" disabled={active || !stdin} on:click={() => (stdin = '')}>
-              <Trash2 size={17} />
-            </button>
+      {#if memory}
+        <MemoryInspector
+          {memory}
+          bind:stdin
+          {active}
+          running={status === 'running'}
+          inspect={(view) => worker?.postMessage({ type: 'inspect', view })}
+        />
+      {:else}
+        <section class="input panel">
+          <div class="bar">
+            <h2><TextCursorInput size={18} />標準入力 <small>stdin</small></h2>
+            <div class="tools">
+              <button title="入力をクリア" disabled={active || !stdin} on:click={() => (stdin = '')}>
+                <Trash2 size={17} />
+              </button>
+            </div>
           </div>
-        </div>
-        <textarea
-          bind:value={stdin}
-          readonly={active}
-          aria-label="標準入力"
-          spellcheck="false"
-          placeholder="入力値をスペースまたは改行で区切って入力"></textarea>
-      </section>
+          <textarea
+            bind:value={stdin}
+            readonly={active}
+            aria-label="標準入力"
+            spellcheck="false"
+            placeholder="入力値をスペースまたは改行で区切って入力"></textarea>
+        </section>
+      {/if}
 
       <section class="output panel">
         <div class="bar">

@@ -1,0 +1,64 @@
+// The worker reads a single window of the paused VM. Decimal values never
+// pass through Number, and WebAssembly i64 addresses stay unsigned BigInts.
+const decoder = new TextDecoder();
+const pageSize = 16;
+
+function decimal(vm, read, index) {
+  const size = read(index, 0, 0);
+  if (!size) return null;
+  const ptr = vm.allocate(size);
+  if (!ptr) return null;
+  try {
+    read(index, ptr, size);
+    return decoder.decode(new Uint8Array(vm.memory.buffer, ptr, size - 1));
+  } finally {
+    vm.release(ptr);
+  }
+}
+
+export function stackSummary(vm) {
+  const depth = vm.stack_depth();
+  const size = vm.stack_value(0, 0, 0);
+  // Only abbreviate the toolbar. The inspector always shows the full value.
+  const top = size && size <= 256 ? decimal(vm, vm.stack_value, 0) : null;
+  return { depth, top, topLength: Math.max(0, size - 1) };
+}
+
+export function memoryPage(vm, request, previous) {
+  const kind = request?.kind ?? 'stack';
+  let block = request?.block ?? 0;
+  let start = request?.start ?? 0;
+  let total = vm.stack_depth();
+  let base = null;
+  let moreBlocks = false;
+  let read = vm.stack_value;
+
+  if (kind === 'variables') {
+    total = vm.variable_count();
+    read = vm.variable_value;
+  } else if (kind === 'heap') {
+    // A free or realloc may invalidate both the selected block and its page.
+    if (block && !vm.block_base(block)) block = 0;
+    base = BigInt.asUintN(64, vm.block_base(block));
+    total = vm.block_length(block);
+    moreBlocks = !!vm.block_base(block + 1);
+    if (previous && previous.base !== base.toString()) start = 0;
+    read = vm.cell_value;
+  }
+
+  const last = Math.max(0, Math.floor((total - 1) / pageSize) * pageSize);
+  start = Math.min(start, last);
+  const address = base === null ? null : base.toString();
+  const sameView = previous?.kind === kind && previous.base === address;
+  const rows = [];
+  for (let i = start; i < Math.min(total, start + pageSize); i++) {
+    // Stack offsets count from the top. Label entries from the bottom so
+    // values below a PUSH or POP keep their identity across steps.
+    const index = kind === 'stack' ? total - i - 1 : i;
+    const value = decimal(vm, read, base === null ? i : base + BigInt(i));
+    const before = sameView && previous.rows.find((row) => row.index === index);
+    const changed = before ? before.value !== value : sameView && index >= previous.total;
+    rows.push({ index, value, changed });
+  }
+  return { kind, block, base: address, moreBlocks, total, start, pageSize, last, rows };
+}
