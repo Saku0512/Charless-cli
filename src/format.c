@@ -31,11 +31,19 @@ static size_t comments(const char *start, const char *end, char *out) {
         }
         size_t n = comment_length(start);
         if (!n || n > (size_t)(end - start)) fail(ERR_COMMENT);
-        if (out) {
-            memcpy(out + size, start, n);
-            out[size + n] = '\n';
+        // Git stores .63 as LF. Drop every CR directly before a line break,
+        // including the LF we append at EOF. Count and emit the same bytes.
+        for (size_t i = 0; i < n;) {
+            size_t begin = i;
+            while (i < n && start[i] == '\r') ++i;
+            if (i == n) break;
+            if (start[i] == '\n') begin = i;
+            ++i;
+            if (out) memcpy(out + size, start + begin, i - begin);
+            size += i - begin;
         }
-        size += n + 1;
+        if (out) out[size] = '\n';
+        ++size;
         start += n;
     }
     return size;
@@ -126,7 +134,7 @@ static Diagnostic verify(const Program *original, const char *output) {
     return d;
 }
 
-int format_source(FILE *file) {
+char *format_source(FILE *file, int skip_unchanged) {
     char *source = read_source(file);
     Program program;
     Diagnostic d = parse_program(&program, source);
@@ -142,13 +150,24 @@ int format_source(FILE *file) {
     output[size] = 0;
     d = render(&program, source, lines, output);
     free(lines);
-    free(source);
     if (!d.code) d = verify(&program, output);
     free_program(&program);
+    int unchanged = !d.code && skip_unchanged && !strcmp(source, output);
+    free(source);
     if (d.code) {
         free(output);
         fail_at(d.code, d.opcode, d.position);
     }
+    if (unchanged) {
+        free(output);
+        return NULL;
+    }
+    return output;
+}
+
+int print_formatted(FILE *file) {
+    char *output = format_source(file, 0);
+    size_t size = strlen(output);
 #ifdef _WIN32
     // CRT text mode would insert CRs after offsets have been finalized.
     if (_setmode(_fileno(stdout), _O_BINARY) == -1) fail(ERR_WRITE);

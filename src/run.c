@@ -44,22 +44,27 @@ int run_source(FILE *file) {
     return 0;
 }
 
+#ifndef _WIN32
 int source_command(int argc, char **argv) {
     if (argc < 2) fail(ERR_NO_INPUT);
     int format = !strcmp(argv[1], CHARLESS_FORMAT_COMMAND);
     if (!format && strcmp(argv[1], CHARLESS_RUN_COMMAND)) fail(ERR_RUN_MODE);
-    if (argc < 3) fail(ERR_NO_INPUT);
-    for (int i = 2; i < argc; ++i)
+    int write = format && argc > 2 && !strcmp(argv[2], CHARLESS_WRITE_OPTION);
+    int first = 2 + write;
+    if (argc <= first) fail(ERR_NO_INPUT);
+    for (int i = first; i < argc; ++i)
         if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "-o") || ends_with(argv[i], ".s"))
             fail(ERR_RUN_MODE);
-    if (argc > 3) fail(ERR_MULTIPLE_INPUTS);
-    if (!ends_with(argv[2], ".63")) fail(ERR_EXTENSION);
-    FILE *file = fopen(argv[2], "rb");
-    return format ? format_source(file) : run_source(file);
+    if (argc > first + 1) fail(ERR_MULTIPLE_INPUTS);
+    if (!ends_with(argv[first], ".63")) fail(ERR_EXTENSION);
+    if (write) return format_in_place(argv[first]);
+    FILE *file = fopen(argv[first], "rb");
+    return format ? print_formatted(file) : run_source(file);
 }
 
 #ifdef CHARLESS_VM_ONLY
 int main(int argc, char **argv) {
     return source_command(argc, argv);
 }
+#endif
 #endif

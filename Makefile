@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS = -Wall -Wextra -std=c11 -g
 
 # --- Main Compiler ---
-VM_SRCS = src/tokenizer.c src/vm.c src/run.c src/format.c src/utils.c
+VM_SRCS = src/tokenizer.c src/vm.c src/run.c src/format.c src/overwrite.c src/utils.c
 SRCS_COMPILER = src/compiler.c src/linker.c src/codegen/codegen.c src/codegen/asm_header.c $(VM_SRCS)
 OBJS_COMPILER = $(SRCS_COMPILER:.c=.o)
 TARGET_COMPILER = 63

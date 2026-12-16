@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
+#include <io.h>
+#include <fcntl.h>
+#include <string.h>
 #include "../src/run.h"
 #include <wchar.h>
 #include "../src/codegen/codegen.h"
@@ -106,12 +109,79 @@ static void assemble(void) {
     if (!ok) fail(ERR_LINK);
 }
 
+static int safe_target(const BY_HANDLE_FILE_INFORMATION *info) {
+    return info->nNumberOfLinks == 1 &&
+           !(info->dwFileAttributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY |
+                                       FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+static int same_target(const wchar_t *path, const BY_HANDLE_FILE_INFORMATION *original) {
+    BY_HANDLE_FILE_INFORMATION now;
+    DWORD attrs = GetFileAttributesW(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           file_info(path, &now) && safe_target(&now) &&
+           now.dwVolumeSerialNumber == original->dwVolumeSerialNumber &&
+           now.nFileIndexHigh == original->nFileIndexHigh &&
+           now.nFileIndexLow == original->nFileIndexLow &&
+           now.nFileSizeHigh == original->nFileSizeHigh &&
+           now.nFileSizeLow == original->nFileSizeLow &&
+           CompareFileTime(&now.ftLastWriteTime, &original->ftLastWriteTime) == 0;
+}
+
+static int format_in_place(const wchar_t *path) {
+    // Reject alternate streams and open the final component without following links.
+    if (wcschr(path + 2, L':')) fail(ERR_UNSAFE_REPLACE);
+    HANDLE input = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                               NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (input == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) fail(ERR_OPEN_INPUT);
+        fail(ERR_UNSAFE_REPLACE);
+    }
+    BY_HANDLE_FILE_INFORMATION original;
+    if (GetFileType(input) != FILE_TYPE_DISK ||
+        !GetFileInformationByHandle(input, &original) || !safe_target(&original)) {
+        CloseHandle(input);
+        fail(ERR_UNSAFE_REPLACE);
+    }
+    int fd = _open_osfhandle((intptr_t)input, _O_RDONLY | _O_BINARY);
+    if (fd == -1) {
+        CloseHandle(input);
+        fail(ERR_OPEN_INPUT);
+    }
+    FILE *file = _fdopen(fd, "rb");
+    if (!file) {
+        _close(fd);
+        fail(ERR_OPEN_INPUT);
+    }
+    char *output = format_source(file, 1);
+    if (!output) return 0;
+
+    // Reuse the compiler's private sibling directory and exit cleanup.
+    prepare(path);
+    HANDLE temp = CreateFileW(assembly, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    if (temp == INVALID_HANDLE_VALUE) {
+        free(output);
+        fail(ERR_OPEN_OUTPUT);
+    }
+    size_t size = strlen(output);
+    DWORD written;
+    BOOL ok = size <= MAXDWORD && WriteFile(temp, output, (DWORD)size, &written, NULL) &&
+              written == size && FlushFileBuffers(temp);
+    free(output);
+    if (!CloseHandle(temp) || !ok) fail(ERR_WRITE);
+    if (!same_target(path, &original)) fail(ERR_UNSAFE_REPLACE);
+    if (!ReplaceFileW(path, assembly, NULL, 0, NULL, NULL)) fail(ERR_RENAME);
+    return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
     const wchar_t *input = NULL, *output = NULL;
     BOOL emit = FALSE;
     int format = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_FORMAT_COMMAND);
     int source_only = format || (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_RUN_COMMAND));
-    for (int i = 1 + source_only; i < argc; ++i) {
+    int write_back = format && argc > 2 && !wcscmp(argv[2], L"" CHARLESS_WRITE_OPTION);
+    for (int i = 1 + source_only + write_back; i < argc; ++i) {
         if (source_only && (!wcscmp(argv[i], L"-s") || !wcscmp(argv[i], L"-o")))
             fail(ERR_RUN_MODE);
         if (!wcscmp(argv[i], L"-s")) emit = TRUE;
@@ -133,8 +203,9 @@ int wmain(int argc, wchar_t **argv) {
     if (!is_asm && (!ext || wcscmp(ext, L".63"))) fail(ERR_EXTENSION);
     if (source_only) {
         if (is_asm) fail(ERR_RUN_MODE);
+        if (write_back) return format_in_place(src);
         FILE *file = _wfopen(src, L"rb");
-        return format ? format_source(file) : run_source(file);
+        return format ? print_formatted(file) : run_source(file);
     }
     if (is_asm && emit) fail(ERR_ASM_MODE);
     if (!output && emit) {

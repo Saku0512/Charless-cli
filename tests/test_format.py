@@ -1,6 +1,8 @@
 """Byte-level CLI checks shared by the native and VM-only builds."""
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,6 +45,14 @@ class Formatter(unittest.TestCase):
         if stdin is not None:
             before = self.invoke("72", self.source.name, data=stdin)
             self.assertEqual(self.invoke("72", formatted.name, data=stdin), before)
+        # Both output modes must produce the exact same bytes, even on Windows.
+        self.assertEqual(self.invoke("66", "77", self.source.name), b"")
+        self.assertEqual(self.source.read_bytes(), out)
+        first = self.source.stat()
+        self.assertEqual(self.invoke("66", "77", self.source.name), b"")
+        second = self.source.stat()
+        self.assertEqual((first.st_ino, first.st_mtime_ns), (second.st_ino, second.st_mtime_ns))
+        self.assertEqual(self.source.read_bytes(), out)
         self.assertEqual(set(self.cwd.iterdir()), {self.source, formatted})
         return out
 
@@ -71,7 +81,7 @@ class Formatter(unittest.TestCase):
         block = "901200 あ\r\n900200 x 901200".encode()
         line = b"900200   901200  \r\n"
         self.check(b"\t210200" + block + b"  " + line + b"000900200 end",
-                   b"210200\n" + block + b"\n" + line + b"000\n900200 end\n", stdin=b"")
+                   b"210200\n" + block.replace(b"\r\n", b"\n") + b"\n" + line.replace(b"\r\n", b"\n") + b"000\n900200 end\n", stdin=b"")
         self.check(b"  900200 text", b"900200 text\n")
 
     def test_targets(self):
@@ -87,7 +97,7 @@ class Formatter(unittest.TestCase):
         # UTF-8 bytes and CRLF in a comment count towards the address.
         comment = "900200 例\r\n".encode()
         self.check(b"70020099026200" + comment + b"000",
-                   b"70020099027200\n" + comment + b"000\n", stdin=b"")
+                   b"70020099026200\n" + comment.replace(b"\r\n", b"\n") + b"000\n", stdin=b"")
         self.check(b"700200990" + b"0" * 63 + b"200", b"700200990" + b"0" * 63 + b"200\n")
 
     def test_width_growth(self):
@@ -111,6 +121,7 @@ class Formatter(unittest.TestCase):
         self.source.write_bytes(raw)
         self.invoke("72", self.source.name)
         self.invoke("66", self.source.name, error=b"47017001")
+        self.invoke("66", "77", self.source.name, error=b"47017001")
         self.assertEqual(self.source.read_bytes(), raw)
 
         # A later jump would have 1200 inside its address. No valid prefix
@@ -120,6 +131,9 @@ class Formatter(unittest.TestCase):
         self.source.write_bytes(raw)
         self.invoke("72", self.source.name)
         self.invoke("66", self.source.name, error=b"47017007")
+        self.invoke("66", "77", self.source.name, error=b"47017007")
+        self.assertEqual(self.source.read_bytes(), raw)
+        self.assertEqual(list(self.cwd.iterdir()), [self.source])
 
     def test_invalid(self):
         for raw, code in [(b"0002005009901200", b"320050010"),
@@ -129,7 +143,107 @@ class Formatter(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.source.write_bytes(raw)
                 self.invoke("66", self.source.name, error=code)
+                self.invoke("66", "77", self.source.name, error=code)
                 self.assertEqual(self.source.read_bytes(), raw)
+
+    def test_git_round_trip(self):
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.cwd, timeout=10)
+
+        git("init", "-q")
+        shutil.copyfile(SAMPLES.parent / ".gitattributes", self.cwd / ".gitattributes")
+        path = self.cwd / "77.63"
+        for raw in (b"70020099023200900200 x\r",
+                    b"70020099070200" + b"900200\r\n" * 7 + b"210200000",
+                    b"70020099028200901200\r\n901200000",
+                    b"900200 a\r\r\n901200b\r\r\nc\rx901200000"):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                before = self.invoke("72", path.name)
+                out = self.invoke("66", path.name)
+                self.assertNotIn(b"\r\n", out)
+                self.assertEqual(self.invoke("66", "77", path.name), b"")
+                self.assertEqual(path.read_bytes(), out)
+                git("add", "--", path.name)
+                staged = git("show", ":" + path.name)
+                self.assertEqual(staged, out)
+                path.write_bytes(staged)
+                self.assertEqual(self.invoke("72", path.name), before)
+                self.assertEqual(self.invoke("66", path.name), staged)
+
+    def test_write_arguments(self):
+        name = self.source.name
+        self.source.write_bytes(b"000")
+        for args, code in [
+            (["66", "77"], b"10010000"),
+            (["66", "77", name, name], b"10020000"),
+            (["66", "77", name, "-o", "out"], b"10050000"),
+            (["66", "77", "-s", name], b"10050000"),
+            (["66", "77", "file.s"], b"10050000"),
+            (["66", "77", "file.txt"], b"10630000"),
+            (["66", "77", "missing.63"], b"20010000"),
+            (["66", name, "77"], b"10020000"),
+            (["66", "077", name], b"10020000"),
+            (["66", "77", "77", name], b"10020000"),
+            (["72", "77", name], b"10020000"),
+        ]:
+            with self.subTest(args=args):
+                self.invoke(*args, error=code)
+                self.assertEqual(self.source.read_bytes(), b"000")
+                self.assertEqual(list(self.cwd.iterdir()), [self.source])
+
+    def test_write_protection(self):
+        self.source.write_bytes(b"000")
+        self.source.chmod(stat.S_IREAD)
+        try:
+            self.invoke("66", "77", self.source.name, error=b"20070000")
+            self.assertEqual(self.source.read_bytes(), b"000")
+        finally:
+            self.source.chmod(stat.S_IREAD | stat.S_IWRITE)
+        link = self.cwd / "link.63"
+        os.link(self.source, link)
+        self.invoke("66", "77", link.name, error=b"20070000")
+        self.assertTrue(link.samefile(self.source))
+        link.unlink()
+        if os.name == "posix":
+            link.symlink_to(self.source)
+            self.invoke("66", "77", link.name, error=b"20070000")
+            self.assertTrue(link.is_symlink())
+            link.unlink()
+            os.mkfifo(link)
+            self.invoke("66", "77", link.name, error=b"20070000")
+            link.unlink()
+        self.assertEqual(self.source.read_bytes(), b"000")
+        self.assertEqual(list(self.cwd.iterdir()), [self.source])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions and file size limit")
+    def test_write_failure(self):
+        import resource
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+
+        self.source.write_bytes(b"210200000")
+        self.source.chmod(0o640)
+        original = self.source.stat()
+        result = subprocess.run([str(CLI), "66", "77", self.source.name], cwd=self.cwd,
+                                capture_output=True, timeout=10, preexec_fn=limit)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b"20050000\n"))
+        self.assertEqual(self.source.stat().st_ino, original.st_ino)
+        self.assertEqual(self.source.read_bytes(), b"210200000")
+        self.assertEqual(list(self.cwd.iterdir()), [self.source])
+        self.assertEqual(self.invoke("66", "77", self.source.name), b"")
+        self.assertEqual(self.source.read_bytes(), b"210200\n000\n")
+        self.assertEqual(stat.S_IMODE(self.source.stat().st_mode), 0o640)
+
+    @unittest.skipUnless(os.name == "nt", "Windows file sharing")
+    def test_windows_replace_failure(self):
+        self.source.write_bytes(b"210200000")
+        # The open handle allows ordinary access but not replacement.
+        with self.source.open("rb"):
+            self.invoke("66", "77", self.source.name, error=b"20030000")
+        self.assertEqual(self.source.read_bytes(), b"210200000")
+        self.assertEqual(list(self.cwd.iterdir()), [self.source])
 
     def test_arguments(self):
         self.source.write_bytes(b"000")
