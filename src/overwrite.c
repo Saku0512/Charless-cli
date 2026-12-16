@@ -1,4 +1,6 @@
-#ifdef __APPLE__
+#ifdef __linux__
+#define _GNU_SOURCE
+#elif defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #endif
 #define _DEFAULT_SOURCE
@@ -13,6 +15,11 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#elif defined(__APPLE__)
+#include <copyfile.h>
+#endif
 
 static int safe_target(const struct stat *st) {
     return S_ISREG(st->st_mode) && st->st_nlink == 1 &&
@@ -37,7 +44,55 @@ static int same_target(int dir, const char *name, const struct stat *original) {
 #endif
 }
 
-static int stage(int fd, const char *output, const struct stat *original, struct stat *saved) {
+#ifdef __linux__
+#define ACCESS_ACL "system.posix_acl_access"
+
+static int copy_attribute(int source, int dest, const char *name) {
+    ssize_t size = fgetxattr(source, name, NULL, 0);
+    if (size < 0) return 0;
+    size_t capacity = size ? (size_t)size : 1;
+    void *value = malloc(capacity);
+    if (!value) return 0;
+    int ok = fgetxattr(source, name, value, capacity) == size;
+    if (ok && (!strncmp(name, "user.", 5) || !strcmp(name, ACCESS_ACL))) {
+        ok = fsetxattr(dest, name, value, (size_t)size, 0) == 0;
+    } else if (ok) {
+        // Never transplant privileged attributes. Accept a matching filesystem
+        // label on the new inode, otherwise leave the source untouched.
+        void *other = malloc(capacity);
+        ok = other && fgetxattr(dest, name, other, capacity) == size &&
+             !memcmp(value, other, (size_t)size);
+        free(other);
+    }
+    free(value);
+    return ok;
+}
+
+static int copy_metadata(int source, int dest) {
+    // A sibling can inherit a default ACL even when the source has none.
+    if (fgetxattr(dest, ACCESS_ACL, NULL, 0) >= 0) {
+        if (fremovexattr(dest, ACCESS_ACL)) return 0;
+    } else if (errno != ENODATA && errno != ENOTSUP) return 0;
+
+    ssize_t size = flistxattr(source, NULL, 0);
+    if (size < 0) return errno == ENOTSUP;
+    if (!size) return 1;
+    char *names = malloc((size_t)size);
+    if (!names) return 0;
+    int ok = flistxattr(source, names, (size_t)size) == size;
+    for (char *name = names; ok && name < names + size; name += strlen(name) + 1)
+        ok = copy_attribute(source, dest, name);
+    free(names);
+    return ok;
+}
+#elif defined(__APPLE__)
+static int copy_metadata(int source, int dest) {
+    return fcopyfile(source, dest, NULL, COPYFILE_ACL | COPYFILE_XATTR) == 0;
+}
+#endif
+
+static int stage(int source, int fd, const char *output,
+                 const struct stat *original, struct stat *saved) {
     FILE *stream = fdopen(fd, "wb");
     if (!stream) {
         close(fd);
@@ -45,13 +100,18 @@ static int stage(int fd, const char *output, const struct stat *original, struct
     }
     size_t size = strlen(output);
     struct stat temp;
-    int failed = fwrite(output, 1, size, stream) != size || fflush(stream) ||
-                 fstat(fd, &temp) ||
-                 ((temp.st_uid != original->st_uid || temp.st_gid != original->st_gid) &&
-                  fchown(fd, original->st_uid, original->st_gid)) ||
-                 fchmod(fd, original->st_mode & 0777) || fsync(fd) || fstat(fd, saved);
-    if (fclose(stream)) failed = 1;
-    return failed ? ERR_WRITE : 0;
+    int error = 0;
+    if (fwrite(output, 1, size, stream) != size || fflush(stream) || fstat(fd, &temp))
+        error = ERR_WRITE;
+    // Install the ACL before widening the mode: group bits may be an ACL mask.
+    else if (((temp.st_uid != original->st_uid || temp.st_gid != original->st_gid) &&
+              fchown(fd, original->st_uid, original->st_gid)) ||
+             !copy_metadata(source, fd) || fchmod(fd, original->st_mode & 0777))
+        error = ERR_UNSAFE_REPLACE;
+    else if (fsync(fd) || fstat(fd, saved))
+        error = ERR_WRITE;
+    if (fclose(stream) && !error) error = ERR_WRITE;
+    return error;
 }
 
 // Resolve the parent only once. All file operations stay relative to that
@@ -61,13 +121,20 @@ static int parent_directory(const char *path, const char **name) {
     *name = slash ? slash + 1 : path;
     char *parent = slash ? strndup(path, (size_t)(*name - path)) : strdup(".");
     if (!parent) fail(ERR_MEMORY);
+#ifdef O_PATH
+    int dir = open(parent, O_PATH | O_DIRECTORY);
+#elif defined(O_SEARCH)
+    int dir = open(parent, O_SEARCH | O_DIRECTORY);
+#else
     int dir = open(parent, O_RDONLY | O_DIRECTORY);
+#endif
     free(parent);
     if (dir < 0) fail(ERR_OPEN_INPUT);
     return dir;
 }
 
-static int publish(int dir, const char *name, const struct stat *original, const char *output) {
+static int publish(int dir, const char *name, int source,
+                   const struct stat *original, const char *output) {
     unsigned long long nonce;
     if (getentropy(&nonce, sizeof(nonce))) return ERR_OPEN_OUTPUT;
     char temp[32];
@@ -75,7 +142,7 @@ static int publish(int dir, const char *name, const struct stat *original, const
     int fd = openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) return ERR_OPEN_OUTPUT;
     struct stat saved;
-    int error = stage(fd, output, original, &saved);
+    int error = stage(source, fd, output, original, &saved);
     if (!error && (!same_target(dir, temp, &saved) || !same_target(dir, name, original)))
         error = ERR_UNSAFE_REPLACE;
     if (!error && renameat(dir, temp, dir, name)) error = ERR_RENAME;
@@ -100,7 +167,7 @@ int format_in_place(const char *path) {
     if (output) {
         // Let the write report EFBIG so we can remove the staging file.
         if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR) fail(ERR_WRITE);
-        error = publish(dir, name, &original, output);
+        error = publish(dir, name, fd, &original, output);
         free(output);
     }
     close(fd);

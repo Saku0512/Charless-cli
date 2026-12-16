@@ -9,8 +9,8 @@ TARGET_COMPILER = 63
 
 # --- Test Configuration ---
 # Add new test runners here
-TEST_RUNNERS = tests/test_tokenizer_runner tests/test_codegen_runner tests/test_vm_runner
-TEST_OBJS = tests/test_tokenizer.o tests/test_codegen.o tests/test_vm.o
+TEST_RUNNERS = tests/test_windows_replace_runner tests/test_tokenizer_runner tests/test_codegen_runner tests/test_vm_runner
+TEST_OBJS = tests/test_windows_replace.o tests/test_tokenizer.o tests/test_codegen.o tests/test_vm.o
 DEPS = $(OBJS_COMPILER:.o=.d) $(TEST_OBJS:.o=.d)
 
 .PHONY: all clean test vm test-vm windows-setup
@@ -23,7 +23,8 @@ build/vm/63: $(VM_SRCS) src/tokenizer.h src/vm.h src/diagnostic.h src/utils.h sr
 	mkdir -p build/vm
 	$(CC) $(CFLAGS) -DCHARLESS_VM_ONLY -o $@ $(VM_SRCS)
 
-test-vm: vm tests/test_tokenizer_runner tests/test_vm_runner
+test-vm: vm tests/test_tokenizer_runner tests/test_vm_runner tests/test_windows_replace_runner
+	./tests/test_windows_replace_runner
 	./tests/test_tokenizer_runner
 	./tests/test_vm_runner
 	sh tests/test_vm.sh "$(CURDIR)/build/vm/63"
@@ -50,6 +51,7 @@ test: all $(TEST_RUNNERS)
 	@echo "\n--- Running All Tests ---"
 	@./tests/test_tokenizer_runner
 	@./tests/test_vm_runner
+	@./tests/test_windows_replace_runner
 	@sh tests/test_vm.sh "$(CURDIR)/63"
 	@python3 tests/test_format.py "$(CURDIR)/63"
 	@echo ""
@@ -59,6 +61,9 @@ test: all $(TEST_RUNNERS)
 	@sh tests/test_heap.sh
 	@sh tests/test_errors.sh
 	@echo "--- All Tests Finished ---\n"
+
+tests/test_windows_replace_runner: tests/test_windows_replace.o
+	$(CC) $(CFLAGS) -o $@ $<
 
 # Rule for the tokenizer unit test runner
 tests/test_tokenizer_runner: tests/test_tokenizer.o src/tokenizer.o

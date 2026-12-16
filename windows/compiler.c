@@ -8,6 +8,7 @@
 #include <wchar.h>
 #include "../src/codegen/codegen.h"
 #include "../src/diagnostic.h"
+#include "replace.h"
 
 static wchar_t stage[MAX_PATH], assembly[MAX_PATH], binary[MAX_PATH];
 static FILE *stream;
@@ -171,7 +172,7 @@ static int format_in_place(const wchar_t *path) {
     free(output);
     if (!CloseHandle(temp) || !ok) fail(ERR_WRITE);
     if (!same_target(path, &original)) fail(ERR_UNSAFE_REPLACE);
-    if (!ReplaceFileW(path, assembly, NULL, 0, NULL, NULL)) fail(ERR_RENAME);
+    if (!replace_source(path, assembly, stage)) fail(ERR_RENAME);
     return 0;
 }
 

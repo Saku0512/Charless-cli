@@ -1,8 +1,10 @@
 """Byte-level CLI checks shared by the native and VM-only builds."""
+import errno
 import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -235,6 +237,70 @@ class Formatter(unittest.TestCase):
         self.assertEqual(self.invoke("66", "77", self.source.name), b"")
         self.assertEqual(self.source.read_bytes(), b"210200\n000\n")
         self.assertEqual(stat.S_IMODE(self.source.stat().st_mode), 0o640)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux user attributes")
+    def test_write_xattrs(self):
+        self.source.write_bytes(b"210200000")
+        attrs = {"user.charless": b"QA\x00\xff", "user.empty": b""}
+        for key, value in attrs.items():
+            try:
+                os.setxattr(self.source, key, value)
+            except OSError as error:
+                if error.errno == errno.ENOTSUP:
+                    self.skipTest("filesystem lacks user xattrs")
+                raise
+        self.invoke("66", "77", self.source.name)
+        self.assertEqual(self.source.read_bytes(), b"210200\n000\n")
+        for key, value in attrs.items():
+            self.assertEqual(os.getxattr(self.source, key), value)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux POSIX ACLs")
+    def test_write_acl(self):
+        # Linux ACL xattr v2: owner rw-, group ---, mask r--, other ---.
+        # Mode 0640 alone would grant read access to the owning group.
+        acl = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, perm, 0xffffffff)
+            for tag, perm in [(1, 6), (4, 0), (16, 4), (32, 0)])
+        access = "system.posix_acl_access"
+        # /tmp may be a tmpfs without ACL support. Try the checkout as well.
+        for base in (None, SAMPLES):
+            with tempfile.TemporaryDirectory(dir=base) as directory:
+                source = Path(directory).resolve() / "1.63"
+                source.write_bytes(b"210200000")
+                try:
+                    os.setxattr(source, access, acl)
+                except OSError as error:
+                    if error.errno in (errno.ENOTSUP, errno.EINVAL):
+                        continue
+                    raise
+                self.invoke("66", "77", str(source))
+                self.assertEqual(source.read_bytes(), b"210200\n000\n")
+                self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o640)
+                self.assertEqual(os.getxattr(source, access), acl)
+
+                # A new file may inherit a default ACL that the original lacks.
+                os.removexattr(source, access)
+                source.write_bytes(b"000")
+                os.setxattr(directory, "system.posix_acl_default", acl)
+                self.invoke("66", "77", str(source))
+                self.assertEqual(source.read_bytes(), b"000\n")
+                self.assertNotIn(access, os.listxattr(source))
+                self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o640)
+                return
+        self.skipTest("filesystem lacks POSIX ACL support")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux directory permissions")
+    def test_searchable_parent(self):
+        self.source.write_bytes(b"210200000")
+        self.cwd.chmod(0o300)
+        try:
+            if os.access(self.cwd, os.R_OK):
+                self.skipTest("privileged user can still list the directory")
+            self.invoke("66", "77", str(self.source))
+            self.assertEqual(self.source.read_bytes(), b"210200\n000\n")
+        finally:
+            self.cwd.chmod(0o700)
+        self.assertEqual(list(self.cwd.iterdir()), [self.source])
 
     @unittest.skipUnless(os.name == "posix", "POSIX advisory locks")
     def test_busy_target(self):
