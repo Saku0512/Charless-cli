@@ -1,12 +1,16 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "run.h"
 #include "diagnostic.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -16,9 +20,13 @@ static int safe_target(const struct stat *st) {
 }
 
 // Detect replacements and edits made while formatting, including same-size edits.
-static int same_target(const char *path, const struct stat *original) {
+static int same_target(int dir, const char *name, const struct stat *original) {
+    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) return 0;
     struct stat now;
-    if (lstat(path, &now) || !safe_target(&now) || now.st_dev != original->st_dev ||
+    int error = fstat(fd, &now);
+    close(fd);
+    if (error || !safe_target(&now) || now.st_dev != original->st_dev ||
         now.st_ino != original->st_ino || now.st_size != original->st_size) return 0;
 #ifdef __APPLE__
     return now.st_ctimespec.tv_sec == original->st_ctimespec.tv_sec &&
@@ -29,7 +37,7 @@ static int same_target(const char *path, const struct stat *original) {
 #endif
 }
 
-static int stage(int fd, const char *output, const struct stat *original) {
+static int stage(int fd, const char *output, const struct stat *original, struct stat *saved) {
     FILE *stream = fdopen(fd, "wb");
     if (!stream) {
         close(fd);
@@ -41,45 +49,62 @@ static int stage(int fd, const char *output, const struct stat *original) {
                  fstat(fd, &temp) ||
                  ((temp.st_uid != original->st_uid || temp.st_gid != original->st_gid) &&
                   fchown(fd, original->st_uid, original->st_gid)) ||
-                 fchmod(fd, original->st_mode & 0777) || fsync(fd);
+                 fchmod(fd, original->st_mode & 0777) || fsync(fd) || fstat(fd, saved);
     if (fclose(stream)) failed = 1;
     return failed ? ERR_WRITE : 0;
 }
 
-int format_in_place(const char *path) {
-    struct stat original;
-    if (lstat(path, &original)) fail(ERR_OPEN_INPUT);
-    if (!safe_target(&original)) fail(ERR_UNSAFE_REPLACE);
+// Resolve the parent only once. All file operations stay relative to that
+// directory, even if a parent symlink is redirected while we format.
+static int parent_directory(const char *path, const char **name) {
+    const char *slash = strrchr(path, '/');
+    *name = slash ? slash + 1 : path;
+    char *parent = slash ? strndup(path, (size_t)(*name - path)) : strdup(".");
+    if (!parent) fail(ERR_MEMORY);
+    int dir = open(parent, O_RDONLY | O_DIRECTORY);
+    free(parent);
+    if (dir < 0) fail(ERR_OPEN_INPUT);
+    return dir;
+}
 
-    // Require write access without ever truncating the input.
-    int fd = open(path, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) fail(ERR_UNSAFE_REPLACE);
-    if (fstat(fd, &original) || !safe_target(&original)) fail(ERR_UNSAFE_REPLACE);
-    FILE *file = fdopen(fd, "rb");
+static int publish(int dir, const char *name, const struct stat *original, const char *output) {
+    unsigned long long nonce;
+    if (getentropy(&nonce, sizeof(nonce))) return ERR_OPEN_OUTPUT;
+    char temp[32];
+    snprintf(temp, sizeof(temp), ".63-%016llx", nonce);
+    int fd = openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return ERR_OPEN_OUTPUT;
+    struct stat saved;
+    int error = stage(fd, output, original, &saved);
+    if (!error && (!same_target(dir, temp, &saved) || !same_target(dir, name, original)))
+        error = ERR_UNSAFE_REPLACE;
+    if (!error && renameat(dir, temp, dir, name)) error = ERR_RENAME;
+    if (error) unlinkat(dir, temp, 0);
+    return error;
+}
+
+int format_in_place(const char *path) {
+    const char *name;
+    int dir = parent_directory(path, &name);
+    int fd = openat(dir, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) fail(errno == ENOENT ? ERR_OPEN_INPUT : ERR_UNSAFE_REPLACE);
+    struct stat original;
+    if (fstat(fd, &original) || !safe_target(&original) || flock(fd, LOCK_EX | LOCK_NB))
+        fail(ERR_UNSAFE_REPLACE);
+
+    // read_source closes its stream. Keep the locked descriptor until publication.
+    FILE *file = fdopen(dup(fd), "rb");
     if (!file) fail(ERR_OPEN_INPUT);
     char *output = format_source(file, 1);
-    if (!output) return 0;
-
-    const char *slash = strrchr(path, '/');
-    size_t dir = slash ? (size_t)(slash + 1 - path) : 0;
-    const char pattern[] = ".63-XXXXXX";
-    char *temp = malloc(dir + sizeof(pattern));
-    if (!temp) fail(ERR_MEMORY);
-    memcpy(temp, path, dir);
-    memcpy(temp + dir, pattern, sizeof(pattern));
-
-    int error = ERR_OPEN_OUTPUT;
-    // Let the write report EFBIG so we can remove the staging file.
-    if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR) fail(ERR_WRITE);
-    int staged = mkstemp(temp);
-    if (staged >= 0) {
-        error = stage(staged, output, &original);
-        if (!error && !same_target(path, &original)) error = ERR_UNSAFE_REPLACE;
-        if (!error && rename(temp, path)) error = ERR_RENAME;
-        if (error) unlink(temp);
+    int error = 0;
+    if (output) {
+        // Let the write report EFBIG so we can remove the staging file.
+        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR) fail(ERR_WRITE);
+        error = publish(dir, name, &original, output);
+        free(output);
     }
-    free(temp);
-    free(output);
+    close(fd);
+    close(dir);
     if (error) fail(error);
     return 0;
 }

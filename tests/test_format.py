@@ -236,6 +236,17 @@ class Formatter(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), b"210200\n000\n")
         self.assertEqual(stat.S_IMODE(self.source.stat().st_mode), 0o640)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX advisory locks")
+    def test_busy_target(self):
+        import fcntl
+
+        self.source.write_bytes(b"210200000")
+        with self.source.open("r+b") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            self.invoke("66", "77", self.source.name, error=b"20070000")
+        self.assertEqual(self.source.read_bytes(), b"210200000")
+        self.assertEqual(list(self.cwd.iterdir()), [self.source])
+
     @unittest.skipUnless(os.name == "nt", "Windows file sharing")
     def test_windows_replace_failure(self):
         self.source.write_bytes(b"210200000")
