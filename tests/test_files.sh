@@ -29,6 +29,11 @@ if ./63 -s bad.63 -o 001.s 2>err; then exit 1; fi
 cmp original 001.s
 if PATH=/nonexistent ./63 001.63 2>err; then exit 1; fi
 cmp original 001.s
+cp "$root/tests/003.63" 72.63
+./63 72.63
+output=$(./63.out)
+test "$output" = 42
+
 cp 001.63 ./-abc.63
 ./63 ./-abc.63
 ./63.out

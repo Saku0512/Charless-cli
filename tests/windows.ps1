@@ -71,7 +71,7 @@ try {
         # Push-Location changes the PowerShell location, not the .NET process directory.
         $process.StartInfo.WorkingDirectory = $PWD.ProviderPath
         if ($source) {
-            $process.StartInfo.ArgumentList.Add('run')
+            $process.StartInfo.ArgumentList.Add('72')
             $process.StartInfo.ArgumentList.Add($source)
         }
         $process.StartInfo.UseShellExecute = $false
@@ -88,6 +88,19 @@ try {
             return $pending.Result.TrimEnd([char[]]@(13,10))
         } finally { $process.Dispose() }
     }
+    Copy-Item "$PSScriptRoot\003.63" '72.63'
+    foreach ($mode in 'run', '072', '0x72', '72x') {
+        $stdout = & $cc $mode '72.63' 2>err
+        if ($LASTEXITCODE -ne 1 -or $null -ne $stdout -or
+            (Get-Content err -Raw) -notmatch '^[0-9]{8,}\r?\n\z') {
+            throw "Expected a numeric diagnostic for $mode"
+        }
+    }
+    if ((Invoke-Program $cc '' '72.63') -cne '42') { throw 'Numeric VM input' }
+    if ((Test-Path '63.out.exe') -or (Test-Path '72.s')) { throw 'Unexpected VM output file' }
+    & $cc '72.63'
+    if ($LASTEXITCODE -or (Invoke-Program .\63.out.exe '') -cne '42') { throw 'Numeric compiler input' }
+
     function Test-Program($code, $expected, $stdinText = '') {
         Set-Content '例 1.63' $code -Encoding ascii
         & $cc '例 1.63'
@@ -137,7 +150,7 @@ try {
         if ($LASTEXITCODE -ne 1 -or (Get-Content err) -ne $diagnostic) {
             throw "Expected heap diagnostic $diagnostic"
         }
-        & $cc run '003.63' 2>err
+        & $cc 72 '003.63' 2>err
         if ($LASTEXITCODE -ne 1 -or (Get-Content err) -ne $diagnostic) {
             throw "Expected VM diagnostic $diagnostic"
         }

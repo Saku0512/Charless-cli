@@ -11,7 +11,7 @@ check_integer() {
     printf '%s\n' "$2" | ./program > actual
     printf '%s\n' "$3" > expected
     cmp expected actual
-    printf '%s\n' "$2" | "$root/63" run program.63 >vm
+    printf '%s\n' "$2" | "$root/63" 72 program.63 >vm
     cmp actual vm
 }
 
