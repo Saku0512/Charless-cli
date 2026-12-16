@@ -21,7 +21,9 @@
     ['input', '入力', TextCursorInput],
   ] as const;
   const scrollPositions = new Map<Tab, Omit<Region, 'kind'> & { top: number }>();
-  let input = false;
+  let requestedTab: Tab = memory.kind;
+  $: input = requestedTab === 'input';
+  $: switchingTab = requestedTab !== memory.kind;
   let editing = false;
   let destination: number | undefined;
   let selectedStart: number;
@@ -31,7 +33,7 @@
   // A reply to the previous jump must not overwrite a newer draft.
   $: if (!pending) selectedStart = memory.start;
   $: if (!editing && !pending) destination = pageNumber;
-  $: pendingJump = validPage(destination, pageCount) && destination !== pageNumber;
+  $: pendingJump = validPage(destination) && destination <= pageCount && destination !== pageNumber;
   $: kind = input ? 'input' : memory.kind;
 
   // Restore only the same tab and region. Standard input has no page or block.
@@ -49,26 +51,31 @@
   }
 
   function select(next: Tab) {
-    input = next === 'input';
+    // The old field may blur when its replacement is rendered. Retire its
+    // draft immediately, while keeping same-tab edits across worker replies.
+    requestedTab = next;
+    if (next !== memory.kind) editing = false;
     if (next !== 'input') inspect({ action: 'select', kind: next });
   }
 
-  function move(start: number) {
-    inspect({ action: 'jump', start });
+  function navigate(view: Exclude<MemoryView, { action: 'select' }>) {
+    // An event can already be queued before the old controls become inert.
+    if (requestedTab === memory.kind) inspect(view);
   }
 
-  function validPage(page: number | undefined, count: number): page is number {
-    return page !== undefined && Number.isInteger(page) && page >= 1 && page <= count;
+  function validPage(page: number | undefined): page is number {
+    return page !== undefined && Number.isSafeInteger(page) && page >= 1;
   }
 
   function jump() {
     if (!editing) return;
     editing = false;
-    if (!validPage(destination, pageCount)) {
+    // The rendered maximum may still belong to the preceding heap block.
+    if (!validPage(destination)) {
       destination = pageNumber;
       return;
     }
-    move((destination - 1) * memory.pageSize);
+    navigate({ action: 'jump', start: (destination - 1) * memory.pageSize });
   }
 </script>
 
@@ -93,19 +100,19 @@
     <p class="empty">{kind === 'heap' ? '確保中のブロックはありません' : 'スタックは空です'}</p>
   {:else}
     {#if kind === 'heap'}
-      <div class="blocks">
+      <div class="blocks" inert={switchingTab}>
         <button
           aria-label="前のブロック"
           disabled={memory.block === 0 && !pending}
-          on:click={() => inspect({ action: 'block', direction: -1 })}><ChevronLeft size={16} /></button>
+          on:click={() => navigate({ action: 'block', direction: -1 })}><ChevronLeft size={16} /></button>
         <span>先頭 <code>{memory.base}</code> ・ {memory.total} セル</span>
         <button
           aria-label="次のブロック"
           disabled={!memory.moreBlocks && !pending}
-          on:click={() => inspect({ action: 'block', direction: 1 })}><ChevronRight size={16} /></button>
+          on:click={() => navigate({ action: 'block', direction: 1 })}><ChevronRight size={16} /></button>
       </div>
     {/if}
-    <div class="columns">
+    <div class="columns" inert={switchingTab}>
       <span>{kind === 'stack' ? '位置' : kind === 'variables' ? '変数 ID' : '添字'}</span>
       <span>値</span>
       {#if memory.last}
@@ -113,12 +120,12 @@
           <button
             aria-label="前のページ"
             disabled={!memory.start && !pendingJump && !pending}
-            on:click={() => inspect({ action: 'page', direction: -1 })}><ChevronLeft size={15} /></button>
+            on:click={() => navigate({ action: 'page', direction: -1 })}><ChevronLeft size={15} /></button>
           {#if pageCount <= 33}
             <select
               aria-label="表示ページ"
               bind:value={selectedStart}
-              on:change={(event) => move(Number(event.currentTarget.value))}>
+              on:change={(event) => navigate({ action: 'jump', start: Number(event.currentTarget.value) })}>
               {#each Array(pageCount) as _, i}
                 <option value={i * memory.pageSize}>{i + 1} / {pageCount}</option>
               {/each}
@@ -127,7 +134,7 @@
             <input
               type="number" inputmode="numeric" min="1" max={pageCount}
               aria-label="移動先ページ" bind:value={destination}
-              on:input={() => (editing = true)}
+              on:input={() => (editing = requestedTab === memory.kind)}
               on:blur={jump}
               on:keydown={(event) => {
                 if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey) {
@@ -141,7 +148,7 @@
           <button
             aria-label="次のページ"
             disabled={memory.start === memory.last && !pendingJump && !pending}
-            on:click={() => inspect({ action: 'page', direction: 1 })}><ChevronRight size={15} /></button>
+            on:click={() => navigate({ action: 'page', direction: 1 })}><ChevronRight size={15} /></button>
         </div>
       {/if}
     </div>

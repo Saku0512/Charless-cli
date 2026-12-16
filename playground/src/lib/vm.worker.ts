@@ -70,9 +70,12 @@ function inspect(view: MemoryView) {
       if (selected !== 'heap' || (view.direction < 0 ? block === 0 : !moreBlocks)) return saved.page;
       page = memoryPage(vm, { kind: selected, block: block + view.direction, start: 0 });
     } else {
-      const target = view.action === 'jump' ? view.start : start + view.direction * pageSize;
-      const next = Math.max(0, Math.min(last, target));
-      if (next === start) return saved.page;
+      // Validate against the block selected by prior queued actions. An
+      // out-of-range jump leaves the page unchanged, just like an end arrow.
+      const next = view.action === 'jump' ? view.start : start + view.direction * pageSize;
+      if (!Number.isSafeInteger(next) || next < 0 || next > last || next % pageSize !== 0 || next === start) {
+        return saved.page;
+      }
       page = memoryPage(vm, { kind: selected, block, start: next });
     }
   }

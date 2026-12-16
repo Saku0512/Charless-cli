@@ -944,3 +944,67 @@ test('queued select and arrow back restore the page control as well as the rows'
   await expect(first).toHaveAttribute('data-index', '16');
   await expect(select).toHaveValue('16');
 });
+
+for (const [initial, target, expectedPage] of [[1024, 4096, 100], [4096, 1024, 1]]) {
+  test(`queued page jump checks the destination block (${initial} to ${target} cells)`, async ({ page }) => {
+    await inspectHeap(page, `500200990${target}200 520200 500200990${initial}200 520200`);
+    const field = page.getByLabel('移動先ページ');
+    await expect(field).toHaveAttribute('max', String(initial / 16));
+    await debugButton(page, '次のブロック').evaluate((button) => {
+      if (!(button instanceof HTMLButtonElement)) throw new Error('Missing block button');
+      button.click();
+      const input = document.querySelector<HTMLInputElement>('.pages input')!;
+      input.value = '100';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await expect(page.locator('.blocks code')).toHaveText('4294967296');
+    await expect(field).toHaveAttribute('max', String(target / 16));
+    await expect(field).toHaveValue(String(expectedPage));
+    await expect(page.locator('.inspector .row').first()).toHaveAttribute(
+      'data-index', String((expectedPage - 1) * 16),
+    );
+  });
+}
+
+test('a retiring heap field cannot change the saved variables page on blur', async ({ page }) => {
+  await inspectHeap(page, '5002009901024200 520200');
+  await tab(page, '変数');
+  const first = page.locator('.inspector .row').first();
+  await page.getByLabel('表示ページ').selectOption('16');
+  await expect(first).toHaveAttribute('data-index', '16');
+  await tab(page, 'ヒープ');
+  await debugButton(page, '変数').evaluate((button) => {
+    if (!(button instanceof HTMLButtonElement)) throw new Error('Missing variables tab');
+    button.click();
+    const input = document.querySelector<HTMLInputElement>('.pages input')!;
+    input.focus();
+    input.value = '15';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await expect(debugButton(page, '変数')).toHaveAttribute('aria-pressed', 'true');
+  // Let removal of the old field fire blur before checking the final page.
+  await step(page);
+  await expect(first).toHaveAttribute('data-index', '16');
+  await expect(page.getByLabel('表示ページ')).toHaveValue('16');
+  await tab(page, 'ヒープ');
+  await expect(page.getByLabel('移動先ページ')).toHaveValue('1');
+});
+
+test('a queued change from the old page list cannot move the next tab', async ({ page }) => {
+  await inspectHeap(page, '50020099064200 520200');
+  const first = page.locator('.inspector .row').first();
+  await page.getByLabel('表示ページ').selectOption('16');
+  await expect(first).toHaveAttribute('data-index', '16');
+  await tab(page, '変数');
+  await debugButton(page, 'ヒープ').evaluate((button) => {
+    if (!(button instanceof HTMLButtonElement)) throw new Error('Missing heap tab');
+    button.click();
+    const select = document.querySelector<HTMLSelectElement>('.pages select')!;
+    select.value = '48';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await expect(debugButton(page, 'ヒープ')).toHaveAttribute('aria-pressed', 'true');
+  await expect(first).toHaveAttribute('data-index', '16');
+  await expect(page.getByLabel('表示ページ')).toHaveValue('16');
+});
