@@ -1,6 +1,6 @@
 import { memoryPage, stackSummary, type MemoryPage, type MemoryKind, type MemoryView } from './memory';
 
-import type { VmCommand, VmEvent, VmExports, VmPhase, VmUpdate } from './vm';
+import { isVmExports, type VmCommand, type VmEvent, type VmExports, type VmPhase, type VmUpdate } from './vm';
 
 // Only the VM binary is fetched. Source, input, and output stay in this worker.
 let vm: VmExports;
@@ -151,7 +151,11 @@ self.onmessage = async ({ data }: MessageEvent<VmCommand>) => {
   try {
     if (data.type === 'start') {
       const { instance } = await WebAssembly.instantiate(data.wasm);
-      const exports = instance.exports as VmExports;
+      const { exports } = instance;
+      if (!isVmExports(exports)) {
+        send({ type: 'unavailable' });
+        return;
+      }
       exports._initialize();
       vm = exports;
       debug = data.debug;

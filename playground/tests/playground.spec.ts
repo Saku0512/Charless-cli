@@ -6,6 +6,7 @@ import type { VmExports } from '../src/lib/vm';
 declare global {
   interface Window {
     isTauri: boolean;
+    wasmCacheModes: RequestCache[];
     calls: [string, unknown][];
     discard?: boolean;
     __TAURI_INTERNALS__: {
@@ -611,6 +612,81 @@ test('retry after a 200 HTML response fetches Wasm again and retains only the wo
   await debug(page);
   await expect(status(page)).toHaveAttribute('data-status', 'paused');
   expect(requests).toBe(2);
+});
+
+test('retry bypasses a cached Wasm 404 and keeps the successful download', async ({ page }) => {
+  // Playwright routing disables the browser cache. Model a cached response
+  // at the fetch boundary so the retry must explicitly bypass it.
+  await page.addInitScript(() => {
+    const fetch = window.fetch.bind(window);
+    window.wasmCacheModes = [];
+    window.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      if (new URL(request.url).pathname.endsWith('.wasm')) {
+        window.wasmCacheModes.push(request.cache);
+        if (request.cache !== 'reload') return new Response(null, { status: 404 });
+      }
+      return fetch(input, init);
+    };
+  });
+  await page.reload();
+  await expect(status(page)).toHaveAttribute('data-status', 'unavailable');
+  await run(page);
+  await expect(output(page)).toHaveText('Hello, World!');
+  await debug(page);
+  await expect(status(page)).toHaveAttribute('data-status', 'paused');
+  expect(await page.evaluate(() => window.wasmCacheModes)).toEqual(['default', 'reload']);
+});
+
+test('stop cancels an unfinished Wasm download before restarting', async ({ page }) => {
+  // Hold only the first request open until the browser aborts it.
+  await page.route('**/*.wasm', () => {}, { times: 1 });
+  const first = page.waitForRequest('**/*.wasm');
+  await page.reload();
+  const request = await first;
+  await debugButton(page, '停止').click();
+  await run(page);
+  await expect.poll(() => request.failure()).not.toBeNull();
+  await expect(output(page)).toHaveText('Hello, World!');
+  await expect(status(page)).toHaveAttribute('data-status', 'done');
+});
+
+test('reject a loadable Wasm missing a debugger export before the first run', async ({ page }) => {
+  // Hide just one export without changing the section length. The module
+  // still initializes and can run Hello World, as the previous VM could.
+  const binary = await readFile(new URL('../static/charless.wasm', import.meta.url));
+  const offset = binary.indexOf('stack_value');
+  expect(offset).toBeGreaterThan(0);
+  binary.write('stack_other', offset);
+  const { instance } = await WebAssembly.instantiate(binary);
+  expect(instance.exports._initialize).toBeInstanceOf(Function);
+  expect(instance.exports.stack_value).toBeUndefined();
+  let requests = 0;
+  await page.route('**/*.wasm', (route) => ++requests === 1
+    ? route.fulfill({ status: 200, contentType: 'application/wasm', body: binary })
+    : route.continue());
+  await page.reload();
+  await expect(status(page)).toHaveAttribute('data-status', 'unavailable');
+  await debug(page);
+  await expect(location(page)).toContainText('次の命令 010');
+  await debugButton(page, '1ステップ').click();
+  await expect(output(page)).toContainText('Hello');
+  expect(requests).toBe(2);
+});
+
+test('a VM runtime error does not discard a compatible Wasm', async ({ page }) => {
+  // The initial sample has already loaded a working VM.
+  let requests = 0;
+  await page.route('**/*.wasm', (route) => {
+    requests++;
+    return route.abort();
+  });
+  await open(page, '501200');
+  await run(page);
+  await expect(page.getByRole('alert')).toContainText('5002');
+  await debug(page);
+  await expect(location(page)).toContainText('次の命令 501');
+  expect(requests).toBe(0);
 });
 
 test('variable tab restores the changed row, page and scroll until the next stop', async ({ page }) => {

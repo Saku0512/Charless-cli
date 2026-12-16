@@ -87,6 +87,7 @@
   let fault: ReturnType<typeof diagnostic> | null = null;
   let worker: VmClient | null = null;
   let wasm: ArrayBuffer | null | undefined;
+  let wasmDownload: AbortController | undefined;
   let editor: ReturnType<typeof createEditor>;
   let editorHost: HTMLDivElement;
   let debugging = false;
@@ -128,6 +129,12 @@
   }
 
   function stop(next: Status = 'stopped') {
+    // Retry both HTTP failures and rejected modules without the HTTP cache.
+    // VM execution errors leave a working binary available for the next run.
+    if (next === 'unavailable') wasm = null;
+    // The download runs on the main thread and outlives worker.terminate().
+    wasmDownload?.abort();
+    wasmDownload = undefined;
     worker?.terminate();
     worker = null;
     memory = undefined;
@@ -301,10 +308,7 @@
         memory = data.memory;
         return;
       }
-      // A successful HTTP response may still contain HTML or invalid Wasm.
-      // Discard it and bypass the HTTP cache on the next attempt.
       if (data.type === 'unavailable' || data.type === 'failed') {
-        if (data.type === 'unavailable') wasm = null;
         stop(data.type);
         currentInstruction = stack = null;
         editor.execution(null);
@@ -343,17 +347,23 @@
       // Keep this tab's matching binary even if a deployment replaces the site.
       // Each worker receives a copy and creates its own VM.
       if (!wasm) {
-        const response = await fetch(wasmUrl, { cache: wasm === null ? 'reload' : 'default' });
+        wasmDownload = new AbortController();
+        const response = await fetch(wasmUrl, {
+          signal: wasmDownload.signal,
+          cache: wasm === null ? 'reload' : 'default',
+        });
         if (!response.ok) throw new Error('load');
         const binary = await response.arrayBuffer();
         if (worker !== current) return;
+        wasmDownload = undefined;
         wasm = binary;
       }
       if (worker === current) current.postMessage({
         type: 'start', source, stdin, wasm, debug, breakpoints: [...breakpoints],
       });
     } catch {
-      if (worker === current) stop('unavailable');
+      if (worker !== current) return;
+      stop('unavailable');
       report(false);
     }
   }

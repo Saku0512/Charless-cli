@@ -31,6 +31,24 @@ export type VmExports = {
   cell_value: ReadValue<bigint>;
 };
 
+// Older binaries can run the initial sample without supporting inspection.
+// Keep this runtime check exhaustive as the bridge's TypeScript API changes.
+const arities = {
+  _initialize: 0, allocate: 1, release: 1, start: 2, feed: 2, advance: 1,
+  buffer: 0, length: 0, code: 0, opcode: 0, position: 0,
+  instruction_count: 0, instruction_position: 1, instruction_end: 1,
+  instruction_opcode: 1, current_instruction: 0,
+  stack_depth: 0, stack_value: 3, stack_top: 2, variable_count: 0, variable_value: 3,
+  block_index: 1, block_base: 1, block_length: 1, cell_value: 3,
+} satisfies { [K in Exclude<keyof VmExports, 'memory'>]: Parameters<VmExports[K]>['length'] };
+
+export function isVmExports(exports: WebAssembly.Exports): exports is VmExports {
+  return exports.memory instanceof WebAssembly.Memory && Object.entries(arities).every(([name, count]) => {
+    const fn = exports[name];
+    return typeof fn === 'function' && fn.length === count;
+  });
+}
+
 export type VmCommand =
   | { type: 'start'; wasm: ArrayBuffer; source: string; stdin: string; debug: boolean; breakpoints: number[] }
   | { type: 'inspect'; id: number; view: MemoryView }
