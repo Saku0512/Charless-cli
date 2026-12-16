@@ -2,7 +2,7 @@
 
 Charless は、数字だけでプログラムを書くスタック型言語です。コンパイラ `63` は `.63` ファイルから Windows x64 または Linux x86-64 向けの実行ファイルを生成します。
 
-**命令と予約語は3桁、エラーコードは4桁**です。例えば `010` は文字列を出力する命令、`3200` は区切りが足りないことを示すエラーコードです。
+**CLI のサブコマンドは2桁、命令と予約語は3桁、エラーコードは4桁**です。例えば `010` は文字列を出力する命令、`3200` は区切りが足りないことを示すエラーコードです。
 
 **[ブラウザで Charless Playground を開く](https://saku0512.github.io/Charless-cli/)**
 
@@ -16,10 +16,10 @@ Charless は、数字だけでプログラムを書くスタック型言語で�
 
 | OS | インストーラー | CLI |
 | --- | --- | --- |
-| Windows x64 | `Charless-Setup.exe` | `63 run`・コンパイル |
-| Ubuntu 24.04 amd64 | `Charless-linux-amd64.deb` | `63 run`・コンパイル |
-| Ubuntu 24.04 arm64 | `Charless-linux-arm64.deb` | `63 run` |
-| macOS Apple Silicon | `Charless-macos-arm64.pkg` | `63 run` |
+| Windows x64 | `Charless-Setup.exe` | `63 72`・コンパイル |
+| Ubuntu 24.04 amd64 | `Charless-linux-amd64.deb` | `63 72`・コンパイル |
+| Ubuntu 24.04 arm64 | `Charless-linux-arm64.deb` | `63 72` |
+| macOS Apple Silicon | `Charless-macos-arm64.pkg` | `63 72` |
 
 [開発版の入手方法・インストール・削除](docs/install.md#デスクトップ版開発版) · [デスクトップ版のビルド](docs/release.md)
 
@@ -40,7 +40,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ## Hello, World!
 
-次の4行を [001.63](tests/001.63) として保存し、そのフォルダーでコンパイルして実行します。
+次の4行を [001.63](tests/001.63) として保存し、そのフォルダーでターミナルを開きます。
 
 ```text
 0102002723101310831083111244232200
@@ -49,7 +49,7 @@ export PATH="$HOME/.local/bin:$PATH"
 000200
 ```
 
-開発版では `63 run 001.63`（PowerShell は `63.exe run '001.63'`）で直接実行できます。実行ファイルは作成しません。[VM の使い方と Linux ARM64・macOS でのビルド](docs/vm.md)も参照してください。
+開発版では `63 72 001.63`（PowerShell は `63.exe 72 '001.63'`）で直接実行できます。実行ファイルは作成しません。[VM の使い方と Linux ARM64・macOS でのビルド](docs/vm.md)も参照してください。
 
 ### Windows
 

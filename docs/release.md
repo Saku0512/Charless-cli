@@ -46,6 +46,8 @@ CHARLESS_GUI=1 make windows-setup
 
 ## 公開条件
 
+開発中の変更は [リリースノートの下書き](../releases/unreleased.md) に記録し、公開時に対象バージョンのノートに取り込みます。
+
 [Native builds](../.github/workflows/native.yml) は PR と手動実行では公開しません。公開方法は次のいずれかです。
 
 | 種類 | 操作 | 結果 |

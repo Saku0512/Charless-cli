@@ -46,7 +46,7 @@ int run_source(FILE *file) {
 
 int run_command(int argc, char **argv) {
     if (argc < 2) fail(ERR_NO_INPUT);
-    if (strcmp(argv[1], "run")) fail(ERR_RUN_MODE);
+    if (strcmp(argv[1], CHARLESS_RUN_COMMAND)) fail(ERR_RUN_MODE);
     if (argc < 3) fail(ERR_NO_INPUT);
     for (int i = 2; i < argc; ++i)
         if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "-o") || ends_with(argv[i], ".s"))

@@ -8,7 +8,7 @@ cd "$work"
 
 check() {
     printf '%s' "$1" > 'example 1.63'
-    printf '%s\n' "$2" | PATH=/nonexistent TMPDIR=/nonexistent "$vm" run 'example 1.63' >actual
+    printf '%s\n' "$2" | PATH=/nonexistent TMPDIR=/nonexistent "$vm" 72 'example 1.63' >actual
     printf '%b' "$3" >expected
     cmp expected actual
 }
@@ -17,12 +17,27 @@ error() {
     expected=$1
     shift
     status=0
-    "$vm" run "$@" >actual 2>err || status=$?
+    "$vm" 72 "$@" >actual 2>err || status=$?
     test "$status" = 1 && test ! -s actual && test "$(cat err)" = "$expected" || {
         cat actual err
         exit 1
     }
 }
+
+# Both CLI builds require the exact selector even when the basename is 72.
+cp "$root/tests/003.63" 72.63
+cp 72.63 '例 72.63'
+for mode in run 072 0x72 72x; do
+    status=0
+    "$vm" "$mode" 72.63 >actual 2>err || status=$?
+    if [ "$status" -ne 1 ] || [ -s actual ] || ! grep -Eq '^[0-9]{8,}$' err || [ "$(wc -l <err)" -ne 1 ]; then
+        echo "Expected a numeric diagnostic for $mode" >&2
+        exit 1
+    fi
+done
+test "$("$vm" 72 72.63)" = 42
+test "$(PATH=/nonexistent TMPDIR=/nonexistent "$vm" 72 '例 72.63')" = 42
+test ! -e 63.out && test ! -e 72.s && test ! -e '例 72.s' || exit 1
 
 check '' '' ''
 check '01020026510266200210200000200020200' '' 'A\000B\n'
@@ -34,18 +49,18 @@ check '70020099014200' '' ''
 check '500200990120070220099028200 010200265200' '' 'A'
 check '70020099023200900200 x
 010200265200' '' 'A'
-"$vm" run "$root/tests/001.63" </dev/null >actual
+"$vm" 72 "$root/tests/001.63" </dev/null >actual
 printf 'Hello, World!\n' >expected
 cmp expected actual
-test "$("$vm" run "$root/tests/002.63" </dev/null)" = 2
-test "$(printf '265 265\n' | "$vm" run "$root/tests/004.63")" = 1
-test "$("$vm" run "$root/tests/006.63" </dev/null)" = 42
-test "$(printf '39 3\n' | "$vm" run "$root/tests/007.63")" = 42
-test "$(printf '0 10000\n' | "$vm" run "$root/tests/005.63")" = 10000
-test "$("$vm" run "$root/tests/003.63")" = 42
+test "$("$vm" 72 "$root/tests/002.63" </dev/null)" = 2
+test "$(printf '265 265\n' | "$vm" 72 "$root/tests/004.63")" = 1
+test "$("$vm" 72 "$root/tests/006.63" </dev/null)" = 42
+test "$(printf '39 3\n' | "$vm" 72 "$root/tests/007.63")" = 42
+test "$(printf '0 10000\n' | "$vm" 72 "$root/tests/005.63")" = 10000
+test "$("$vm" 72 "$root/tests/003.63")" = 42
 # Grow the stack beyond the former 256-word limit.
 awk 'BEGIN { for (i=0;i<512;i++) printf "5002009901200"; print "020200" }' > deep.63
-test "$("$vm" run deep.63)" = 1
+test "$("$vm" 72 deep.63)" = 1
 error 10010000
 error 10020000 a.63 b.63
 error 10050000 deep.63 -o out

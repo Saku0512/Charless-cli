@@ -109,7 +109,7 @@ static void assemble(void) {
 int wmain(int argc, wchar_t **argv) {
     const wchar_t *input = NULL, *output = NULL;
     BOOL emit = FALSE;
-    int run = argc > 1 && !wcscmp(argv[1], L"run");
+    int run = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_RUN_COMMAND);
     for (int i = 1 + run; i < argc; ++i) {
         if (run && (!wcscmp(argv[i], L"-s") || !wcscmp(argv[i], L"-o")))
             fail(ERR_RUN_MODE);

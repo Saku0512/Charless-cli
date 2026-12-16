@@ -12,7 +12,7 @@ check() {
     printf '%b' "$2" | ./63.out >actual
     printf '%b' "$3" >expected
     cmp expected actual
-    printf '%b' "$2" | "$compiler" run input.63 >vm
+    printf '%b' "$2" | "$compiler" 72 input.63 >vm
     cmp actual vm
 }
 
