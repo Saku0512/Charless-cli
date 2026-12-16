@@ -1,4 +1,6 @@
-const messages = {
+import type { VmDiagnostic } from './vm';
+
+const messages: Record<number, string> = {
   3001: '数字が必要です。余分な文字や空の数値を確認してください。',
   3002: '文字コードの桁数には 1〜9 を指定してください。',
   3003: '命令番号を3桁で指定してください。',
@@ -27,7 +29,7 @@ const messages = {
 
 // VM diagnostics use one-based UTF-8 bytes. CodeMirror uses UTF-16 and
 // represents every line break (including CRLF) with one document unit.
-export function diagnostic(source, { code, opcode, position }) {
+export function diagnostic(source: string, { code, opcode, position }: VmDiagnostic) {
   const numeric = String(code) + String(opcode).padStart(3, '0') + position;
   const message = messages[code] ?? '実行中にエラーが発生しました。';
   if (!position) return { numeric, message };

@@ -44,9 +44,12 @@ int main(void) {
     uint32_t count;
     uint64_t base = vm_block(a, 0, &count);
     assert(base == (1ULL << 32) && count == 3);
+    assert(vm_block_index(a, base) == 0);
+    assert(vm_block_index(a, base + 1) == SIZE_MAX);
     assert(vm_cell(a, base + 1, buffer, sizeof buffer) == 3 && !strcmp(buffer, "66"));
     assert(!vm_cell(a, base + 3, NULL, 0));
     assert(vm_step(a) == VM_RUNNING && !vm_cell(a, base, NULL, 0));
+    assert(vm_block_index(a, base) == SIZE_MAX);
     assert(vm_step(a) == VM_ERROR && vm_step(a) == VM_ERROR);
     Diagnostic d = vm_location(a);
     assert(d.code == ERR_STACK_UNDERFLOW && d.opcode == 20 && d.position == 13);

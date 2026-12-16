@@ -746,3 +746,15 @@ footer span:last-child {
     font-size: 11px;
   }
 }
+
+.shell:not(.expanded) .workspace.inspecting {
+  grid-template-rows: minmax(246px, 1.15fr) minmax(210px, 1fr);
+}
+.expanded .inspector {
+  display: none;
+}
+@media (max-width: 800px) {
+  .shell:not(.expanded) .workspace.inspecting {
+    grid-template-rows: 300px 268px 240px;
+  }
+}

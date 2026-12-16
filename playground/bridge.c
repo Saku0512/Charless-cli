@@ -92,6 +92,29 @@ EXPORT(current_instruction) size_t current_instruction(void) {
     return (size_t)(vm_instruction(machine) - program.items);
 }
 EXPORT(stack_depth) size_t stack_depth(void) { return vm_depth(machine); }
+EXPORT(stack_value) size_t stack_value(size_t offset, char *dest, size_t size) {
+    return vm_stack(machine, offset, dest, size);
+}
+// Tabs opened before the inspector shipped still request /charless.wasm.
 EXPORT(stack_top) size_t stack_top(char *dest, size_t size) {
-    return vm_stack(machine, 0, dest, size);
+    return stack_value(0, dest, size);
+}
+EXPORT(variable_count) size_t variable_count(void) { return MEMORY_SIZE; }
+EXPORT(variable_value) size_t variable_value(size_t id, char *dest, size_t size) {
+    return vm_variable(machine, id, dest, size);
+}
+EXPORT(block_index) size_t block_index(uint64_t base) {
+    return vm_block_index(machine, base);
+}
+EXPORT(block_base) uint64_t block_base(size_t index) {
+    uint32_t count;
+    return vm_block(machine, index, &count);
+}
+EXPORT(block_length) uint32_t block_length(size_t index) {
+    uint32_t count = 0;
+    vm_block(machine, index, &count);
+    return count;
+}
+EXPORT(cell_value) size_t cell_value(uint64_t address, char *dest, size_t size) {
+    return vm_cell(machine, address, dest, size);
 }

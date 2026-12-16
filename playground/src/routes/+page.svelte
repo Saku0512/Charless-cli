@@ -1,4 +1,4 @@
-<script>
+<script lang="ts">
   import { onMount, tick } from 'svelte';
   import { asset } from '$app/paths';
   import {
@@ -33,13 +33,24 @@
     TextCursorInput,
     Trash2,
   } from '@lucide/svelte';
-  import { createEditor, instructionAt, sourceInstructions } from '../lib/editor.js';
-  import { diagnostic } from '../lib/diagnostic.js';
-  import { samples } from '../lib/samples.js';
-  import { openSource, saveSource } from '../lib/files.js';
+  import { type Instruction, createEditor, instructionAt, sourceInstructions } from '../lib/editor';
+  import { diagnostic } from '../lib/diagnostic';
+  import { samples } from '../lib/samples';
+  import { openSource, saveSource } from '../lib/files';
   import { invoke, isTauri } from '@tauri-apps/api/core';
-  import VmWorker from '../lib/vm.worker.js?worker&inline';
+  import MemoryInspector from '../lib/MemoryInspector.svelte';
+  import wasmUrl from '../lib/charless.wasm?url';
+  import VmWorker from '../lib/vm.worker.ts?worker&inline';
+  import type { MemoryPage, MemoryView, StackSummary } from '../lib/memory';
+  import type { VmCommand, VmEvent } from '../lib/vm';
   import './playground.css';
+
+  type DocumentInfo = { name: string; local?: boolean };
+  type SourceFile = DocumentInfo & { source: string; stdin?: string };
+  type VmClient = Pick<Worker, 'terminate' | 'onerror'> & {
+    postMessage(command: VmCommand): void;
+    onmessage: ((event: MessageEvent<VmEvent>) => void) | null;
+  };
 
   let desktop = false,
     busy = false,
@@ -61,41 +72,47 @@
     failed: '実行失敗',
     unavailable: '読み込み失敗',
   };
-  const problems = {
+  type Status = keyof typeof labels;
+  const problems: Partial<Record<Status, string>> = {
     limit: '出力が 1 MiB に達したため停止しました。',
     unavailable: 'VM を読み込めません。接続を確認して再実行してください。',
     failed: 'VM が停止しました。メモリ使用量や入力内容を確認してください。',
   };
-  let file = samples[0],
-    source = file.source,
-    stdin = '',
-    output = '';
-  let status = 'ready',
-    elapsed = 0,
-    fault,
-    worker,
-    editor,
-    editorHost;
-  let debugging = false,
-    instructions = [],
-    breakpoints = new Set(),
-    currentInstruction,
-    stack;
-  let chooser,
-    upload,
-    inputReply,
-    stepButton,
-    consoleView,
-    reply = '',
-    copied,
-    toast = '';
+  let file: DocumentInfo = samples[0];
+  let source = samples[0].source;
+  let stdin = '';
+  let output = '';
+  let status: Status = 'ready';
+  let elapsed = 0;
+  let fault: ReturnType<typeof diagnostic> | null = null;
+  let worker: VmClient | null = null;
+  let wasm: ArrayBuffer | null | undefined;
+  let wasmDownload: AbortController | undefined;
+  let editor: ReturnType<typeof createEditor>;
+  let editorHost: HTMLDivElement;
+  let debugging = false;
+  let instructions: Instruction[] = [];
+  let breakpoints = new Set<number>();
+  let currentInstruction: Instruction | null = null;
+  let memory: MemoryPage | undefined;
+  let inspectionId = 0;
+  let inspecting = false;
+  let stack: StackSummary | null = null;
+  let chooser: HTMLDetailsElement;
+  let upload: HTMLInputElement;
+  let inputReply: HTMLInputElement;
+  let stepButton: HTMLButtonElement;
+  let consoleView: HTMLDivElement;
+  let reply = '';
+  let copied = '';
+  let toast = '';
   let line = 1,
     column = 1,
     cursorOffset = 0,
-    timer,
     apple = false,
     dark = false,
     expanded = false;
+  let timer: ReturnType<typeof setTimeout>;
   let saved = source;
   $: modified = source !== saved;
   $: executing = ['starting', 'running', 'waiting'].includes(status);
@@ -105,9 +122,23 @@
   $: bytes = new TextEncoder().encode(source).length;
   $: shortcut = apple ? '⌘' : 'Ctrl';
 
-  function stop(next = 'stopped') {
+  function inspect(view: MemoryView) {
+    if (!worker || status === 'running') return;
+    inspecting = true;
+    worker.postMessage({ type: 'inspect', id: ++inspectionId, view });
+  }
+
+  function stop(next: Status = 'stopped') {
+    // Retry both HTTP failures and rejected modules without the HTTP cache.
+    // VM execution errors leave a working binary available for the next run.
+    if (next === 'unavailable') wasm = null;
+    // The download runs on the main thread and outlives worker.terminate().
+    wasmDownload?.abort();
+    wasmDownload = undefined;
     worker?.terminate();
     worker = null;
+    memory = undefined;
+    inspecting = false;
     status = next;
   }
 
@@ -124,7 +155,7 @@
     currentInstruction = stack = null;
     if (edited) breakpoints = new Set();
     else if (editor) {
-      editor.highlight(null);
+      editor.highlight();
       editor.instructions([]);
       editor.breakpoints([], []);
       editor.execution(null);
@@ -158,11 +189,11 @@
   async function safeToReplace() {
     if (!modified) return true;
     return desktop
-      ? await invoke('discard_changes')
+      ? await invoke<boolean>('discard_changes')
       : confirm('保存していない編集内容を破棄しますか？');
   }
 
-  function loadFile(next) {
+  function loadFile(next: SourceFile) {
     chooser.open = false;
     reset();
     breakpoints = new Set();
@@ -172,14 +203,14 @@
     mountEditor();
   }
 
-  async function replace(next) {
+  async function replace(next?: SourceFile) {
     if (busy) return;
     busy = true;
     try {
       if (!(await safeToReplace())) return;
       if (next) loadFile(next);
       else {
-        const picked = await invoke('open_document');
+        const picked = await invoke<[string, string] | null>('open_document');
         if (picked) loadFile({ name: picked[0], source: picked[1], local: true });
       }
     } catch (err) {
@@ -193,7 +224,7 @@
     return replace({ name: 'untitled.63', source: '' });
   }
 
-  function notify(message) {
+  function notify(message: string) {
     clearTimeout(timer);
     toast = message;
     timer = setTimeout(() => {
@@ -203,13 +234,13 @@
   }
 
   async function open() {
-    const picked = upload.files[0];
+    const picked = upload.files?.[0];
     upload.value = '';
     if (!picked) return;
     try {
       await replace(await openSource(picked));
     } catch (err) {
-      notify(err.message);
+      notify(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -219,9 +250,12 @@
       busy = true;
       try {
         const snapshot = source;
-        const options = { source: snapshot, saveAs: saveAs || !file.local };
-        if (samples.includes(file)) options.sampleName = file.name;
-        const name = await invoke('save_document', options);
+        const options = {
+          source: snapshot,
+          saveAs: saveAs || !file.local,
+          ...(samples.some((sample) => sample === file) ? { sampleName: file.name } : {}),
+        };
+        const name = await invoke<string | null>('save_document', options);
         if (name) {
           file = { name, local: true };
           saved = snapshot;
@@ -239,7 +273,7 @@
     notify(file.name + ' をダウンロードしました');
   }
 
-  async function copy(text, target) {
+  async function copy(text: string, target: 'source' | 'output') {
     try {
       await navigator.clipboard.writeText(text);
       copied = target;
@@ -254,11 +288,11 @@
     reset();
     debugging = debug;
     status = debug ? 'starting' : 'running';
-    const current = new VmWorker();
+    const current: VmClient = new VmWorker();
     worker = current;
     const first = initialRun;
     initialRun = false;
-    function report(ok) {
+    function report(ok: boolean) {
       if (desktop && first) invoke('sample_finished', { ok });
     }
     current.onerror = () => {
@@ -267,8 +301,22 @@
     };
     current.onmessage = async ({ data }) => {
       if (worker !== current) return;
-      output += data.text ?? '';
-      elapsed += data.time ?? 0;
+      if (data.type === 'memory') {
+        // All actions run in order, but only render the latest requested view.
+        if (data.id !== inspectionId) return;
+        inspecting = false;
+        memory = data.memory;
+        return;
+      }
+      if (data.type === 'unavailable' || data.type === 'failed') {
+        stop(data.type);
+        currentInstruction = stack = null;
+        editor.execution(null);
+        report(false);
+        return;
+      }
+      output += data.text;
+      elapsed += data.time;
       status = data.type;
       if (data.instructions) {
         instructions = sourceInstructions(source, data.instructions);
@@ -276,8 +324,9 @@
         editor.breakpoints(instructions, breakpoints);
       }
       if (debug && data.type !== 'running') {
-        currentInstruction = instructions[data.current];
-        stack = data.stack;
+        currentInstruction = data.current === undefined ? null : instructions[data.current];
+        stack = data.stack ?? null;
+        memory = data.memory;
         editor.execution(currentInstruction);
       }
       if (status === 'error') {
@@ -285,7 +334,9 @@
         editor.highlight(fault.offset);
       }
       if (!['running', 'waiting', 'paused', 'breakpoint'].includes(status)) {
-        stop(status);
+        // Keep the final VM readable after HALT or a runtime error. Reset,
+        // editing, a new run and unmount still terminate the worker.
+        if (!data.memory) stop(status);
         report(status === 'done' && output === 'Hello, World!\n');
       }
       await tick();
@@ -293,14 +344,26 @@
       if (consoleView) consoleView.scrollTop = consoleView.scrollHeight;
     };
     try {
-      const response = await fetch(asset('charless.wasm'));
-      if (!response.ok) throw new Error('load');
-      const wasm = await response.arrayBuffer();
+      // Keep this tab's matching binary even if a deployment replaces the site.
+      // Each worker receives a copy and creates its own VM.
+      if (!wasm) {
+        wasmDownload = new AbortController();
+        const response = await fetch(wasmUrl, {
+          signal: wasmDownload.signal,
+          cache: wasm === null ? 'reload' : 'default',
+        });
+        if (!response.ok) throw new Error('load');
+        const binary = await response.arrayBuffer();
+        if (worker !== current) return;
+        wasmDownload = undefined;
+        wasm = binary;
+      }
       if (worker === current) current.postMessage({
         type: 'start', source, stdin, wasm, debug, breakpoints: [...breakpoints],
-      }, [wasm]);
+      });
     } catch {
-      if (worker === current) stop('unavailable');
+      if (worker !== current) return;
+      stop('unavailable');
       report(false);
     }
   }
@@ -315,7 +378,7 @@
     stepButton?.focus();
   }
 
-  function debugCommand(type) {
+  function debugCommand(type: 'step' | 'continue' | 'pause') {
     if (type === 'pause') {
       if (status === 'running') worker?.postMessage({ type });
     } else if (paused) {
@@ -326,7 +389,7 @@
     }
   }
 
-  function toggleBreakpoint(index) {
+  function toggleBreakpoint(index: number) {
     if (!debugging || !instructions[index] || instructions[index].from === instructions[index].to) return;
     const next = new Set(breakpoints);
     if (next.has(index)) next.delete(index);
@@ -337,14 +400,16 @@
   }
 
   function resume() {
-    if (!reply.trim() || status !== 'waiting') return;
+    if (!worker || !reply.trim() || status !== 'waiting') return;
     stdin += (stdin && !/\s$/.test(stdin) ? '\n' : '') + reply;
+    currentInstruction = stack = null;
+    editor.execution(null);
     worker.postMessage({ type: 'input', stdin: reply });
     status = 'running';
     reply = '';
   }
 
-  function key(event) {
+  function key(event: KeyboardEvent) {
     if (
       desktop &&
       (event.key === 'F5' || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'r'))
@@ -363,6 +428,11 @@
     if (event.key === 'Enter') {
       event.preventDefault();
       event.stopPropagation();
+      // This capture handler runs before the page field's keydown. Commit
+      // its change now so the worker receives inspect before continue/input.
+      if (event.target instanceof HTMLInputElement && event.target.type === 'number') {
+        event.target.blur();
+      }
       if (status === 'waiting') resume();
       else if (paused) debugCommand('continue');
       else if (!active) run();
@@ -415,7 +485,7 @@
 <svelte:window
   on:keydown|capture={key}
   on:click={(e) => {
-    if (!chooser.contains(e.target)) chooser.open = false;
+    if (e.target instanceof Node && !chooser.contains(e.target)) chooser.open = false;
   }}
   on:beforeunload={(event) => {
     if (modified && !desktop) {
@@ -552,7 +622,7 @@
       </div>
     {/if}
 
-    <div class="workspace">
+    <div class="workspace" class:inspecting={!!memory}>
       <section class="editor panel" aria-label="エディタ">
         <div class="bar">
           <h2>
@@ -592,22 +662,33 @@
         </div>
       </section>
 
-      <section class="input panel">
-        <div class="bar">
-          <h2><TextCursorInput size={18} />標準入力 <small>stdin</small></h2>
-          <div class="tools">
-            <button title="入力をクリア" disabled={active || !stdin} on:click={() => (stdin = '')}>
-              <Trash2 size={17} />
-            </button>
+      {#if memory}
+        <MemoryInspector
+          {memory}
+          bind:stdin
+          {active}
+          running={status === 'running'}
+          {inspect}
+          pending={inspecting}
+        />
+      {:else}
+        <section class="input panel">
+          <div class="bar">
+            <h2><TextCursorInput size={18} />標準入力 <small>stdin</small></h2>
+            <div class="tools">
+              <button title="入力をクリア" disabled={active || !stdin} on:click={() => (stdin = '')}>
+                <Trash2 size={17} />
+              </button>
+            </div>
           </div>
-        </div>
-        <textarea
-          bind:value={stdin}
-          readonly={active}
-          aria-label="標準入力"
-          spellcheck="false"
-          placeholder="入力値をスペースまたは改行で区切って入力"></textarea>
-      </section>
+          <textarea
+            bind:value={stdin}
+            readonly={active}
+            aria-label="標準入力"
+            spellcheck="false"
+            placeholder="入力値をスペースまたは改行で区切って入力"></textarea>
+        </section>
+      {/if}
 
       <section class="output panel">
         <div class="bar">
@@ -620,7 +701,7 @@
             >
               {#if copied === 'output'}<Check size={16} />{:else}<Copy size={16} />{/if}
             </button>
-            <button title="出力をクリア" disabled={active || status === 'ready'} on:click={reset}>
+            <button title="出力をクリア" disabled={active || status === 'ready'} on:click={() => reset()}>
               <Trash2 size={17} />
             </button>
           </div>
@@ -632,7 +713,7 @@
               <strong><CircleAlert size={16} />{fault.numeric}</strong>
               {fault.message}
               {#if fault.position}
-                <button on:click={() => editor.jump(fault.offset)}>
+                <button on:click={() => fault?.offset != null && editor.jump(fault.offset)}>
                   {fault.line} 行 {fault.column} 列目（{fault.position} バイト目）<ArrowUpRight
                     size={14}
                   />
