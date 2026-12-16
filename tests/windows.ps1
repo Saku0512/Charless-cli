@@ -54,7 +54,7 @@ try {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (@($userPath.Split(';') | Where-Object { $_ -eq $dir }).Count -ne 1) { throw 'PATH' }
     # Resolve before the user PATH can shadow Python with the WindowsApps alias.
-    $python = (Get-Command 'python.exe' -CommandType Application).Source
+    $python = (Get-Command 'python.exe' -CommandType Application | Select-Object -First 1).Source
     $env:Path = "$userPath;$env:Path"
     $cc = (Get-Command '63.exe' -CommandType Application).Source
     if ($cc -ne "$dir\63.exe") { throw 'Incorrect compiler path' }
