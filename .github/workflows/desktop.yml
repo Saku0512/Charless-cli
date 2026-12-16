@@ -97,10 +97,12 @@ jobs:
           bash desktop/linux.sh "$VERSION"
           (cd dist && sha256sum -c *.deb.sha256)
           sudo apt-get install -y ./dist/*.deb
-          test "$(/usr/bin/63 72 tests/003.63)" = 42
+          output=$(/usr/bin/63 72 tests/003.63)
+          test "$output" = 42
           if [ "$(uname -m)" = x86_64 ]; then
             /usr/bin/63 tests/003.63
-            test "$(./63.out)" = 42
+            output=$(./63.out)
+            test "$output" = 42
           fi
           WEBKIT_DISABLE_COMPOSITING_MODE=1 timeout 90 xvfb-run -a /usr/bin/charless --smoke-test
           sudo apt-get remove -y charless
@@ -112,7 +114,8 @@ jobs:
           (cd dist && shasum -a 256 -c *.pkg.sha256)
           sudo installer -pkg dist/Charless-macos-arm64.pkg -target /
           codesign --verify --deep --strict /Applications/Charless.app
-          test "$(/usr/local/bin/63 72 tests/003.63)" = 42
+          output=$(/usr/local/bin/63 72 tests/003.63)
+          test "$output" = 42
           python3 -c 'import subprocess; subprocess.run(["/Applications/Charless.app/Contents/MacOS/Charless", "--smoke-test"], timeout=90, check=True)'
       - uses: actions/upload-artifact@v4
         with:

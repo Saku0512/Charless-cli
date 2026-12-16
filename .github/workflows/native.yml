@@ -93,8 +93,10 @@ jobs:
           cp tests/006.63 "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
           "$CHARLESS_PREFIX/bin/63" 006.63
-          test "$(./63.out)" = 42
-          test "$("$CHARLESS_PREFIX/bin/63" 72 006.63)" = 42
+          output=$(./63.out)
+          test "$output" = 42
+          output=$("$CHARLESS_PREFIX/bin/63" 72 006.63)
+          test "$output" = 42
       - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 fasm nsis libc6-i386
       - name: Build Windows installer with NSIS
         env:
