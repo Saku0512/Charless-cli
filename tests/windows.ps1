@@ -56,6 +56,8 @@ try {
     $env:Path = "$userPath;$env:Path"
     $cc = (Get-Command '63.exe' -CommandType Application).Source
     if ($cc -ne "$dir\63.exe") { throw 'Incorrect compiler path' }
+    python "$PSScriptRoot\test_format.py" $cc
+    if ($LASTEXITCODE) { throw 'Formatter tests failed' }
     $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Charless.lnk'
     if (!(Test-Path $shortcut)) { throw 'Start menu shortcut missing' }
     $gui = Start-Process "$dir\Charless.exe" -ArgumentList '--smoke-test' -PassThru

@@ -16,10 +16,10 @@ Charless は、数字だけでプログラムを書くスタック型言語で�
 
 | OS | インストーラー | CLI |
 | --- | --- | --- |
-| Windows x64 | `Charless-Setup.exe` | `63 72`・コンパイル |
-| Ubuntu 24.04 amd64 | `Charless-linux-amd64.deb` | `63 72`・コンパイル |
-| Ubuntu 24.04 arm64 | `Charless-linux-arm64.deb` | `63 72` |
-| macOS Apple Silicon | `Charless-macos-arm64.pkg` | `63 72` |
+| Windows x64 | `Charless-Setup.exe` | `63 66`・`63 72`・コンパイル |
+| Ubuntu 24.04 amd64 | `Charless-linux-amd64.deb` | `63 66`・`63 72`・コンパイル |
+| Ubuntu 24.04 arm64 | `Charless-linux-arm64.deb` | `63 66`・`63 72` |
+| macOS Apple Silicon | `Charless-macos-arm64.pkg` | `63 66`・`63 72` |
 
 [開発版の入手方法・インストール・削除](docs/install.md#デスクトップ版開発版) · [デスクトップ版のビルド](docs/release.md)
 
@@ -50,6 +50,8 @@ export PATH="$HOME/.local/bin:$PATH"
 ```
 
 開発版では `63 72 001.63`（PowerShell は `63.exe 72 '001.63'`）で直接実行できます。実行ファイルは作成しません。[VM の使い方と Linux ARM64・macOS でのビルド](docs/vm.md)も参照してください。
+
+連結されたプログラムは `63 66 001.63` で[1命令ずつ整形](docs/usage.md#命令ごとに整形する開発版)できます。ジャンプ先を再計算して標準出力に表示し、元ファイルは変更しません。
 
 ### Windows
 

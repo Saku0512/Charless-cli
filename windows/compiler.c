@@ -109,9 +109,10 @@ static void assemble(void) {
 int wmain(int argc, wchar_t **argv) {
     const wchar_t *input = NULL, *output = NULL;
     BOOL emit = FALSE;
-    int run = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_RUN_COMMAND);
-    for (int i = 1 + run; i < argc; ++i) {
-        if (run && (!wcscmp(argv[i], L"-s") || !wcscmp(argv[i], L"-o")))
+    int format = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_FORMAT_COMMAND);
+    int source_only = format || (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_RUN_COMMAND));
+    for (int i = 1 + source_only; i < argc; ++i) {
+        if (source_only && (!wcscmp(argv[i], L"-s") || !wcscmp(argv[i], L"-o")))
             fail(ERR_RUN_MODE);
         if (!wcscmp(argv[i], L"-s")) emit = TRUE;
         else if (!wcscmp(argv[i], L"-o")) {
@@ -130,9 +131,10 @@ int wmain(int argc, wchar_t **argv) {
     const wchar_t *ext = wcsrchr(++base, L'.');
     BOOL is_asm = ext && !_wcsicmp(ext, L".s");
     if (!is_asm && (!ext || wcscmp(ext, L".63"))) fail(ERR_EXTENSION);
-    if (run) {
+    if (source_only) {
         if (is_asm) fail(ERR_RUN_MODE);
-        return run_source(_wfopen(src, L"rb"));
+        FILE *file = _wfopen(src, L"rb");
+        return format ? format_source(file) : run_source(file);
     }
     if (is_asm && emit) fail(ERR_ASM_MODE);
     if (!output && emit) {

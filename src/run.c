@@ -44,20 +44,22 @@ int run_source(FILE *file) {
     return 0;
 }
 
-int run_command(int argc, char **argv) {
+int source_command(int argc, char **argv) {
     if (argc < 2) fail(ERR_NO_INPUT);
-    if (strcmp(argv[1], CHARLESS_RUN_COMMAND)) fail(ERR_RUN_MODE);
+    int format = !strcmp(argv[1], CHARLESS_FORMAT_COMMAND);
+    if (!format && strcmp(argv[1], CHARLESS_RUN_COMMAND)) fail(ERR_RUN_MODE);
     if (argc < 3) fail(ERR_NO_INPUT);
     for (int i = 2; i < argc; ++i)
         if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "-o") || ends_with(argv[i], ".s"))
             fail(ERR_RUN_MODE);
     if (argc > 3) fail(ERR_MULTIPLE_INPUTS);
     if (!ends_with(argv[2], ".63")) fail(ERR_EXTENSION);
-    return run_source(fopen(argv[2], "rb"));
+    FILE *file = fopen(argv[2], "rb");
+    return format ? format_source(file) : run_source(file);
 }
 
 #ifdef CHARLESS_VM_ONLY
 int main(int argc, char **argv) {
-    return run_command(argc, argv);
+    return source_command(argc, argv);
 }
 #endif

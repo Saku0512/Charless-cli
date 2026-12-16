@@ -29,20 +29,29 @@ static int separator(Parser *p) {
     return take(p, "200") || error_at(p, ERR_SEPARATOR, position(p));
 }
 
+size_t comment_length(const char *source) {
+    if (!strncmp(source, "900200", 6)) {
+        const char *end = source + 6;
+        while (*end && *end != '\n') ++end;
+        return (size_t)(end - source);
+    }
+    if (!strncmp(source, "901200", 6)) {
+        const char *end = strstr(source + 6, "901200");
+        return end ? (size_t)(end + 6 - source) : SIZE_MAX;
+    }
+    return 0;
+}
+
 static int skip_comments(Parser *p) {
     for (;;) {
         while (isspace((unsigned char)*p->cursor)) ++p->cursor;
-        if (!strncmp(p->cursor, "900200", 6)) {
-            p->cursor += 6;
-            while (*p->cursor && *p->cursor != '\n') ++p->cursor;
-        } else if (!strncmp(p->cursor, "901200", 6)) {
-            char *end = strstr(p->cursor + 6, "901200");
-            if (!end) {
-                p->current->opcode = 901;
-                return error_at(p, ERR_UNCLOSED_COMMENT, position(p));
-            }
-            p->cursor = end + 6;
-        } else return 1;
+        size_t length = comment_length(p->cursor);
+        if (!length) return 1;
+        if (length == SIZE_MAX) {
+            p->current->opcode = 901;
+            return error_at(p, ERR_UNCLOSED_COMMENT, position(p));
+        }
+        p->cursor += length;
     }
 }
 

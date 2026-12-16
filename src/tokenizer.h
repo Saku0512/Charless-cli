@@ -25,6 +25,9 @@ typedef struct {
     char *storage;
 } Program;
 
+// Bytes of a comment at source (excluding LF), zero if absent, SIZE_MAX if unclosed.
+size_t comment_length(const char *source);
+
 // The program owns all operands. On failure no partial program survives.
 Diagnostic parse_program(Program *program, const char *source);
 void free_program(Program *program);

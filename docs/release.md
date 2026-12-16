@@ -27,10 +27,10 @@ Windows では Git Bash で実行します。起動ファイルは `playground/s
 Ubuntu x86-64 で、初回のみ次のツールをインストールします。
 
 ```sh
-sudo apt-get install make gcc binutils gcc-mingw-w64-x86-64 fasm libc6-i386 nsis curl unzip
+sudo apt-get install python3 make gcc binutils gcc-mingw-w64-x86-64 fasm libc6-i386 nsis curl unzip
 ```
 
-リポジトリ直下で実行します。`make test` は Linux 版をビルドしてテストします。
+リポジトリ直下で実行します。`make test` は Linux 版をビルドしてテストします。整形のテストは Python 3 の標準ライブラリを使います。Windows のインストールテストでは `python`、Linux・macOS では `python3` を使います。
 
 ```sh
 make test

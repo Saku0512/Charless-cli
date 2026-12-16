@@ -1,0 +1,156 @@
+"""Byte-level CLI checks shared by the native and VM-only builds."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SAMPLES = Path(__file__).resolve().parent
+CLI = SAMPLES.parent / "63"
+EOL = os.linesep.encode()
+
+
+class Formatter(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name)
+        self.source = self.cwd / "例 66.63"
+
+    def invoke(self, *args, data=b"", error=b""):
+        # Use pipes even on Windows: text redirection can change jump offsets.
+        process = subprocess.run(
+            [str(CLI), *args], cwd=self.cwd, input=data, capture_output=True,
+            env=dict(os.environ, PATH=str(self.cwd)), timeout=10,
+        )
+        self.assertEqual(process.stderr, error + EOL if error else b"")
+        self.assertEqual(process.returncode, 1 if error else 0)
+        if error:
+            self.assertEqual(process.stdout, b"")
+        return process.stdout
+
+    def check(self, raw, expected=None, stdin=None):
+        self.source.write_bytes(raw)
+        out = self.invoke("66", self.source.name)
+        self.assertEqual(self.source.read_bytes(), raw)
+        if expected is not None:
+            self.assertEqual(out, expected)
+        formatted = self.cwd / "66.63"
+        formatted.write_bytes(out)
+        self.assertEqual(self.invoke("66", formatted.name), out)
+        if stdin is not None:
+            before = self.invoke("72", self.source.name, data=stdin)
+            self.assertEqual(self.invoke("72", formatted.name, data=stdin), before)
+        self.assertEqual(set(self.cwd.iterdir()), {self.source, formatted})
+        return out
+
+    def test_samples(self):
+        for i, stdin in enumerate([b"", b"", b"", b"265 265\n", b"39 3\n", b"", b"39 3\n"], 1):
+            with self.subTest(sample=i):
+                raw = (SAMPLES / f"{i:03}.63").read_bytes()
+                out = self.check(raw, stdin=stdin)
+                if i == 5:
+                    lines = out.splitlines(keepends=True)
+                    self.assertEqual(len(lines), 18)
+                    self.assertEqual(lines[5], b"7012009900188200\n")
+                    self.assertEqual(lines[14], b"7002009900042200\n")
+                    self.assertEqual(out[188:], b"".join(lines[15:]))
+                    self.assertEqual(out[42:], b"".join(lines[4:]))
+
+    def test_verbatim(self):
+        self.check(b"", b"")
+        self.check(b" \r\n\t", b"")
+        # Encoded NUL, leading zeros, a very long integer and both HALT spellings.
+        tokens = [b"01020010265200", b"500200990" + b"0" * 5000 + b"4200",
+                  b"5102009900001200", b"000", b"000200"]
+        self.check(b"".join(tokens), b"\n".join(tokens) + b"\n", stdin=b"")
+
+    def test_comments(self):
+        block = "901200 あ\r\n900200 x 901200".encode()
+        line = b"900200   901200  \r\n"
+        self.check(b"\t210200" + block + b"  " + line + b"000900200 end",
+                   b"210200\n" + block + b"\n" + line + b"000\n900200 end\n", stdin=b"")
+        self.check(b"  900200 text", b"900200 text\n")
+
+    def test_targets(self):
+        # Same jump opcode, distinct destinations: an explicit HALT vs EOF.
+        for target in (b"000", b""):
+            self.check(b"70020099014200" + target, b"70020099015200\n" +
+                       (b"000\n" if target else b""), stdin=b"")
+        self.check(b"70020099022200900200 x",
+                   b"70020099024200\n900200 x\n", stdin=b"")
+        self.check(b" \t7002009902200", b"7002009900200\n")  # loop, never execute
+        self.check(b"500200990120070220099033200210200",
+                   b"5002009901200\n70220099036200\n210200\n", stdin=b"")
+        # UTF-8 bytes and CRLF in a comment count towards the address.
+        comment = "900200 例\r\n".encode()
+        self.check(b"70020099026200" + comment + b"000",
+                   b"70020099027200\n" + comment + b"000\n", stdin=b"")
+        self.check(b"700200990" + b"0" * 63 + b"200", b"700200990" + b"0" * 63 + b"200\n")
+
+    def test_width_growth(self):
+        # 92 -> 106 after inserting LF -> 107 after widening the address.
+        self.check(b"70020099092200" + b"210200" * 13,
+                   b"700200990107200\n" + b"210200\n" * 13, stdin=b"")
+        # Shrinking the address must not remove leading zeroes or change the layout again.
+        self.check(b" " * 100 + b"700200990100200", b"700200990000200\n")
+
+    def test_cascading_growth(self):
+        # First pass puts HALT at 99 and EOF at 103. Widening the second jump
+        # pushes HALT to 100, forcing a second expansion of the layout.
+        block = b"901200" + b"x" * 56 + b"901200"
+        self.check(b"7002009909620070120099099200" + block + b"000",
+                   b"700200990101200\n701200990105200\n" + block + b"\n000\n", stdin=b"")
+
+    def test_collision(self):
+        # The valid original EOF is 198. The two added LFs would make it 200.
+        raw = b"700200990198200" + b"901200" + b"x" * 171 + b"901200"
+        self.assertEqual(len(raw), 198)
+        self.source.write_bytes(raw)
+        self.invoke("72", self.source.name)
+        self.invoke("66", self.source.name, error=b"47017001")
+        self.assertEqual(self.source.read_bytes(), raw)
+
+        # A later jump would have 1200 inside its address. No valid prefix
+        # may reach stdout, and the diagnostic must point to the original byte.
+        raw = b"2102007002009901197200901200" + b"x" * 1163 + b"901200"
+        self.assertEqual(len(raw), 1197)
+        self.source.write_bytes(raw)
+        self.invoke("72", self.source.name)
+        self.invoke("66", self.source.name, error=b"47017007")
+
+    def test_invalid(self):
+        for raw, code in [(b"0002005009901200", b"320050010"),
+                          (b"7002009901200", b"47007001"),
+                          (b"210200901200", b"39019017"),
+                          (b"000\0", b"30010004")]:
+            with self.subTest(raw=raw):
+                self.source.write_bytes(raw)
+                self.invoke("66", self.source.name, error=code)
+                self.assertEqual(self.source.read_bytes(), raw)
+
+    def test_arguments(self):
+        self.source.write_bytes(b"000")
+        name = self.source.name
+        for mode in ("fmt", "066", "66x", "0x66"):
+            result = subprocess.run([str(CLI), mode, name], cwd=self.cwd, input=b"",
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, b"")
+            self.assertRegex(result.stderr, rb"\A[0-9]{8,}\r?\n\Z")
+        self.invoke("66", error=b"10010000")
+        self.invoke("66", name, name, error=b"10020000")
+        self.invoke("66", name, "-o", "out", error=b"10050000")
+        self.invoke("66", "-s", name, error=b"10050000")
+        self.invoke("66", "file.s", error=b"10050000")
+        self.invoke("66", "file.txt", error=b"10630000")
+        self.invoke("66", "missing.63", error=b"20010000")
+        self.assertEqual(list(self.cwd.iterdir()), [self.source])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        CLI = Path(sys.argv.pop(1)).resolve()
+    unittest.main()
