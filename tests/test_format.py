@@ -339,6 +339,22 @@ class Formatter(unittest.TestCase):
                 return
         self.skipTest("filesystem lacks POSIX ACL support")
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS inherited ACLs")
+    def test_changed_parent_acl(self):
+        self.source.write_bytes(b"210200000")
+        self.source.chmod(0o600)
+        original = self.source.stat()
+        # Only files created after this change inherit the new read permission.
+        subprocess.run(["/bin/chmod", "+a", "everyone allow read,file_inherit", self.cwd],
+                       check=True, timeout=10)
+        try:
+            self.invoke("66", "77", self.source.name, error=b"20070000")
+            self.assertEqual(self.source.stat().st_ino, original.st_ino)
+            self.assertEqual(self.source.read_bytes(), b"210200000")
+            self.assertEqual(list(self.cwd.iterdir()), [self.source])
+        finally:
+            subprocess.run(["/bin/chmod", "-N", self.cwd], check=True, timeout=10)
+
     @unittest.skipUnless(sys.platform == "linux", "Linux directory permissions")
     def test_searchable_parent(self):
         self.source.write_bytes(b"210200000")

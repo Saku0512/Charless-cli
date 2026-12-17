@@ -19,6 +19,7 @@
 #include <sys/xattr.h>
 #elif defined(__APPLE__)
 #include <copyfile.h>
+#include <sys/acl.h>
 #endif
 
 static int safe_target(const struct stat *st) {
@@ -95,13 +96,45 @@ static int copy_metadata(int source, int dest) {
     return ok;
 }
 #elif defined(__APPLE__)
+// Darwin merges inherited entries from the destination with explicit entries
+// from the source. Compare the ordered binary ACLs, including inheritance flags.
+static int same_acl(int source, int dest) {
+    errno = 0;
+    acl_t a = acl_get_fd(source);
+    if (!a && errno != ENOENT) return 0;
+    errno = 0;
+    acl_t b = acl_get_fd(dest);
+    int match = !a && !b && errno == ENOENT;
+    if (a && b) {
+        ssize_t size = acl_size(a);
+        if (size > 0 && size == acl_size(b)) {
+            void *left = malloc((size_t)size);
+            void *right = malloc((size_t)size);
+            match = left && right && acl_copy_ext(left, a, size) == size &&
+                    acl_copy_ext(right, b, size) == size && !memcmp(left, right, (size_t)size);
+            free(left);
+            free(right);
+        }
+    }
+    if (a) acl_free(a);
+    if (b) acl_free(b);
+    return match;
+}
+
 static int copy_metadata(int source, int dest) {
-    return fcopyfile(source, dest, NULL, COPYFILE_ACL | COPYFILE_XATTR) == 0;
+    return fcopyfile(source, dest, NULL, COPYFILE_XATTR) == 0;
 }
 #endif
 
 static int stage(int source, int fd, const char *output,
                  const struct stat *original, struct stat *saved) {
+#ifdef __APPLE__
+    // Refuse unexpected inherited access before writing any source bytes.
+    if (fcopyfile(source, fd, NULL, COPYFILE_ACL) || !same_acl(source, fd)) {
+        close(fd);
+        return ERR_UNSAFE_REPLACE;
+    }
+#endif
     FILE *stream = fdopen(fd, "wb");
     if (!stream) {
         close(fd);
@@ -121,6 +154,9 @@ static int stage(int source, int fd, const char *output,
         error = ERR_WRITE;
     else if ((saved->st_mode & 07777) != (original->st_mode & 07777))
         error = ERR_UNSAFE_REPLACE;
+#ifdef __APPLE__
+    if (!error && !same_acl(source, fd)) error = ERR_UNSAFE_REPLACE;
+#endif
     if (fclose(stream) && !error) error = ERR_WRITE;
     return error;
 }
