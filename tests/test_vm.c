@@ -1,5 +1,5 @@
 #include "../src/vm.h"
-#include <assert.h>
+#include "test_assert.h"
 #include <string.h>
 
 static const char *input;

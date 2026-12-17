@@ -1,6 +1,6 @@
 // Exercise allocation failures without exhausting the host's memory.
 #include "../runtime/integer.c"
-#include <assert.h>
+#include "test_assert.h"
 
 static int live, fail_on;
 

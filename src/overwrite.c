@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/xattr.h>
 #elif defined(__APPLE__)
 #include <copyfile.h>
@@ -56,6 +58,24 @@ static int same_target(int dir, const char *name, const struct stat *original,
 
 #ifdef __linux__
 #define ACCESS_ACL "system.posix_acl_access"
+
+// Only transfer user settings. Keep the new inode's own filesystem flags.
+static int copy_inode_flags(int source, int dest) {
+    const int mask = FS_NODUMP_FL | FS_NOATIME_FL | FS_SYNC_FL;
+    int original, current;
+    if (ioctl(source, FS_IOC_GETFLAGS, &original) < 0) {
+        if (errno != ENOTTY && errno != EOPNOTSUPP) return 0;
+        // Some filesystems implement neither ioctl. Never ignore a mismatch.
+        return ioctl(dest, FS_IOC_GETFLAGS, &current) < 0 &&
+               (errno == ENOTTY || errno == EOPNOTSUPP);
+    }
+    if (ioctl(dest, FS_IOC_GETFLAGS, &current) < 0) return 0;
+    int wanted = (current & ~mask) | (original & mask);
+    if (wanted == current) return 1;
+    if (ioctl(dest, FS_IOC_SETFLAGS, &wanted) < 0 ||
+        ioctl(dest, FS_IOC_GETFLAGS, &current) < 0) return 0;
+    return (current & mask) == (original & mask);
+}
 
 static int copy_attribute(int source, int dest, const char *name) {
     ssize_t size = fgetxattr(source, name, NULL, 0);
@@ -128,7 +148,12 @@ static int copy_metadata(int source, int dest) {
 
 static int stage(int source, int fd, const char *output,
                  const struct stat *original, struct stat *saved) {
-#ifdef __APPLE__
+#ifdef __linux__
+    if (!copy_inode_flags(source, fd)) {
+        close(fd);
+        return ERR_UNSAFE_REPLACE;
+    }
+#elif defined(__APPLE__)
     // Refuse unexpected inherited access before writing any source bytes.
     if (fcopyfile(source, fd, NULL, COPYFILE_ACL) || !same_acl(source, fd)) {
         close(fd);

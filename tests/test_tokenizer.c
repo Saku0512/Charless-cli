@@ -1,5 +1,5 @@
 #include "../src/tokenizer.h"
-#include <assert.h>
+#include "test_assert.h"
 #include <string.h>
 
 static void invalid(const char *source, int code, int op, size_t position) {

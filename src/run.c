@@ -1,3 +1,9 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include "run.h"
 #include "vm.h"
 #include "utils.h"
@@ -45,6 +51,24 @@ int run_source(FILE *file) {
 }
 
 #ifndef _WIN32
+// read_source needs a seekable file. Do not wait for a FIFO writer just to
+// reject the stream, and inspect the opened file rather than a path lookup.
+static FILE *open_format_input(const char *path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) fail(ERR_OPEN_INPUT);
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+        close(fd);
+        fail(ERR_READ);
+    }
+    FILE *file = fdopen(fd, "rb");
+    if (!file) {
+        close(fd);
+        fail(ERR_OPEN_INPUT);
+    }
+    return file;
+}
+
 int source_command(int argc, char **argv) {
     if (argc < 2) fail(ERR_NO_INPUT);
     int format = !strcmp(argv[1], CHARLESS_FORMAT_COMMAND);
@@ -58,8 +82,8 @@ int source_command(int argc, char **argv) {
     if (argc > first + 1) fail(ERR_MULTIPLE_INPUTS);
     if (!ends_with(argv[first], ".63")) fail(ERR_EXTENSION);
     if (write) return format_in_place(argv[first]);
-    FILE *file = fopen(argv[first], "rb");
-    return format ? print_formatted(file) : run_source(file);
+    if (format) return print_formatted(open_format_input(argv[first]));
+    return run_source(fopen(argv[first], "rb"));
 }
 
 #ifdef CHARLESS_VM_ONLY

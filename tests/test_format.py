@@ -23,11 +23,11 @@ class Formatter(unittest.TestCase):
         self.cwd = Path(tmp.name)
         self.source = self.cwd / "例 66.63"
 
-    def invoke(self, *args, data=b"", error=b""):
+    def invoke(self, *args, data=b"", error=b"", timeout=10):
         # Use pipes even on Windows: text redirection can change jump offsets.
         process = subprocess.run(
             [str(CLI), *args], cwd=self.cwd, input=data, capture_output=True,
-            env=dict(os.environ, PATH=str(self.cwd)), timeout=10,
+            env=dict(os.environ, PATH=str(self.cwd)), timeout=timeout,
         )
         self.assertEqual(process.stderr, error + EOL if error else b"")
         self.assertEqual(process.returncode, 1 if error else 0)
@@ -193,6 +193,29 @@ class Formatter(unittest.TestCase):
                 self.invoke(*args, error=code)
                 self.assertEqual(self.source.read_bytes(), b"000")
                 self.assertEqual(list(self.cwd.iterdir()), [self.source])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX input types")
+    def test_format_nonregular_input(self):
+        directory = self.cwd / "directory.63"
+        directory.mkdir()
+        pipe = self.cwd / "pipe.63"
+        os.mkfifo(pipe)
+        link = self.cwd / "link.63"
+        link.symlink_to(pipe)
+        for path in (directory, pipe, link):
+            with self.subTest(path=path.name):
+                # No writer will ever open the FIFO.
+                self.invoke("66", path.name, error=b"20040000", timeout=3)
+        self.assertTrue(directory.is_dir())
+        self.assertTrue(stat.S_ISFIFO(pipe.stat().st_mode))
+        self.assertTrue(link.is_symlink())
+        # Display may follow a link to a regular file. Overwrite still refuses it.
+        link.unlink()
+        self.source.write_bytes(b"210200000")
+        link.symlink_to(self.source)
+        self.assertEqual(self.invoke("66", link.name), b"210200\n000\n")
+        self.invoke("66", "77", link.name, error=b"20070000")
+        self.assertEqual(self.source.read_bytes(), b"210200000")
 
     def test_write_protection(self):
         self.source.write_bytes(b"000")

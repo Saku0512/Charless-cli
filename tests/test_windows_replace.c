@@ -1,7 +1,7 @@
 // Exercise the documented ReplaceFileW outcomes without depending on rare
 // filesystem errors or shipping any fault-injection switches in the CLI.
 #include "../src/diagnostic.h"
-#include <assert.h>
+#include "test_assert.h"
 #include <stdio.h>
 #include <wchar.h>
 
