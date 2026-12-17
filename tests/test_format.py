@@ -238,6 +238,56 @@ class Formatter(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), b"210200\n000\n")
         self.assertEqual(stat.S_IMODE(self.source.stat().st_mode), 0o640)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX output limits")
+    def test_stdout_limit(self):
+        import resource
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+
+        for raw in (b"210200000", b"900200" + b"x" * 65536):
+            with self.subTest(size=len(raw)):
+                self.source.write_bytes(raw)
+                dest = self.cwd / "out.63"
+                with dest.open("wb") as out:
+                    result = subprocess.run([str(CLI), "66", self.source.name], cwd=self.cwd,
+                                            stdout=out, stderr=subprocess.PIPE, timeout=10,
+                                            preexec_fn=limit)
+                self.assertEqual((result.returncode, result.stderr), (1, b"20050000\n"))
+                self.assertLessEqual(dest.stat().st_size, 4)
+                self.assertEqual(self.source.read_bytes(), raw)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX closed pipe")
+    def test_closed_pipe(self):
+        self.source.write_bytes(b"210200000")
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as out:
+            result = subprocess.run([str(CLI), "66", self.source.name], cwd=self.cwd,
+                                    stdout=out, stderr=subprocess.PIPE, timeout=10)
+        self.assertEqual((result.returncode, result.stderr), (1, b"20050000\n"))
+        self.assertEqual(self.source.read_bytes(), b"210200000")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX mode bits")
+    def test_special_modes(self):
+        for bit in (stat.S_ISVTX, stat.S_ISUID, stat.S_ISGID):
+            with self.subTest(bit=bit):
+                self.source.write_bytes(b"210200000")
+                mode = bit | 0o750
+                self.source.chmod(mode)
+                if stat.S_IMODE(self.source.stat().st_mode) != mode:
+                    self.skipTest("filesystem does not retain this mode")
+                original = self.source.stat()
+                if bit == stat.S_ISVTX:
+                    self.assertEqual(self.invoke("66", "77", self.source.name), b"")
+                    self.assertEqual(self.source.read_bytes(), b"210200\n000\n")
+                else:
+                    self.invoke("66", "77", self.source.name, error=b"20070000")
+                    self.assertEqual(self.source.stat().st_ino, original.st_ino)
+                    self.assertEqual(self.source.read_bytes(), b"210200000")
+                self.assertEqual(stat.S_IMODE(self.source.stat().st_mode), mode)
+                self.assertEqual(list(self.cwd.iterdir()), [self.source])
+
     @unittest.skipUnless(sys.platform == "linux", "Linux user attributes")
     def test_write_xattrs(self):
         self.source.write_bytes(b"210200000")

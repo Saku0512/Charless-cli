@@ -27,13 +27,22 @@ static int safe_target(const struct stat *st) {
 }
 
 // Detect replacements and edits made while formatting, including same-size edits.
-static int same_target(int dir, const char *name, const struct stat *original) {
+static int same_target(int dir, const char *name, const struct stat *original,
+                       const char *snapshot) {
     int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
     if (fd < 0) return 0;
+    FILE *file = fdopen(fd, "rb");
+    if (!file) {
+        close(fd);
+        return 0;
+    }
     struct stat now;
-    int error = fstat(fd, &now);
-    close(fd);
-    if (error || !safe_target(&now) || now.st_dev != original->st_dev ||
+    int error = fstat(fd, &now) || !S_ISREG(now.st_mode) ||
+                now.st_dev != original->st_dev || now.st_ino != original->st_ino ||
+                !source_matches(file, snapshot);
+    if (fclose(file)) return 0;
+    if (error || fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) ||
+        !safe_target(&now) || now.st_dev != original->st_dev ||
         now.st_ino != original->st_ino || now.st_size != original->st_size) return 0;
 #ifdef __APPLE__
     return now.st_ctimespec.tv_sec == original->st_ctimespec.tv_sec &&
@@ -106,10 +115,12 @@ static int stage(int source, int fd, const char *output,
     // Install the ACL before widening the mode: group bits may be an ACL mask.
     else if (((temp.st_uid != original->st_uid || temp.st_gid != original->st_gid) &&
               fchown(fd, original->st_uid, original->st_gid)) ||
-             !copy_metadata(source, fd) || fchmod(fd, original->st_mode & 0777))
+             !copy_metadata(source, fd) || fchmod(fd, original->st_mode & 01777))
         error = ERR_UNSAFE_REPLACE;
     else if (fsync(fd) || fstat(fd, saved))
         error = ERR_WRITE;
+    else if ((saved->st_mode & 07777) != (original->st_mode & 07777))
+        error = ERR_UNSAFE_REPLACE;
     if (fclose(stream) && !error) error = ERR_WRITE;
     return error;
 }
@@ -134,7 +145,7 @@ static int parent_directory(const char *path, const char **name) {
 }
 
 static int publish(int dir, const char *name, int source,
-                   const struct stat *original, const char *output) {
+                   const struct stat *original, const char *snapshot, const char *output) {
     unsigned long long nonce;
     if (getentropy(&nonce, sizeof(nonce))) return ERR_OPEN_OUTPUT;
     char temp[32];
@@ -143,7 +154,8 @@ static int publish(int dir, const char *name, int source,
     if (fd < 0) return ERR_OPEN_OUTPUT;
     struct stat saved;
     int error = stage(source, fd, output, original, &saved);
-    if (!error && (!same_target(dir, temp, &saved) || !same_target(dir, name, original)))
+    if (!error && (!same_target(dir, temp, &saved, output) ||
+                   !same_target(dir, name, original, snapshot)))
         error = ERR_UNSAFE_REPLACE;
     if (!error && renameat(dir, temp, dir, name)) error = ERR_RENAME;
     if (error) unlinkat(dir, temp, 0);
@@ -162,12 +174,14 @@ int format_in_place(const char *path) {
     // read_source closes its stream. Keep the locked descriptor until publication.
     FILE *file = fdopen(dup(fd), "rb");
     if (!file) fail(ERR_OPEN_INPUT);
-    char *output = format_source(file, 1);
+    char *snapshot;
+    char *output = format_source(file, &snapshot);
     int error = 0;
     if (output) {
         // Let the write report EFBIG so we can remove the staging file.
         if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR) fail(ERR_WRITE);
-        error = publish(dir, name, fd, &original, output);
+        error = publish(dir, name, fd, &original, snapshot, output);
+        free(snapshot);
         free(output);
     }
     close(fd);

@@ -6,6 +6,8 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#else
+#include <signal.h>
 #endif
 
 typedef struct {
@@ -134,7 +136,7 @@ static Diagnostic verify(const Program *original, const char *output) {
     return d;
 }
 
-char *format_source(FILE *file, int skip_unchanged) {
+char *format_source(FILE *file, char **snapshot) {
     char *source = read_source(file);
     Program program;
     Diagnostic d = parse_program(&program, source);
@@ -152,28 +154,51 @@ char *format_source(FILE *file, int skip_unchanged) {
     free(lines);
     if (!d.code) d = verify(&program, output);
     free_program(&program);
-    int unchanged = !d.code && skip_unchanged && !strcmp(source, output);
-    free(source);
     if (d.code) {
+        free(source);
         free(output);
         fail_at(d.code, d.opcode, d.position);
     }
-    if (unchanged) {
+    if (!snapshot) {
+        free(source);
+    } else if (!strcmp(source, output)) {
+        *snapshot = NULL;
+        free(source);
         free(output);
         return NULL;
+    } else {
+        *snapshot = source;
     }
     return output;
 }
 
+// A shared mapping can change bytes without a new timestamp. Compare a fresh
+// stream with the exact bytes parsed, including an EOF check for appended data.
+int source_matches(FILE *file, const char *snapshot) {
+    char block[8192];
+    size_t remaining = strlen(snapshot);
+    while (remaining) {
+        size_t n = remaining < sizeof(block) ? remaining : sizeof(block);
+        if (fread(block, 1, n, file) != n || memcmp(block, snapshot, n)) return 0;
+        snapshot += n;
+        remaining -= n;
+    }
+    return fgetc(file) == EOF && !ferror(file);
+}
+
 int print_formatted(FILE *file) {
-    char *output = format_source(file, 0);
+    char *output = format_source(file, NULL);
     size_t size = strlen(output);
 #ifdef _WIN32
     // CRT text mode would insert CRs after offsets have been finalized.
     if (_setmode(_fileno(stdout), _O_BINARY) == -1) fail(ERR_WRITE);
+#else
+    // This command exits after printing. Report EFBIG and EPIPE numerically.
+    if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+        fail(ERR_WRITE);
 #endif
     size_t written = fwrite(output, 1, size, stdout);
     free(output);
-    if (written != size || fflush(stdout)) fail(ERR_WRITE);
+    if (written != size || fflush(stdout) || ferror(stdout)) fail(ERR_WRITE);
     return 0;
 }

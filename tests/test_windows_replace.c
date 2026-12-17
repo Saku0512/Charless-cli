@@ -1,5 +1,6 @@
 // Exercise the documented ReplaceFileW outcomes without depending on rare
 // filesystem errors or shipping any fault-injection switches in the CLI.
+#include "../src/diagnostic.h"
 #include <assert.h>
 #include <stdio.h>
 #include <wchar.h>
@@ -12,7 +13,7 @@ typedef unsigned long DWORD;
 enum content { MISSING, ORIGINAL, FORMATTED, OTHER };
 static enum content target, backup;
 static DWORD failure;
-static int block_restore;
+static int block_restore, block_delete;
 static const wchar_t dir[] = L".63-10-0";
 static const wchar_t original[] = L"1.63";
 static const wchar_t temp[] = L".63-10-0\\input.s";
@@ -43,6 +44,7 @@ static int MoveFileW(const wchar_t *from, const wchar_t *to) {
 
 static int DeleteFileW(const wchar_t *path) {
     assert(!wcscmp(path, recovery) && target == FORMATTED);
+    if (block_delete) return 0;
     backup = MISSING;
     return 1;
 }
@@ -54,12 +56,16 @@ static void check(DWORD error, int conflict, enum content expected, enum content
     block_restore = conflict;
     target = ORIGINAL;
     backup = MISSING;
-    int ok = replace_source(original, temp, dir);
-    assert(ok == !error && target == expected && backup == saved);
+    int result = replace_source(original, temp, dir);
+    assert(result == (error ? ERR_RENAME : block_delete ? ERR_BACKUP_CLEANUP : 0));
+    assert(target == expected && backup == saved);
 }
 
 int main(void) {
     check(0, 0, FORMATTED, MISSING);
+    block_delete = 1;
+    check(0, 0, FORMATTED, ORIGINAL); // published, backup still present
+    block_delete = 0;
     check(32, 0, ORIGINAL, MISSING); // sharing violation
     check(1176, 0, ORIGINAL, MISSING);
     check(1177, 0, ORIGINAL, MISSING);

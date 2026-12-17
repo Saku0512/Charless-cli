@@ -116,8 +116,36 @@ static int safe_target(const BY_HANDLE_FILE_INFORMATION *info) {
                                        FILE_ATTRIBUTE_REPARSE_POINT));
 }
 
-static int same_target(const wchar_t *path, const BY_HANDLE_FILE_INFORMATION *original) {
+// Takes ownership of the handle, including on failure.
+static FILE *input_stream(HANDLE input) {
+    int fd = _open_osfhandle((intptr_t)input, _O_RDONLY | _O_BINARY);
+    if (fd == -1) {
+        CloseHandle(input);
+        return NULL;
+    }
+    FILE *file = _fdopen(fd, "rb");
+    if (!file) {
+        _close(fd);
+        return NULL;
+    }
+    return file;
+}
+
+static int same_target(const wchar_t *path, const BY_HANDLE_FILE_INFORMATION *original,
+                       const char *snapshot) {
+    HANDLE input = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                               FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (input == INVALID_HANDLE_VALUE) return 0;
     BY_HANDLE_FILE_INFORMATION now;
+    if (GetFileType(input) != FILE_TYPE_DISK || !GetFileInformationByHandle(input, &now) ||
+        !safe_target(&now)) {
+        CloseHandle(input);
+        return 0;
+    }
+    FILE *file = input_stream(input);
+    if (!file) return 0;
+    int match = source_matches(file, snapshot);
+    if (fclose(file) || !match) return 0;
     DWORD attrs = GetFileAttributesW(path);
     return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT) &&
            file_info(path, &now) && safe_target(&now) &&
@@ -145,23 +173,17 @@ static int format_in_place(const wchar_t *path) {
         CloseHandle(input);
         fail(ERR_UNSAFE_REPLACE);
     }
-    int fd = _open_osfhandle((intptr_t)input, _O_RDONLY | _O_BINARY);
-    if (fd == -1) {
-        CloseHandle(input);
-        fail(ERR_OPEN_INPUT);
-    }
-    FILE *file = _fdopen(fd, "rb");
-    if (!file) {
-        _close(fd);
-        fail(ERR_OPEN_INPUT);
-    }
-    char *output = format_source(file, 1);
+    FILE *file = input_stream(input);
+    if (!file) fail(ERR_OPEN_INPUT);
+    char *snapshot;
+    char *output = format_source(file, &snapshot);
     if (!output) return 0;
 
     // Reuse the compiler's private sibling directory and exit cleanup.
     prepare(path);
     HANDLE temp = CreateFileW(assembly, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
     if (temp == INVALID_HANDLE_VALUE) {
+        free(snapshot);
         free(output);
         fail(ERR_OPEN_OUTPUT);
     }
@@ -170,9 +192,12 @@ static int format_in_place(const wchar_t *path) {
     BOOL ok = size <= MAXDWORD && WriteFile(temp, output, (DWORD)size, &written, NULL) &&
               written == size && FlushFileBuffers(temp);
     free(output);
-    if (!CloseHandle(temp) || !ok) fail(ERR_WRITE);
-    if (!same_target(path, &original)) fail(ERR_UNSAFE_REPLACE);
-    if (!replace_source(path, assembly, stage)) fail(ERR_RENAME);
+    int error = 0;
+    if (!CloseHandle(temp) || !ok) error = ERR_WRITE;
+    else if (!same_target(path, &original, snapshot)) error = ERR_UNSAFE_REPLACE;
+    else error = replace_source(path, assembly, stage);
+    free(snapshot);
+    if (error) fail(error);
     return 0;
 }
 
