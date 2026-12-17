@@ -31,19 +31,30 @@ char *read_source(FILE *file) {
     return code;
 }
 
-int run_source(FILE *file) {
+static Program load_program(FILE *file) {
     char *code = read_source(file);
     Program program;
     Diagnostic d = parse_program(&program, code);
     free(code);
     if (d.code) fail_at(d.code, d.opcode, d.position);
+    return program;
+}
+
+int check_source(FILE *file) {
+    Program program = load_program(file);
+    free_program(&program);
+    return 0;
+}
+
+int run_source(FILE *file) {
+    Program program = load_program(file);
     VM *vm = vm_create(&program, getchar, putchar);
     if (!vm) {
         free_program(&program);
         fail(ERR_MEMORY);
     }
     while (vm_step(vm) == VM_RUNNING) {}
-    d = vm_location(vm);
+    Diagnostic d = vm_location(vm);
     vm_destroy(vm);
     free_program(&program);
     if (d.code) fail_at(d.code, d.opcode, d.position);
@@ -53,7 +64,7 @@ int run_source(FILE *file) {
 #ifndef _WIN32
 // read_source needs a seekable file. Do not wait for a FIFO writer just to
 // reject the stream, and inspect the opened file rather than a path lookup.
-static FILE *open_format_input(const char *path) {
+static FILE *open_regular_input(const char *path) {
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
     if (fd < 0) fail(ERR_OPEN_INPUT);
     struct stat st;
@@ -71,8 +82,9 @@ static FILE *open_format_input(const char *path) {
 
 int source_command(int argc, char **argv) {
     if (argc < 2) fail(ERR_NO_INPUT);
+    int check = !strcmp(argv[1], CHARLESS_CHECK_COMMAND);
     int format = !strcmp(argv[1], CHARLESS_FORMAT_COMMAND);
-    if (!format && strcmp(argv[1], CHARLESS_RUN_COMMAND)) fail(ERR_RUN_MODE);
+    if (!check && !format && strcmp(argv[1], CHARLESS_RUN_COMMAND)) fail(ERR_RUN_MODE);
     int write = format && argc > 2 && !strcmp(argv[2], CHARLESS_WRITE_OPTION);
     int first = 2 + write;
     if (argc <= first) fail(ERR_NO_INPUT);
@@ -82,7 +94,8 @@ int source_command(int argc, char **argv) {
     if (argc > first + 1) fail(ERR_MULTIPLE_INPUTS);
     if (!ends_with(argv[first], ".63")) fail(ERR_EXTENSION);
     if (write) return format_in_place(argv[first]);
-    if (format) return print_formatted(open_format_input(argv[first]));
+    if (check) return check_source(open_regular_input(argv[first]));
+    if (format) return print_formatted(open_regular_input(argv[first]));
     return run_source(fopen(argv[first], "rb"));
 }
 
