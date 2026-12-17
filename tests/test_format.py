@@ -9,11 +9,21 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SAMPLES = Path(__file__).resolve().parent
 CLI = SAMPLES.parent / "63"
 EOL = os.linesep.encode()
+
+
+def git(cwd, *args):
+    # Hooks can redirect even git init/add to the caller's repository or index.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    # Keep the fixture's .gitattributes but ignore system and user settings.
+    env.update(HOME=str(cwd), XDG_CONFIG_HOME=str(cwd),
+               GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1")
+    return subprocess.check_output(["git", *args], cwd=cwd, env=env, timeout=10)
 
 
 class Formatter(unittest.TestCase):
@@ -148,11 +158,54 @@ class Formatter(unittest.TestCase):
                 self.invoke("66", "77", self.source.name, error=code)
                 self.assertEqual(self.source.read_bytes(), raw)
 
-    def test_git_round_trip(self):
-        def git(*args):
-            return subprocess.check_output(["git", *args], cwd=self.cwd, timeout=10)
+    def test_git_preserves_caller_index(self):
+        for name in ("index", "worktree"):
+            with self.subTest(name=name):
+                caller = self.cwd / name / "caller"
+                inner = self.cwd / name / "inner"
+                caller.mkdir(parents=True)
+                inner.mkdir()
+                git(caller, "init", "-q")
+                source = caller / "77.63"
+                source.write_bytes(b"000\n")
+                git(caller, "add", "--", source.name)
+                staged = git(caller, "ls-files", "--stage")
+                source.write_bytes(b"210200000")
 
-        git("init", "-q")
+                if name == "index":
+                    variables = dict(GIT_INDEX_FILE=str(caller / ".git" / "index"))
+                else:
+                    variables = dict(GIT_DIR=str(caller / ".git"), GIT_WORK_TREE=str(caller))
+                with patch.dict(os.environ, variables):
+                    git(inner, "init", "-q")
+                    (inner / source.name).write_bytes(b"210200\n000\n")
+                    git(inner, "add", "--", source.name)
+                    self.assertEqual(git(inner, "show", ":77.63"), b"210200\n000\n")
+                self.assertEqual(git(caller, "ls-files", "--stage"), staged)
+                self.assertEqual(git(caller, "show", ":77.63"), b"000\n")
+                self.assertEqual(source.read_bytes(), b"210200000")
+
+    def test_git_ignores_user_config(self):
+        home = self.cwd / "home"
+        ignore = home / "git" / "ignore"
+        ignore.parent.mkdir(parents=True)
+        ignore.write_bytes(b"*.63\n")
+        config = home / ".gitconfig"
+        config.write_bytes(b"[core]\n\texcludesFile = ~/git/ignore\n")
+        for name, variables in [
+            ("global", dict(HOME=str(home), GIT_CONFIG_GLOBAL=str(config))),
+            ("xdg", dict(XDG_CONFIG_HOME=str(home))),
+        ]:
+            with self.subTest(name=name), patch.dict(os.environ, variables):
+                inner = self.cwd / name
+                inner.mkdir()
+                git(inner, "init", "-q")
+                (inner / "77.63").write_bytes(b"000\n")
+                git(inner, "add", "--", "77.63")
+                self.assertEqual(git(inner, "show", ":77.63"), b"000\n")
+
+    def test_git_round_trip(self):
+        git(self.cwd, "init", "-q")
         shutil.copyfile(SAMPLES.parent / ".gitattributes", self.cwd / ".gitattributes")
         path = self.cwd / "77.63"
         for raw in (b"70020099023200900200 x\r",
@@ -166,8 +219,8 @@ class Formatter(unittest.TestCase):
                 self.assertNotIn(b"\r\n", out)
                 self.assertEqual(self.invoke("66", "77", path.name), b"")
                 self.assertEqual(path.read_bytes(), out)
-                git("add", "--", path.name)
-                staged = git("show", ":" + path.name)
+                git(self.cwd, "add", "--", path.name)
+                staged = git(self.cwd, "show", ":" + path.name)
                 self.assertEqual(staged, out)
                 path.write_bytes(staged)
                 self.assertEqual(self.invoke("72", path.name), before)
