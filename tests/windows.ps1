@@ -53,9 +53,13 @@ try {
     if (!(Test-Path "$dir\FASM-LICENSE.txt")) { throw 'Missing FASM license' }
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (@($userPath.Split(';') | Where-Object { $_ -eq $dir }).Count -ne 1) { throw 'PATH' }
+    # Resolve before the user PATH can shadow Python with the WindowsApps alias.
+    $python = (Get-Command 'python.exe' -CommandType Application | Select-Object -First 1).Source
     $env:Path = "$userPath;$env:Path"
     $cc = (Get-Command '63.exe' -CommandType Application).Source
     if ($cc -ne "$dir\63.exe") { throw 'Incorrect compiler path' }
+    & $python "$PSScriptRoot\test_format.py" $cc
+    if ($LASTEXITCODE) { throw 'Formatter tests failed' }
     $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Charless.lnk'
     if (!(Test-Path $shortcut)) { throw 'Start menu shortcut missing' }
     $gui = Start-Process "$dir\Charless.exe" -ArgumentList '--smoke-test' -PassThru

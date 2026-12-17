@@ -1,7 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <assert.h>
+#include "test_assert.h"
 
 // Helper function to run a command and check its status
 void run_command(const char* command, const char* test_name) {

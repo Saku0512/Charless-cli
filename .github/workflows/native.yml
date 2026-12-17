@@ -78,6 +78,10 @@ jobs:
         with:
           name: windows-gui
           path: dist
+      - name: Test VM with NDEBUG defined
+        run: |
+          make test-vm CFLAGS='-std=c11 -Wall -Wextra -Werror -O2 -DNDEBUG'
+          make clean
       - name: Check VM memory safety
         run: |
           make test-vm CFLAGS='-std=c11 -Wall -Wextra -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie'
@@ -124,6 +128,9 @@ jobs:
       CHARLESS_RC: ${{ needs.build.outputs.rc }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
       - uses: actions/download-artifact@v4
         with:
           name: Charless-Setup

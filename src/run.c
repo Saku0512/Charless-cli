@@ -1,3 +1,9 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include "run.h"
 #include "vm.h"
 #include "utils.h"
@@ -44,20 +50,45 @@ int run_source(FILE *file) {
     return 0;
 }
 
-int run_command(int argc, char **argv) {
+#ifndef _WIN32
+// read_source needs a seekable file. Do not wait for a FIFO writer just to
+// reject the stream, and inspect the opened file rather than a path lookup.
+static FILE *open_format_input(const char *path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) fail(ERR_OPEN_INPUT);
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+        close(fd);
+        fail(ERR_READ);
+    }
+    FILE *file = fdopen(fd, "rb");
+    if (!file) {
+        close(fd);
+        fail(ERR_OPEN_INPUT);
+    }
+    return file;
+}
+
+int source_command(int argc, char **argv) {
     if (argc < 2) fail(ERR_NO_INPUT);
-    if (strcmp(argv[1], CHARLESS_RUN_COMMAND)) fail(ERR_RUN_MODE);
-    if (argc < 3) fail(ERR_NO_INPUT);
-    for (int i = 2; i < argc; ++i)
+    int format = !strcmp(argv[1], CHARLESS_FORMAT_COMMAND);
+    if (!format && strcmp(argv[1], CHARLESS_RUN_COMMAND)) fail(ERR_RUN_MODE);
+    int write = format && argc > 2 && !strcmp(argv[2], CHARLESS_WRITE_OPTION);
+    int first = 2 + write;
+    if (argc <= first) fail(ERR_NO_INPUT);
+    for (int i = first; i < argc; ++i)
         if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "-o") || ends_with(argv[i], ".s"))
             fail(ERR_RUN_MODE);
-    if (argc > 3) fail(ERR_MULTIPLE_INPUTS);
-    if (!ends_with(argv[2], ".63")) fail(ERR_EXTENSION);
-    return run_source(fopen(argv[2], "rb"));
+    if (argc > first + 1) fail(ERR_MULTIPLE_INPUTS);
+    if (!ends_with(argv[first], ".63")) fail(ERR_EXTENSION);
+    if (write) return format_in_place(argv[first]);
+    if (format) return print_formatted(open_format_input(argv[first]));
+    return run_source(fopen(argv[first], "rb"));
 }
 
 #ifdef CHARLESS_VM_ONLY
 int main(int argc, char **argv) {
-    return run_command(argc, argv);
+    return source_command(argc, argv);
 }
+#endif
 #endif
