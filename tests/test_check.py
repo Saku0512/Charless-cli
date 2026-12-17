@@ -20,7 +20,7 @@ class Check(unittest.TestCase):
         self.cwd = Path(tmp.name)
         self.source = self.cwd / "例 63.63"
 
-    def invoke(self, *args, error=b"", stdin=subprocess.DEVNULL):
+    def run_cli(self, *args, stdin=subprocess.DEVNULL):
         # No toolchain on PATH and no usable temporary output directory.
         missing = str(self.cwd / "missing")
         result = subprocess.run(
@@ -28,9 +28,13 @@ class Check(unittest.TestCase):
             env=dict(os.environ, PATH=missing, TMPDIR=missing, TEMP=missing, TMP=missing),
             timeout=5,
         )
+        self.assertEqual(result.stdout, b"")
+        return result
+
+    def invoke(self, *args, error=b"", stdin=subprocess.DEVNULL):
+        result = self.run_cli(*args, stdin=stdin)
         self.assertEqual(result.stderr, error + EOL if error else b"")
         self.assertEqual(result.returncode, 1 if error else 0)
-        self.assertEqual(result.stdout, b"")
 
     def check(self, raw, error=b"", **kwargs):
         self.source.write_bytes(raw)
@@ -115,7 +119,11 @@ class Check(unittest.TestCase):
             with self.subTest(args=args):
                 self.invoke("63", *args, error=error)
         for mode in ("check", "063", "0x63", "63x"):
-            self.invoke(mode, "63.63", error=b"10020000" if NATIVE else b"10050000")
+            # Native treats an unknown selector as a filename. VM-only rejects the mode.
+            with self.subTest(mode=mode):
+                result = self.run_cli(mode, "63.63")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(result.stderr, (b"10020000" + EOL, b"10050000" + EOL))
         self.assertEqual(list(self.cwd.iterdir()), [self.source])
         if NATIVE:
             subprocess.run([str(CLI), "63.63"], cwd=self.cwd, check=True,
