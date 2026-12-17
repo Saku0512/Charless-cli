@@ -131,6 +131,20 @@ class Check(unittest.TestCase):
             binary = "63.out.exe" if os.name == "nt" else "63.out"
             self.assertTrue((self.cwd / binary).is_file())
 
+    @unittest.skipUnless(os.name == "nt", "Windows path resolution")
+    def test_windows_long_paths(self):
+        # Exceed MAX_PATH without exceeding the length limit of any component.
+        parent = self.cwd / ("a" * 140) / ("b" * 140)
+        missing = str(parent / "missing.63")
+        for args in [("63",), ("66",), ("66", "77"), ("72",), (), ("-s",)]:
+            with self.subTest(args=args):
+                self.invoke(*args, missing, error=b"20010000")
+
+        self.source.write_bytes(b"000")
+        self.invoke(self.source.name, "-o", str(parent / "out.exe"), error=b"20020000")
+        self.assertEqual(self.source.read_bytes(), b"000")
+        self.assertEqual(list(self.cwd.iterdir()), [self.source])
+
     @unittest.skipUnless(os.name == "posix", "POSIX file types")
     def test_input_types(self):
         pipe = self.cwd / "pipe.63"

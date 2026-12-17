@@ -20,9 +20,9 @@ static void cleanup(void) {
     RemoveDirectoryW(stage);
 }
 
-static void full_path(const wchar_t *name, wchar_t *path) {
+static void full_path(const wchar_t *name, wchar_t *path, enum ErrorCode error) {
     DWORD n = GetFullPathNameW(name, MAX_PATH, path, NULL);
-    if (!n || n >= MAX_PATH) fail(ERR_OPEN_OUTPUT);
+    if (!n || n >= MAX_PATH) fail(error);
 }
 
 static BOOL file_info(const wchar_t *path, BY_HANDLE_FILE_INFORMATION *info) {
@@ -222,7 +222,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     if (!input) fail(ERR_NO_INPUT);
     wchar_t src[MAX_PATH], dst[MAX_PATH], name[MAX_PATH];
-    full_path(input, src);
+    full_path(input, src, ERR_OPEN_INPUT);
     const wchar_t *base = wcsrchr(src, L'\\');
     if (!base) fail(ERR_EXTENSION);
     const wchar_t *ext = wcsrchr(++base, L'.');
@@ -241,7 +241,7 @@ int wmain(int argc, wchar_t **argv) {
         wcscpy(name + (ext - base), L".s");
         output = name;
     }
-    full_path(output ? output : L"63.out.exe", dst);
+    full_path(output ? output : L"63.out.exe", dst, ERR_OPEN_OUTPUT);
     check_output(src, dst);
     prepare(dst);
     if (is_asm) {
