@@ -9,6 +9,10 @@ import tempfile
 import unittest
 
 CLI = str(Path(sys.argv.pop(1)).resolve())
+PROBE = None
+if sys.argv[1:2] == ["--interrupt-cli"]:
+    sys.argv.pop(1)
+    PROBE = str(Path(sys.argv.pop(1)).resolve())
 ONE = b"5002009901200"
 ZERO = b"5002009900200"
 PRINT = b"020200"
@@ -100,8 +104,8 @@ class Repl(unittest.TestCase):
         self.session([ONE, LOOP, PRINT, LOOP, VALUE + PRINT], b"1\n42\n",
                      b"61027001\n61027001\n")
 
-    def pipe_process(self, **options):
-        p = subprocess.Popen([CLI, "69"], cwd=self.cwd, stderr=subprocess.PIPE,
+    def pipe_process(self, command=None, **options):
+        p = subprocess.Popen(command or [CLI, "69"], cwd=self.cwd, stderr=subprocess.PIPE,
                              bufsize=0, **options)
         for stream in (p.stdin, p.stdout, p.stderr):
             if stream is not None:
@@ -173,40 +177,100 @@ class Repl(unittest.TestCase):
         out, err = p.communicate(PRINT + b"\n", timeout=5)
         self.assertEqual((p.returncode, out, err), (0, b"1\n", b""))
 
+    def blocked_output(self, code, diagnostic, command=None, check_heap=False):
+        # Leave the reader open but fill the pipe before starting the CLI.
+        read, write = os.pipe()
+        with os.fdopen(read, "rb", 0) as reader, os.fdopen(write, "wb", 0) as writer:
+            os.set_blocking(write, False)
+            size = 0
+            for chunk in (b"x" * 4096, b"x"):
+                while True:
+                    try:
+                        size += os.write(write, chunk)
+                    except BlockingIOError:
+                        break
+            os.set_blocking(write, True)
+            p = self.pipe_process(command, stdin=subprocess.PIPE, stdout=writer)
+            p.stdin.write(ONE + b"\n999\n" + code + b"\n")
+            self.expect_diagnostic(p, b"40009991")
+            if command is None:
+                self.assertFalse(select.select([p.stderr], [], [], 0.05)[0])
+                p.send_signal(signal.SIGINT)
+            self.expect_diagnostic(p, diagnostic)
+            # Resume the reader only after the interrupt was reported.
+            while size:
+                data = reader.read(min(size, 8192))
+                self.assertEqual(data, b"x" * len(data))
+                self.assertTrue(data)
+                size -= len(data)
+            # Only the bottom value must remain, even for a consuming opcode.
+            followup = PRINT + b"\n" + PRINT + b"\n"
+            if check_heap:
+                followup += ADDR + b"030200\n"  # address was consumed, block is still live
+            _, err = p.communicate(followup, timeout=5)
+            writer.close()
+            expected = b"1\nA\n" if check_heap else b"1\n"
+            self.assertEqual((p.returncode, reader.read(), err), (0, expected, b"50020201\n"))
+
     @unittest.skipIf(os.name == "nt", "requires POSIX signals and pipes")
     def test_interrupt_blocked_output(self):
-        # Leave the reader open but fill the pipe before starting the CLI.
         for code, diagnostic in [(b"210200" + LOOP, b"61022101"),
                                  (b"210200", b"61022101"),
                                  (b"  210200101200", b"61022103"),
                                  (b"010200" + b"265" * 12000 + b"200", b"61020101")]:
             with self.subTest(code=code[:16], size=len(code)):
-                read, write = os.pipe()
-                with os.fdopen(read, "rb", 0) as reader, os.fdopen(write, "wb", 0) as writer:
-                    os.set_blocking(write, False)
-                    size = 0
-                    for chunk in (b"x" * 4096, b"x"):
-                        while True:
-                            try:
-                                size += os.write(write, chunk)
-                            except BlockingIOError:
-                                break
-                    os.set_blocking(write, True)
-                    p = self.pipe_process(stdin=subprocess.PIPE, stdout=writer)
-                    p.stdin.write(ONE + b"\n999\n" + code + b"\n")
-                    self.expect_diagnostic(p, b"40009991")
-                    self.assertFalse(select.select([p.stderr], [], [], 0.05)[0])
-                    p.send_signal(signal.SIGINT)
-                    self.expect_diagnostic(p, diagnostic)
-                    # Resume the reader only after the interrupt was reported.
-                    while size:
-                        data = reader.read(min(size, 8192))
-                        self.assertEqual(data, b"x" * len(data))
-                        self.assertTrue(data)
-                        size -= len(data)
-                    _, err = p.communicate(PRINT + b"\n", timeout=5)
-                    writer.close()
-                    self.assertEqual((p.returncode, reader.read(), err), (0, b"1\n", b""))
+                self.blocked_output(code, diagnostic)
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX signals and pipes")
+    def test_interrupted_output_consumes_one_operand(self):
+        for code, diagnostic in [(VALUE + b"\n020200", b"61020201"),
+                                 (VALUE + b"\n040200", b"61020401"),
+                                 (b"102200\n265\n030200", b"61020301")]:
+            with self.subTest(code=code):
+                self.blocked_output(code, diagnostic, check_heap=code.endswith(b"030200"))
+
+    @unittest.skipUnless(PROBE, "requires the interrupt test runner")
+    def test_interrupt_before_write(self):
+        self.blocked_output(b"210200", b"61022101", [PROBE, "write"])
+
+    @unittest.skipUnless(PROBE, "requires the interrupt test runner")
+    def test_interrupt_after_terminal_read(self):
+        import pty
+        for mode in ("pending", "read", "read-ahead"):
+            for op in (b"100", b"101", b"102"):
+                with self.subTest(mode=mode, op=op):
+                    master, slave = pty.openpty()
+                    self.addCleanup(os.close, master)
+                    self.addCleanup(os.close, slave)
+                    p = self.pipe_process([PROBE, mode], stdin=slave, stdout=subprocess.PIPE)
+                    os.write(master, ONE + b"\n" + op + b"200\n263\n")
+                    if mode == "read-ahead":
+                        os.write(master, PRINT + b"\n")
+                    self.expect_diagnostic(p, b"6102" + op + b"1")
+                    if mode != "read-ahead":
+                        os.write(master, PRINT + b"\n")
+                    os.write(master, b"\x04")
+                    out, err = p.communicate(timeout=5)
+                    self.assertEqual((p.returncode, out, err), (0, b"1\n", b""))
+
+    @unittest.skipUnless(PROBE, "requires the interrupt test runner")
+    def test_interrupt_prompt_keeps_session(self):
+        import pty
+        import termios
+        master, slave = pty.openpty()
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~termios.ECHO
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        p = subprocess.Popen([PROBE, "prompt"], stdin=slave, stderr=slave,
+                             stdout=subprocess.PIPE, cwd=self.cwd)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        os.write(master, VALUE + PRINT + b"\n\x04")
+        out, _ = p.communicate(timeout=5)
+        self.assertEqual((p.returncode, out), (0, b"42\n"))
+        self.assertIn(b"61020000", os.read(master, 4096))
 
     @unittest.skipIf(os.name == "nt", "POSIX broken pipe")
     def test_broken_output_is_fatal(self):

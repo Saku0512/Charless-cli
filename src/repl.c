@@ -1,5 +1,10 @@
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/select.h>
 #include <unistd.h>
 #else
@@ -20,6 +25,11 @@
 // including when the operand is malformed or the decoder skips whitespace.
 static const unsigned char *operand;
 static volatile sig_atomic_t interrupted;
+#ifndef _WIN32
+// Private to the single-threaded REPL. Never change the flags of the
+// caller's stdout or close it when cancelling a write.
+static volatile sig_atomic_t writer = -1;
+#endif
 
 static int read_operand(void) {
     return *operand ? *operand++ : EOF;
@@ -28,6 +38,17 @@ static int read_operand(void) {
 static void interrupt(int sig) {
     (void)sig;
     interrupted = 1;
+#ifndef _WIN32
+    // close is async-signal-safe. A signal just before write invalidates
+    // its descriptor; a signal during a blocked write interrupts the call.
+    // No other thread can reuse the descriptor before write returns.
+    int saved = errno;
+    if (writer >= 0) {
+        close(writer);
+        writer = -1;
+    }
+    errno = saved;
+#endif
 }
 
 #ifndef _WIN32
@@ -52,60 +73,86 @@ static int wait_for_input(void) {
 }
 #endif
 
-// Keep read-ahead visible to the readiness check, including after SIGINT.
-static int read_byte(int *c) {
-    *c = EOF;
-    if (interrupted) return ERR_INTERRUPTED;
-#ifdef _WIN32
-    *c = getchar();
-    if (*c == EOF && ferror(stdin)) {
-        if (!interrupted) return ERR_READ;
-        clearerr(stdin);
-    }
-#else
-    static unsigned char bytes[4096];
-    static size_t next, end;
-    static int eof;
-    if (eof) return 0;
-    while (next == end) {
-        int error = wait_for_input();
-        if (error) return error;
-        ssize_t n = read(STDIN_FILENO, bytes, sizeof bytes);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) return ERR_READ;
-        if (!n) {
-            eof = 1;
-            return 0;
-        }
-        next = 0;
-        end = (size_t)n;
-    }
-    *c = bytes[next++];
-#endif
-    return interrupted ? ERR_INTERRUPTED : 0;
-}
-
 typedef struct {
     char *data;
     size_t size, capacity;
     int input_tty, prompt, discard;
+    unsigned char bytes[4096];
+    size_t next, end;
+    int eof;
 } Line;
+
+// Own the read-ahead buffer so cancellation can discard just the current
+// record without consuming any part of a following command.
+static int read_byte(Line *line, int *c) {
+    *c = EOF;
+    if (interrupted) return ERR_INTERRUPTED;
+    if (line->eof) return 0;
+    while (line->next == line->end) {
+#ifdef _WIN32
+        int n = _read(_fileno(stdin), line->bytes, sizeof line->bytes);
+        if (interrupted && n <= 0) return ERR_INTERRUPTED;
+#else
+        int error = wait_for_input();
+        if (error) return error;
+        ssize_t n = read(STDIN_FILENO, line->bytes, sizeof line->bytes);
+#endif
+        if (n < 0 && errno == EINTR && !interrupted) continue;
+        if (n < 0) return interrupted ? ERR_INTERRUPTED : ERR_READ;
+        if (!n) {
+            line->eof = 1;
+            return 0;
+        }
+        line->next = 0;
+        line->end = (size_t)n;
+    }
+    *c = line->bytes[line->next++];
+    return interrupted ? ERR_INTERRUPTED : 0;
+}
+
+static void cancel_line(Line *line, int c, int prompt) {
+    if (c == '\n') {
+        line->discard = 0;
+        return;
+    }
+    if (!line->discard && !line->size && c == EOF) {
+        // A complete value can be queued while the terminal read itself is
+        // interrupted. Don't interpret that value as the next command.
+        if (!line->input_tty || prompt == 69) return;
+        if (line->next == line->end) {
+#ifndef _WIN32
+            int pending = 0;
+            if (!ioctl(STDIN_FILENO, FIONREAD, &pending) && pending > 0)
+                line->discard = 1;
+#endif
+            return;
+        }
+    }
+    while (line->next < line->end) {
+        if (line->bytes[line->next++] == '\n') {
+            line->discard = 0;
+            return;
+        }
+    }
+    // The terminal may already have flushed the rest on Ctrl+C. Only
+    // non-terminal streams need to drain future bytes up to a delimiter.
+    line->discard = !line->input_tty;
+}
 
 // A line excludes its LF or CRLF. Keep the byte count to reject embedded NULs.
 static int read_line(Line *line, int prompt) {
-    if (line->prompt && (fprintf(stderr, "%d> ", prompt) < 0 || fflush(stderr)))
-        return ERR_WRITE;
     line->size = 0;
+    if (line->prompt && (fprintf(stderr, "%d> ", prompt) < 0 || fflush(stderr))) {
+        if (!interrupted || errno != EINTR) return ERR_WRITE;
+        clearerr(stderr);
+        cancel_line(line, EOF, prompt);
+        return ERR_INTERRUPTED;
+    }
     for (;;) {
         int c;
-        int error = read_byte(&c);
-        // Report SIGINT before waiting for the producer to finish the line.
-        // Only a partially consumed non-terminal record needs resynchronizing.
-        if (error) {
-            if (error == ERR_INTERRUPTED && !line->input_tty)
-                line->discard = c != '\n' && (line->discard || line->size || c != EOF);
-            return error;
-        }
+        int error = read_byte(line, &c);
+        if (error == ERR_INTERRUPTED) cancel_line(line, c, prompt);
+        if (error) return error;
         if (line->discard) {
             if (c == EOF) return EOF;
             if (c == '\n') line->discard = 0;
@@ -165,6 +212,16 @@ static struct {
 
 static void flush_output(void) {
     size_t sent = 0;
+#ifndef _WIN32
+    if (writer < 0 && !interrupted) {
+        writer = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        if (writer < 0 && !interrupted) {
+            output.error = ERR_WRITE;
+            output.used = 0;
+            return;
+        }
+    }
+#endif
     while (sent < output.used) {
         if (interrupted) {
             output.error = ERR_INTERRUPTED;
@@ -173,7 +230,11 @@ static void flush_output(void) {
 #ifdef _WIN32
         int n = _write(_fileno(stdout), output.bytes + sent, (unsigned)(output.used - sent));
 #else
-        ssize_t n = write(STDOUT_FILENO, output.bytes + sent, output.used - sent);
+        ssize_t n = write(writer, output.bytes + sent, output.used - sent);
+        if (n < 0 && errno == EBADF && interrupted) {
+            output.error = ERR_INTERRUPTED;
+            break;
+        }
 #endif
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
@@ -280,6 +341,10 @@ int run_interactive(int argc) {
             break;
         }
     }
+#ifndef _WIN32
+    if (writer >= 0) close(writer);
+    writer = -1;
+#endif
     vm_destroy(vm);
     free(line.data);
     return result;
