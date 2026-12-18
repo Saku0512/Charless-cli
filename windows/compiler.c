@@ -201,6 +201,10 @@ static int format_in_place(const wchar_t *path) {
     return 0;
 }
 
+static BOOL is_assembly_extension(const wchar_t *ext) {
+    return ext && !_wcsicmp(ext, L".s");
+}
+
 int wmain(int argc, wchar_t **argv) {
     const wchar_t *input = NULL, *output = NULL;
     BOOL emit = FALSE;
@@ -216,11 +220,13 @@ int wmain(int argc, wchar_t **argv) {
         else if (!wcscmp(argv[i], L"-o")) {
             if (++i == argc) fail(ERR_MISSING_OUTPUT);
             output = argv[i];
+        } else if (check && is_assembly_extension(wcsrchr(argv[i], L'.'))) {
+            fail(ERR_RUN_MODE);
         } else if (!input) {
             input = argv[i];
         } else {
             if (!check) fail(ERR_MULTIPLE_INPUTS);
-            // Match the POSIX check command's precedence for forbidden options.
+            // Inspect every check argument before reporting multiple inputs.
             multiple_inputs = TRUE;
         }
     }
@@ -231,7 +237,7 @@ int wmain(int argc, wchar_t **argv) {
     const wchar_t *base = wcsrchr(src, L'\\');
     if (!base) fail(ERR_EXTENSION);
     const wchar_t *ext = wcsrchr(++base, L'.');
-    BOOL is_asm = ext && !_wcsicmp(ext, L".s");
+    BOOL is_asm = is_assembly_extension(ext);
     if (!is_asm && (!ext || wcscmp(ext, L".63"))) fail(ERR_EXTENSION);
     if (source_only) {
         if (is_asm) fail(ERR_RUN_MODE);
