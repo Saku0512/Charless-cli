@@ -204,6 +204,7 @@ static int format_in_place(const wchar_t *path) {
 int wmain(int argc, wchar_t **argv) {
     const wchar_t *input = NULL, *output = NULL;
     BOOL emit = FALSE;
+    BOOL multiple_inputs = FALSE;
     int check = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_CHECK_COMMAND);
     int format = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_FORMAT_COMMAND);
     int source_only = check || format || (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_RUN_COMMAND));
@@ -215,11 +216,15 @@ int wmain(int argc, wchar_t **argv) {
         else if (!wcscmp(argv[i], L"-o")) {
             if (++i == argc) fail(ERR_MISSING_OUTPUT);
             output = argv[i];
-        } else {
-            if (input) fail(ERR_MULTIPLE_INPUTS);
+        } else if (!input) {
             input = argv[i];
+        } else {
+            if (!check) fail(ERR_MULTIPLE_INPUTS);
+            // Match the POSIX check command's precedence for forbidden options.
+            multiple_inputs = TRUE;
         }
     }
+    if (multiple_inputs) fail(ERR_MULTIPLE_INPUTS);
     if (!input) fail(ERR_NO_INPUT);
     wchar_t src[MAX_PATH], dst[MAX_PATH], name[MAX_PATH];
     full_path(input, src, ERR_OPEN_INPUT);
