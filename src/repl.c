@@ -1,5 +1,6 @@
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#include <sys/select.h>
 #include <unistd.h>
 #else
 #include <fcntl.h>
@@ -9,6 +10,7 @@
 #include "utils.h"
 #include "vm.h"
 #include <ctype.h>
+#include <errno.h>
 #include <signal.h>
 #include <string.h>
 
@@ -28,25 +30,87 @@ static void interrupt(int sig) {
     interrupted = 1;
 }
 
+#ifndef _WIN32
+// Block SIGINT only between checking the flag and entering the wait. A signal
+// delivered in that window must wake the REPL even if no more data arrives.
+static int wait_for_input(void) {
+    sigset_t mask, previous;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    if (sigprocmask(SIG_BLOCK, &mask, &previous)) return ERR_READ;
+    int ready = 0;
+    while (!interrupted) {
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(STDIN_FILENO, &set);
+        ready = pselect(STDIN_FILENO + 1, &set, NULL, NULL, NULL, &previous);
+        if (ready >= 0 || errno != EINTR) break;
+    }
+    if (sigprocmask(SIG_SETMASK, &previous, NULL)) return ERR_READ;
+    if (interrupted) return ERR_INTERRUPTED;
+    return ready > 0 ? 0 : ERR_READ;
+}
+#endif
+
+// Keep read-ahead visible to the readiness check, including after SIGINT.
+static int read_byte(int *c) {
+    *c = EOF;
+    if (interrupted) return ERR_INTERRUPTED;
+#ifdef _WIN32
+    *c = getchar();
+    if (*c == EOF && ferror(stdin)) {
+        if (!interrupted) return ERR_READ;
+        clearerr(stdin);
+    }
+#else
+    static unsigned char bytes[4096];
+    static size_t next, end;
+    static int eof;
+    if (eof) return 0;
+    while (next == end) {
+        int error = wait_for_input();
+        if (error) return error;
+        ssize_t n = read(STDIN_FILENO, bytes, sizeof bytes);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return ERR_READ;
+        if (!n) {
+            eof = 1;
+            return 0;
+        }
+        next = 0;
+        end = (size_t)n;
+    }
+    *c = bytes[next++];
+#endif
+    return interrupted ? ERR_INTERRUPTED : 0;
+}
+
 typedef struct {
     char *data;
     size_t size, capacity;
-    int terminal;
+    int input_tty, prompt, discard;
 } Line;
 
 // A line excludes its LF or CRLF. Keep the byte count to reject embedded NULs.
 static int read_line(Line *line, int prompt) {
-    if (fflush(stdout) || ferror(stdout)) return ERR_WRITE;
-    if (line->terminal && (fprintf(stderr, "%d> ", prompt) < 0 || fflush(stderr)))
+    if (line->prompt && (fprintf(stderr, "%d> ", prompt) < 0 || fflush(stderr)))
         return ERR_WRITE;
     line->size = 0;
     for (;;) {
-        int c = interrupted ? EOF : getchar();
-        if (interrupted) {
-            clearerr(stdin);
-            return ERR_INTERRUPTED;
+        int c;
+        int error = read_byte(&c);
+        // Report SIGINT before waiting for the producer to finish the line.
+        // Only a partially consumed non-terminal record needs resynchronizing.
+        if (error) {
+            if (error == ERR_INTERRUPTED && !line->input_tty)
+                line->discard = c != '\n' && (line->discard || line->size || c != EOF);
+            return error;
         }
-        if (c == EOF && ferror(stdin)) return ERR_READ;
+        if (line->discard) {
+            if (c == EOF) return EOF;
+            if (c == '\n') line->discard = 0;
+            continue;
+        }
         if (c == EOF && !line->size) return EOF;
         if (line->size == line->capacity) {
             if (line->capacity > SIZE_MAX / 2) return ERR_MEMORY;
@@ -90,6 +154,44 @@ static int read_value(Line *line, int op) {
     return 0;
 }
 
+// Keep pending bytes within one instruction. A VM output operation may call
+// the callback again after a failure, so latch the first error until vm_step
+// returns. Never flush an interrupted suffix on the next command.
+static struct {
+    unsigned char bytes[512];
+    size_t used;
+    int error;
+} output;
+
+static void flush_output(void) {
+    size_t sent = 0;
+    while (sent < output.used) {
+        if (interrupted) {
+            output.error = ERR_INTERRUPTED;
+            break;
+        }
+#ifdef _WIN32
+        int n = _write(_fileno(stdout), output.bytes + sent, (unsigned)(output.used - sent));
+#else
+        ssize_t n = write(STDOUT_FILENO, output.bytes + sent, output.used - sent);
+#endif
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            output.error = ERR_WRITE;
+            break;
+        }
+        sent += (size_t)n;
+    }
+    output.used = 0;
+}
+
+static int write_output(int c) {
+    if (output.error) return EOF;
+    output.bytes[output.used++] = (unsigned char)c;
+    if (output.used == sizeof output.bytes) flush_output();
+    return output.error ? EOF : c;
+}
+
 // parse_program owns its copy, so runtime data can reuse the source buffer.
 static Diagnostic execute_line(VM *vm, Line *line) {
     Program program;
@@ -109,8 +211,12 @@ static Diagnostic execute_line(VM *vm, Line *line) {
         }
         VMStatus status = vm_step(vm);
         operand = NULL;
-        if (ferror(stdout)) {
-            d = (Diagnostic){ERR_WRITE, ins->opcode, ins->position};
+        if (output.used) flush_output();
+        if (output.error) {
+            d = output.error == ERR_INTERRUPTED
+                ? (Diagnostic){ERR_INTERRUPTED, ins->opcode, ins->position}
+                : (Diagnostic){ERR_WRITE, 0, 0};
+            output.error = 0;
             break;
         }
         if (status != VM_RUNNING) {
@@ -127,12 +233,14 @@ int run_interactive(int argc) {
     if (argc != 2) fail(ERR_RUN_MODE);
     Line line = {0};
 #ifdef _WIN32
-    line.terminal = _isatty(_fileno(stdin)) && _isatty(_fileno(stderr));
-    if (!_isatty(_fileno(stdin)) && _setmode(_fileno(stdin), _O_BINARY) == -1)
+    line.input_tty = _isatty(_fileno(stdin));
+    line.prompt = line.input_tty && _isatty(_fileno(stderr));
+    if (!line.input_tty && _setmode(_fileno(stdin), _O_BINARY) == -1)
         fail(ERR_READ);
     if (signal(SIGINT, interrupt) == SIG_ERR) fail(ERR_READ);
 #else
-    line.terminal = isatty(STDIN_FILENO) && isatty(STDERR_FILENO);
+    line.input_tty = isatty(STDIN_FILENO);
+    line.prompt = line.input_tty && isatty(STDERR_FILENO);
     struct sigaction action = {0};
     action.sa_handler = interrupt;
     sigemptyset(&action.sa_mask);
@@ -140,7 +248,7 @@ int run_interactive(int argc) {
 #endif
     if (!prepare_source_output(stdout)) fail(ERR_WRITE);
 
-    VM *vm = vm_create(NULL, read_operand, putchar);
+    VM *vm = vm_create(NULL, read_operand, write_output);
     int result = EXIT_SUCCESS;
     for (;;) {
         Diagnostic d = {0};
@@ -154,18 +262,17 @@ int run_interactive(int argc) {
             if (nul) d = (Diagnostic){ERR_DIGIT, 0, (size_t)(nul - line.data) + 1};
             else if (trimmed(&line, &token) == 2 && !memcmp(token, "63", 2)) {
                 vm_destroy(vm);
-                vm = vm_create(NULL, read_operand, putchar);
+                vm = vm_create(NULL, read_operand, write_output);
             } else {
                 d = execute_line(vm, &line);
             }
         }
-        if (interrupted) {
+        if (d.code == ERR_INTERRUPTED && interrupted) {
             interrupted = 0;
 #ifdef _WIN32
             signal(SIGINT, interrupt);
 #endif
         }
-        if (fflush(stdout) || ferror(stdout)) d = (Diagnostic){ERR_WRITE, 0, 0};
         if (d.code && (fprintf(stderr, CHARLESS_DIAGNOSTIC_FORMAT,
                               d.code, d.opcode, d.position) < 0 || fflush(stderr) ||
                        d.code == ERR_READ || d.code == ERR_WRITE || d.code == ERR_MEMORY)) {

@@ -1,5 +1,6 @@
 """End-to-end tests for 63 69. Run against both builds and installed CLIs."""
 import os
+import select
 from pathlib import Path
 import signal
 import subprocess
@@ -99,6 +100,114 @@ class Repl(unittest.TestCase):
         self.session([ONE, LOOP, PRINT, LOOP, VALUE + PRINT], b"1\n42\n",
                      b"61027001\n61027001\n")
 
+    def pipe_process(self, **options):
+        p = subprocess.Popen([CLI, "69"], cwd=self.cwd, stderr=subprocess.PIPE,
+                             bufsize=0, **options)
+        for stream in (p.stdin, p.stdout, p.stderr):
+            if stream is not None:
+                self.addCleanup(stream.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def expect_diagnostic(self, p, expected):
+        self.assertTrue(select.select([p.stderr], [], [], 5)[0],
+                        f"no diagnostic (exit status {p.poll()})")
+        self.assertEqual(p.stderr.readline(), expected + b"\n")
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX signals and FIONREAD")
+    def test_interrupt_partial_pipe_line(self):
+        import array
+        import fcntl
+        import termios
+        import time
+
+        # Keep the read end to observe consumption without a scheduling delay.
+        for command, prefix, tail, diagnostic in [
+                (b"", b"900200", VALUE + PRINT, b"61020000"),
+                (b"100200", b"2", RESET, b"61021001"),
+                (b"101200", b"2", VALUE + PRINT, b"61021011"),
+                (b"102200", b"2", RESET, b"61021021"),
+                (b"101200", b"2", None, b"61021011")]:
+            with self.subTest(command=command, tail=tail):
+                read, write = os.pipe()
+                with os.fdopen(read, "rb") as reader, os.fdopen(write, "wb", 0) as sender:
+                    p = self.pipe_process(stdin=reader, stdout=subprocess.PIPE)
+                    sender.write(ONE + b"210200\n" + command + b"\n")
+                    self.assertTrue(select.select([p.stdout], [], [], 5)[0])
+                    self.assertEqual(p.stdout.read(1), b"\n")
+                    sender.write(prefix)
+                    pending = array.array("i", [0])
+                    deadline = time.monotonic() + 5
+                    while True:
+                        fcntl.ioctl(reader, termios.FIONREAD, pending)
+                        if not pending[0]:
+                            break
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.005)
+                    p.send_signal(signal.SIGINT)
+                    # The caller must see the interruption before sending the suffix.
+                    self.expect_diagnostic(p, diagnostic)
+                    if tail is None:
+                        # A second interrupt must not cancel the pending discard.
+                        p.send_signal(signal.SIGINT)
+                        self.expect_diagnostic(p, b"61020000")
+                        sender.write(VALUE + PRINT)  # no final newline
+                    else:
+                        sender.write(tail + b"\r\n" + PRINT + b"\n")
+                out, err = p.communicate(timeout=5)
+                self.assertEqual((p.returncode, out, err),
+                                 (0, b"" if tail is None else b"1\n", b""))
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX signals")
+    def test_interrupt_before_pipe_value_preserves_next_line(self):
+        p = self.pipe_process(stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        p.stdin.write(ONE + b"\n")
+        # Interrupt immediately after output, as the CLI switches to input.
+        for _ in range(32):
+            p.stdin.write(b"210200101200\n")
+            self.assertTrue(select.select([p.stdout], [], [], 5)[0])
+            self.assertEqual(p.stdout.read(1), b"\n")
+            p.send_signal(signal.SIGINT)
+            self.expect_diagnostic(p, b"61021017")
+        out, err = p.communicate(PRINT + b"\n", timeout=5)
+        self.assertEqual((p.returncode, out, err), (0, b"1\n", b""))
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX signals and pipes")
+    def test_interrupt_blocked_output(self):
+        # Leave the reader open but fill the pipe before starting the CLI.
+        for code, diagnostic in [(b"210200" + LOOP, b"61022101"),
+                                 (b"210200", b"61022101"),
+                                 (b"  210200101200", b"61022103"),
+                                 (b"010200" + b"265" * 12000 + b"200", b"61020101")]:
+            with self.subTest(code=code[:16], size=len(code)):
+                read, write = os.pipe()
+                with os.fdopen(read, "rb", 0) as reader, os.fdopen(write, "wb", 0) as writer:
+                    os.set_blocking(write, False)
+                    size = 0
+                    for chunk in (b"x" * 4096, b"x"):
+                        while True:
+                            try:
+                                size += os.write(write, chunk)
+                            except BlockingIOError:
+                                break
+                    os.set_blocking(write, True)
+                    p = self.pipe_process(stdin=subprocess.PIPE, stdout=writer)
+                    p.stdin.write(ONE + b"\n999\n" + code + b"\n")
+                    self.expect_diagnostic(p, b"40009991")
+                    self.assertFalse(select.select([p.stderr], [], [], 0.05)[0])
+                    p.send_signal(signal.SIGINT)
+                    self.expect_diagnostic(p, diagnostic)
+                    # Resume the reader only after the interrupt was reported.
+                    while size:
+                        data = reader.read(min(size, 8192))
+                        self.assertEqual(data, b"x" * len(data))
+                        self.assertTrue(data)
+                        size -= len(data)
+                    _, err = p.communicate(PRINT + b"\n", timeout=5)
+                    writer.close()
+                    self.assertEqual((p.returncode, reader.read(), err), (0, b"1\n", b""))
+
     @unittest.skipIf(os.name == "nt", "POSIX broken pipe")
     def test_broken_output_is_fatal(self):
         read, write = os.pipe()
@@ -107,6 +216,12 @@ class Repl(unittest.TestCase):
             p = subprocess.run([CLI, "69"], input=VALUE + PRINT + b"\n",
                                stdout=closed, stderr=subprocess.PIPE, cwd=self.cwd, timeout=5)
         self.assertEqual((p.returncode, p.stderr), (1, b"20050000\n"))
+
+    def test_output_chunk_boundaries(self):
+        for size in (511, 512, 513, 8193):
+            with self.subTest(size=size):
+                self.session([b"010200" + b"265" * size + b"200" + b"210200",
+                              VALUE + PRINT], b"A" * size + b"\n42\n")
 
     def test_repeated_reset_and_exit_with_live_allocations(self):
         block = [ONE + b"520200" + SAVE, VALUE, LOAD + VALUE + b"523200",
@@ -126,7 +241,6 @@ class Repl(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "requires a POSIX pseudo-terminal")
     def test_interactive_prompts_recovery_interrupt_and_eof(self):
         import pty
-        import select
         import termios
         import time
 
