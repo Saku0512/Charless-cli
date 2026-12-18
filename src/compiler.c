@@ -58,7 +58,8 @@ int main(int argc, char *argv[]) {
     int output_asm = 0; // Flag to output assembly instead of object file
 
     // Parse command-line arguments
-    if (argc > 1 && (!strcmp(argv[1], CHARLESS_RUN_COMMAND) ||
+    if (argc > 1 && (!strcmp(argv[1], CHARLESS_CHECK_COMMAND) ||
+                     !strcmp(argv[1], CHARLESS_RUN_COMMAND) ||
                      !strcmp(argv[1], CHARLESS_FORMAT_COMMAND)))
         return source_command(argc, argv);
     for (int i = 1; i < argc; i++) {

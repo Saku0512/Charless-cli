@@ -101,9 +101,12 @@ jobs:
           output=$(/usr/bin/63 72 tests/003.63)
           test "$output" = 42
           if [ "$(uname -m)" = x86_64 ]; then
+            python3 tests/test_check.py /usr/bin/63 --native
             /usr/bin/63 tests/003.63
             output=$(./63.out)
             test "$output" = 42
+          else
+            python3 tests/test_check.py /usr/bin/63
           fi
           WEBKIT_DISABLE_COMPOSITING_MODE=1 timeout 90 xvfb-run -a /usr/bin/charless --smoke-test
           sudo apt-get remove -y charless
@@ -116,6 +119,7 @@ jobs:
           sudo installer -pkg dist/Charless-macos-arm64.pkg -target /
           codesign --verify --deep --strict /Applications/Charless.app
           python3 tests/test_format.py /usr/local/bin/63
+          python3 tests/test_check.py /usr/local/bin/63
           output=$(/usr/local/bin/63 72 tests/003.63)
           test "$output" = 42
           python3 -c 'import subprocess; subprocess.run(["/Applications/Charless.app/Contents/MacOS/Charless", "--smoke-test"], timeout=90, check=True)'

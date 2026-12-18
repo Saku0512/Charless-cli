@@ -58,6 +58,8 @@ try {
     $env:Path = "$userPath;$env:Path"
     $cc = (Get-Command '63.exe' -CommandType Application).Source
     if ($cc -ne "$dir\63.exe") { throw 'Incorrect compiler path' }
+    & $python "$PSScriptRoot\test_check.py" $cc --native
+    if ($LASTEXITCODE) { throw 'Syntax check tests failed' }
     & $python "$PSScriptRoot\test_format.py" $cc
     if ($LASTEXITCODE) { throw 'Formatter tests failed' }
     $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Charless.lnk'
