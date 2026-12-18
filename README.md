@@ -16,10 +16,10 @@ Charless は、数字だけでプログラムを書くスタック型言語で�
 
 | OS | インストーラー | CLI |
 | --- | --- | --- |
-| Windows x64 | `Charless-Setup.exe` | `63 63`・`63 64`・`63 66`・`63 72`・コンパイル |
-| Ubuntu 24.04 amd64 | `Charless-linux-amd64.deb` | `63 63`・`63 64`・`63 66`・`63 72`・コンパイル |
-| Ubuntu 24.04 arm64 | `Charless-linux-arm64.deb` | `63 63`・`63 64`・`63 66`・`63 72` |
-| macOS Apple Silicon | `Charless-macos-arm64.pkg` | `63 63`・`63 64`・`63 66`・`63 72` |
+| Windows x64 | `Charless-Setup.exe` | `63 63`・`63 64`・`63 66`・`63 69`・`63 72`・コンパイル |
+| Ubuntu 24.04 amd64 | `Charless-linux-amd64.deb` | `63 63`・`63 64`・`63 66`・`63 69`・`63 72`・コンパイル |
+| Ubuntu 24.04 arm64 | `Charless-linux-arm64.deb` | `63 63`・`63 64`・`63 66`・`63 69`・`63 72` |
+| macOS Apple Silicon | `Charless-macos-arm64.pkg` | `63 63`・`63 64`・`63 66`・`63 69`・`63 72` |
 
 [開発版の入手方法・インストール・削除](docs/install.md#デスクトップ版開発版) · [デスクトップ版のビルド](docs/release.md)
 
@@ -52,6 +52,8 @@ export PATH="$HOME/.local/bin:$PATH"
 開発版の `63 63 001.63` は、実行前に[構文とジャンプ先を検査](docs/usage.md#構文とジャンプ先を検査する開発版)します。成功時は何も表示せず、終了コードは `0` です。
 
 `63 64 001.63` で、バイト位置・命令名・引数を[命令一覧](docs/usage.md#命令一覧を表示する開発版)として確認できます。
+
+ファイルを作らずに試すには、`63 69`（PowerShell は `63.exe 69`）で[対話実行](docs/usage.md#対話実行する開発版)を開始します。入力した行をまたいでスタック・変数・ヒープが残ります。
 
 開発版では `63 72 001.63`（PowerShell は `63.exe 72 '001.63'`）で直接実行できます。実行ファイルは作成しません。[VM の使い方と Linux ARM64・macOS でのビルド](docs/vm.md)も参照してください。
 

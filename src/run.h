@@ -8,6 +8,7 @@
 #define CHARLESS_CHECK_COMMAND "63"
 #define CHARLESS_DISASSEMBLE_COMMAND "64"
 #define CHARLESS_FORMAT_COMMAND "66"
+#define CHARLESS_INTERACTIVE_COMMAND "69"
 #define CHARLESS_RUN_COMMAND "72"
 #define CHARLESS_WRITE_OPTION "77"
 
@@ -23,6 +24,7 @@ char *read_source(FILE *file);
 int check_source(FILE *file);
 int disassemble_source(FILE *file);
 int run_source(FILE *file);
+int run_interactive(int argc);
 // Consumes file. For overwrite, pass &snapshot to receive the original bytes
 // alongside the result. Both are caller-owned, or both NULL if unchanged.
 char *format_source(FILE *file, char **snapshot);

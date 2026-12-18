@@ -28,7 +28,7 @@ sh runtime/build.sh "$tmp/win_integer.inc" -DCHARLESS_PE64
 cc=${WINCC:-x86_64-w64-mingw32-gcc}
 flags=(-std=c11 -Wall -Wextra -municode -Os -s -static -Wl,--no-insert-timestamp)
 "$cc" "${flags[@]}" -I"$tmp" -DCHARLESS_PE64 -D__USE_MINGW_ANSI_STDIO=1 \
-    -o "$out/63.exe" windows/compiler.c src/{tokenizer,vm,run,format,utils}.c \
+    -o "$out/63.exe" windows/compiler.c src/{tokenizer,vm,run,repl,format,utils}.c \
     src/codegen/*.c
 "$cc" "${flags[@]}" -o "$out/path.exe" windows/path.c -ladvapi32 -luser32
 display=$version

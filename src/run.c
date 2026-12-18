@@ -355,6 +355,7 @@ static FILE *open_regular_input(const char *path, char *const *listing_args) {
 
 int source_command(int argc, char **argv) {
     if (argc < 2) fail(ERR_NO_INPUT);
+    if (!strcmp(argv[1], CHARLESS_INTERACTIVE_COMMAND)) return run_interactive(argc);
     int check = !strcmp(argv[1], CHARLESS_CHECK_COMMAND);
     int disassemble = !strcmp(argv[1], CHARLESS_DISASSEMBLE_COMMAND);
     char **listing_args = disassemble ? argv + 2 : NULL;
