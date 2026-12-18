@@ -1,12 +1,15 @@
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 #include "run.h"
 #include "vm.h"
 #include "utils.h"
+#include <limits.h>
+#include <stdint.h>
 #include <string.h>
 
 char *read_source(FILE *file) {
@@ -46,48 +49,104 @@ int check_source(FILE *file) {
     return 0;
 }
 
-static void print_string_operand(const Instruction *ins) {
-    fputs(" \"", stdout);
+// A finite file size limit applies to the resulting offset, not the number
+// of bytes written by this process. Inspect the offset without changing it.
+static uintmax_t listing_budget(void) {
+#ifndef _WIN32
+    struct rlimit limit;
+    struct stat st;
+    if (getrlimit(RLIMIT_FSIZE, &limit) || limit.rlim_cur == RLIM_INFINITY) return UINTMAX_MAX;
+    if (fstat(STDOUT_FILENO, &st)) return 0;
+    if (!S_ISREG(st.st_mode)) return UINTMAX_MAX;
+    int flags = fcntl(STDOUT_FILENO, F_GETFL);
+    if (flags < 0) return 0;
+    off_t start = (flags & O_APPEND) ? st.st_size : lseek(STDOUT_FILENO, 0, SEEK_CUR);
+    if (start < 0 || (uintmax_t)start >= limit.rlim_cur) return 0;
+    return limit.rlim_cur - (uintmax_t)start;
+#else
+    return UINTMAX_MAX;
+#endif
+}
+
+// Use the same renderer for the optional size check and the actual write.
+// Subtracting each chunk avoids both overflow and a second copy of the listing.
+static int listing_bytes(uintmax_t *remaining, const char *data, size_t len) {
+    if (!remaining) return fwrite(data, 1, len, stdout) == len && !ferror(stdout);
+    if (len > *remaining) return 0;
+    *remaining -= len;
+    return 1;
+}
+
+static int listing_number(uintmax_t *remaining, size_t value, int width) {
+    char digits[sizeof(size_t) * CHAR_BIT + 1];
+    int n = snprintf(digits, sizeof digits, "%0*zu", width, value);
+    return n > 0 && (size_t)n < sizeof digits && listing_bytes(remaining, digits, (size_t)n);
+}
+
+static int string_operand(uintmax_t *remaining, const Instruction *ins) {
+    if (!listing_bytes(remaining, " \"", 2)) return 0;
     for (size_t i = 0; i < ins->length; ++i) {
         unsigned char byte = (unsigned char)ins->data[i];
+        const char *escape;
+        char hex[5];
         switch (byte) {
-            case '\0': fputs("\\0", stdout); break;
-            case '\n': fputs("\\n", stdout); break;
-            case '\r': fputs("\\r", stdout); break;
-            case '\t': fputs("\\t", stdout); break;
-            case '"': fputs("\\\"", stdout); break;
-            case '\\': fputs("\\\\", stdout); break;
+            case '\0': escape = "\\0"; break;
+            case '\n': escape = "\\n"; break;
+            case '\r': escape = "\\r"; break;
+            case '\t': escape = "\\t"; break;
+            case '"': escape = "\\\""; break;
+            case '\\': escape = "\\\\"; break;
             default:
-                if (byte >= ' ' && byte <= '~') putchar(byte);
-                else printf("\\x%02X", (unsigned)byte);
+                if (byte >= ' ' && byte <= '~') {
+                    if (!listing_bytes(remaining, ins->data + i, 1)) return 0;
+                    continue;
+                }
+                if (snprintf(hex, sizeof hex, "\\x%02X", (unsigned)byte) != 4) return 0;
+                escape = hex;
         }
+        if (!listing_bytes(remaining, escape, strlen(escape))) return 0;
     }
-    putchar('"');
+    return listing_bytes(remaining, "\"", 1);
+}
+
+static int render_listing(const Program *program, uintmax_t *remaining) {
+    // The parser's final instruction represents EOF, with no bytes of its own.
+    for (size_t i = 0; i + 1 < program->count; ++i) {
+        const Instruction *ins = &program->items[i];
+        const char *name = opcode_name(ins->opcode);
+        if (!listing_number(remaining, ins->position - 1, 4) ||
+            !listing_bytes(remaining, "  ", 2) ||
+            !listing_bytes(remaining, name, strlen(name))) return 0;
+        switch (ins->opcode) {
+            case 10:
+                if (!string_operand(remaining, ins)) return 0;
+                break;
+            case 500:
+                if (!listing_bytes(remaining, " ", 1) ||
+                    !listing_bytes(remaining, ins->data, ins->length)) return 0;
+                break;
+            case 510: case 511:
+                if (!listing_bytes(remaining, " ", 1) ||
+                    !listing_number(remaining, ins->argument, 0)) return 0;
+                break;
+            case 700: case 701: case 702:
+                if (!listing_bytes(remaining, " ", 1) ||
+                    !listing_number(remaining, program->items[ins->argument].position - 1, 4)) return 0;
+                break;
+        }
+        if (!listing_bytes(remaining, "\n", 1)) return 0;
+    }
+    return 1;
 }
 
 int disassemble_source(FILE *file) {
     Program program = load_program(file);
     prepare_source_stdout();
-    // The parser's final instruction represents EOF, with no bytes of its own.
-    for (size_t i = 0; i + 1 < program.count; ++i) {
-        const Instruction *ins = &program.items[i];
-        printf("%04zu  %s", ins->position - 1, opcode_name(ins->opcode));
-        switch (ins->opcode) {
-            case 10: print_string_operand(ins); break;
-            case 500:
-                putchar(' ');
-                fwrite(ins->data, 1, ins->length, stdout);
-                break;
-            case 510: case 511: printf(" %zu", ins->argument); break;
-            case 700: case 701: case 702:
-                printf(" %04zu", program.items[ins->argument].position - 1);
-                break;
-        }
-        putchar('\n');
-        if (ferror(stdout)) break;
-    }
+    uintmax_t budget = listing_budget();
+    int fits = budget == UINTMAX_MAX || render_listing(&program, &budget);
+    int ok = fits && render_listing(&program, NULL) && !fflush(stdout);
     free_program(&program);
-    if (ferror(stdout) || fflush(stdout)) fail(ERR_WRITE);
+    if (!ok) fail(ERR_WRITE);
     return 0;
 }
 

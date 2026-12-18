@@ -6,6 +6,9 @@ import sys
 import tempfile
 import unittest
 
+if os.name == "posix":
+    import resource
+
 
 SAMPLES = Path(__file__).resolve().parent
 CLI = SAMPLES.parent / "63"
@@ -19,11 +22,15 @@ class Disassemble(unittest.TestCase):
         self.source = self.cwd / "例 64.63"
 
     def invoke(self, *args, listing=b"", error=b"", stdin=subprocess.DEVNULL,
-               stdout=subprocess.PIPE):
+               stdout=subprocess.PIPE, file_limit=None):
+        def limit_output():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
+
         missing = str(self.cwd / "missing")
         result = subprocess.run(
             [str(CLI), "64", *args], cwd=self.cwd, stdin=stdin, stdout=stdout,
             stderr=subprocess.PIPE, timeout=5,
+            preexec_fn=limit_output if file_limit is not None else None,
             env=dict(os.environ, PATH=missing, TMPDIR=missing, TEMP=missing, TMP=missing),
         )
         self.assertEqual(result.stderr, error + os.linesep.encode() if error else b"")
@@ -109,6 +116,53 @@ class Disassemble(unittest.TestCase):
     def test_output_failure_returns_numeric_diagnostic(self):
         with open("/dev/full", "wb") as output:
             self.listing(b"000", error=b"20050000", stdout=output)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file size limits")
+    def test_file_limit_rejects_whole_listing_before_first_byte(self):
+        dest = self.cwd / "listing"
+        for raw, limit in [(b"000", 8), (b"210200" * 3000, 16384),
+                           (b"500200990" + b"9" * 20000 + b"200", 8192)]:
+            with self.subTest(size=len(raw)):
+                self.source.write_bytes(raw)
+                with dest.open("wb") as out:
+                    self.invoke(self.source.name, stdout=out, file_limit=limit, error=b"20050000")
+                self.assertEqual(dest.stat().st_size, 0)
+                self.assertEqual(self.source.read_bytes(), raw)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file size limits")
+    def test_file_limit_uses_encoded_length_and_actual_write_position(self):
+        raw = b"010200325521010200" b"7002009900200"
+        expected = b'0000  PRINT_STRING "\\xFF\\n\\0"\n0018  JUMP 0000\n'
+        self.source.write_bytes(raw)
+        dest = self.cwd / "listing"
+        prefix = b"keep"
+        for mode, offset in [("ab", len(prefix)), ("r+b", 1)]:
+            for short in (True, False):
+                with self.subTest(mode=mode, short=short):
+                    dest.write_bytes(prefix)
+                    with dest.open(mode) as out:
+                        out.seek(0 if mode == "ab" else offset)
+                        self.invoke(self.source.name, stdout=out,
+                                    file_limit=offset + len(expected) - short,
+                                    error=b"20050000" if short else b"")
+                    self.assertEqual(dest.read_bytes(), prefix if short else prefix[:offset] + expected)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file size limits")
+    def test_file_limit_ignores_pipes_and_allows_empty_listing(self):
+        self.listing(b"000", b"0000  HALT\n", file_limit=0)
+        with tempfile.TemporaryFile() as out:
+            self.listing(b"", stdout=out, file_limit=0)
+            self.listing(b"0002005009901200", stdout=out, file_limit=0, error=b"320050010")
+            self.assertEqual(out.tell(), 0)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX closed pipe")
+    def test_closed_pipe_reports_write_error(self):
+        for raw in (b"000", b"010200" + b"3255" * 10000 + b"200"):
+            with self.subTest(size=len(raw)):
+                reader, writer = os.pipe()
+                os.close(reader)
+                with os.fdopen(writer, "wb") as out:
+                    self.listing(raw, stdout=out, error=b"20050000")
 
 
 if __name__ == "__main__":
