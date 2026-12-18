@@ -115,6 +115,93 @@ class Disassemble(unittest.TestCase):
             with self.subTest(args=args):
                 self.invoke(*args, error=error)
 
+    def test_argument_errors_protect_all_input_candidates(self):
+        raw = b"000"
+        self.source.write_bytes(raw)
+        alias = self.cwd / "diagnostics"
+        os.link(self.source, alias)
+        other = self.cwd / "other.63"
+        other.write_bytes(b"210200")
+        for args, code in [((self.source.name, "-s"), b"10050000"),
+                           (("-o", self.source.name), b"10050000"),
+                           ((self.source.name, other.name), b"10020000"),
+                           ((other.name, self.source.name), b"10020000"),
+                           ((alias.name,), b"10630000")]:
+            with self.subTest(args=args):
+                with self.source.open("ab") as err:
+                    self.invoke(*args, stderr=err, error=code)
+                self.assertEqual(self.source.read_bytes(), raw)
+                with alias.open("r+b") as out:
+                    self.invoke(*args, stdout=out, stderr=subprocess.STDOUT, error=code)
+                self.assertEqual(self.source.read_bytes(), raw)
+                with tempfile.TemporaryFile() as err:
+                    self.invoke(*args, stderr=err, error=code)
+                    err.seek(0)
+                    self.assertEqual(err.read(), code + os.linesep.encode())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file permissions")
+    def test_unreadable_input_preserved_on_open_failure(self):
+        raw = b"000"
+        self.source.write_bytes(raw)
+        alias = self.cwd / "alias"
+        alias.symlink_to(self.source)
+        self.source.chmod(0o200)
+        try:
+            if os.access(self.source, os.R_OK):
+                self.skipTest("user can read write-only files")
+            with alias.open("ab") as out:
+                self.invoke(self.source.name, stdout=out, stderr=subprocess.STDOUT, error=b"20010000")
+            with tempfile.TemporaryFile() as err:
+                self.invoke(self.source.name, stderr=err, error=b"20010000")
+                err.seek(0)
+                self.assertEqual(err.read(), b"20010000\n")
+        finally:
+            self.source.chmod(0o600)
+        self.assertEqual(self.source.read_bytes(), raw)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX diagnostic signals")
+    def test_closed_diagnostic_pipe_keeps_failure_status(self):
+        self.source.write_bytes(b"0002005009901200")
+        for args, code in [((), b"10010000"), (("missing.63",), b"20010000"),
+                           ((self.source.name,), b"320050010"), ((self.source.name, "-s"), b"10050000")]:
+            with self.subTest(args=args):
+                reader, writer = os.pipe()
+                os.close(reader)
+                with os.fdopen(writer, "wb") as err:
+                    self.invoke(*args, stderr=err, error=code)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file size limits")
+    def test_diagnostic_requires_space_for_the_entire_line(self):
+        self.source.write_bytes(b" " * 10000 + b"5009901200")
+        dest = self.cwd / "diagnostics"
+        prefix = b"keep"
+        for args, line in [((), b"10010000\n"), (("missing.63",), b"20010000\n"),
+                           ((self.source.name,), b"320050010004\n")]:
+            for mode, offset in [("ab", len(prefix)), ("r+b", 1)]:
+                for available in (0, len(line) - 1, len(line)):
+                    with self.subTest(args=args, mode=mode, available=available):
+                        dest.write_bytes(prefix)
+                        with dest.open(mode) as err:
+                            err.seek(0 if mode == "ab" else offset)
+                            self.invoke(*args, stderr=err, file_limit=offset + available, error=line[:-1])
+                        expected = prefix if available < len(line) else prefix[:offset] + line
+                        self.assertEqual(dest.read_bytes(), expected)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file size limits")
+    def test_listing_and_diagnostics_have_independent_file_positions(self):
+        self.source.write_bytes(b"000")
+        listing = self.cwd / "listing"
+        log = self.cwd / "error.log"
+        # An 11-byte HALT line cannot fit. A 9-byte diagnostic just fits
+        # the independent log, unless its prefix has already used a byte.
+        for prefix in (b"", b"x"):
+            listing.write_bytes(b"keep")
+            log.write_bytes(prefix)
+            with listing.open("ab") as out, log.open("ab") as err:
+                self.invoke(self.source.name, stdout=out, stderr=err, file_limit=9, error=b"20050000")
+            self.assertEqual(listing.read_bytes(), b"keep")
+            self.assertEqual(log.read_bytes(), prefix or b"20050000\n")
+
     def test_input_cannot_be_its_own_output(self):
         original = b"000"
         self.source.write_bytes(original)
@@ -274,6 +361,9 @@ class Disassemble(unittest.TestCase):
             self.invoke(self.source.name, stdout=out, error=b"20050000", cli=LIMIT_FAILURE_CLI)
         self.assertEqual(dest.read_bytes(), b"keep")
         self.invoke(self.source.name, listing=b"0000  HALT\n", cli=LIMIT_FAILURE_CLI)
+        with dest.open("ab") as err:
+            self.invoke("missing.63", stderr=err, error=b"20010000", cli=LIMIT_FAILURE_CLI)
+        self.assertEqual(dest.read_bytes(), b"keep")
         self.source.write_bytes(b"")
         with dest.open("ab") as out:
             self.invoke(self.source.name, stdout=out, error=b"20050000", cli=LIMIT_FAILURE_CLI)

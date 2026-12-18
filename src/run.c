@@ -1,5 +1,6 @@
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -112,6 +113,33 @@ static int same_file(const ListingFile *a, const ListingFile *b) {
 #endif
 }
 
+// Argument and open errors have no input stream to compare. Check every
+// possible input by metadata, including unreadable files and hard links.
+static int separate_from_candidates(const ListingFile *dest, SourceChar *const *args) {
+    for (; *args; ++args) {
+        ListingFile candidate = {.regular = 1};
+#ifdef _WIN32
+        HANDLE file = CreateFileW(*args, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (file == INVALID_HANDLE_VALUE) {
+            DWORD error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
+            return 0;
+        }
+        BOOL ok = GetFileInformationByHandle(file, &candidate.info);
+        CloseHandle(file);
+        if (!ok) return 0;
+#else
+        if (stat(*args, &candidate.info)) {
+            if (errno == ENOENT || errno == ENOTDIR) continue;
+            return 0;
+        }
+#endif
+        if (same_file(&candidate, dest)) return 0;
+    }
+    return 1;
+}
+
 // Lock the entire file, including future appends. Process-owned POSIX locks
 // also exclude siblings that inherited the same open file description.
 static int listing_lock(FILE *stream, int acquire) {
@@ -130,21 +158,24 @@ static int listing_lock(FILE *stream, int acquire) {
 
 // Only query the offset and size of a locked regular file. The file may
 // have grown between the identity check and acquisition of the lock.
-static int listing_budget(uintmax_t *budget) {
+static int output_budget(FILE *stream, uintmax_t *budget) {
     *budget = UINTMAX_MAX;
-#ifndef _WIN32
+#ifdef _WIN32
+    (void)stream;
+#else
     struct rlimit limit;
     if (getrlimit(RLIMIT_FSIZE, &limit)) return 0;
     if (limit.rlim_cur == RLIM_INFINITY) return 1;
-    int flags = fcntl(STDOUT_FILENO, F_GETFL);
+    int fd = fileno(stream);
+    int flags = fcntl(fd, F_GETFL);
     if (flags < 0) return 0;
     off_t start;
     if (flags & O_APPEND) {
         struct stat st;
-        if (fstat(STDOUT_FILENO, &st)) return 0;
+        if (fstat(fd, &st)) return 0;
         start = st.st_size;
     } else {
-        start = lseek(STDOUT_FILENO, 0, SEEK_CUR);
+        start = lseek(fd, 0, SEEK_CUR);
     }
     if (start < 0) return 0;
     *budget = (uintmax_t)start >= limit.rlim_cur ? 0 : limit.rlim_cur - (uintmax_t)start;
@@ -226,29 +257,39 @@ static int render_listing(const Program *program, uintmax_t *remaining) {
 // Hold the diagnostic lock until fail_at exits. This also protects errors
 // raised before the listing writer runs, such as malformed source or options.
 static _Noreturn void listing_error(Diagnostic d, const ListingFile *input,
-                                    const ListingFile *rejected_output) {
+                                    const ListingFile *rejected_output, SourceChar *const *args) {
     ListingFile dest = {0};
-    if (!inspect_file(stderr, &dest)) exit(EXIT_FAILURE);
+    if (!inspect_file(stderr, &dest) || !prepare_source_output(stderr)) exit(EXIT_FAILURE);
     if (dest.regular) {
+        if (args) {
+            if (!separate_from_candidates(&dest, args)) exit(EXIT_FAILURE);
+        } else if (!input || same_file(input, &dest)) {
+            exit(EXIT_FAILURE);
+        }
         // Never retry a rejected listing destination via stderr, even if a
         // competing writer has released its lock in the meantime.
-        if (!input || same_file(input, &dest) ||
-            (rejected_output && same_file(rejected_output, &dest)) ||
+        if ((rejected_output && same_file(rejected_output, &dest)) ||
             !listing_lock(stderr, 1)) exit(EXIT_FAILURE);
+        uintmax_t budget;
+        if (!output_budget(stderr, &budget)) exit(EXIT_FAILURE);
+        if (budget != UINTMAX_MAX) {
+            int length = snprintf(NULL, 0, CHARLESS_DIAGNOSTIC_FORMAT, d.code, d.opcode, d.position);
+            if (length < 0 || (uintmax_t)length > budget) exit(EXIT_FAILURE);
+        }
     }
     fail_at(d.code, d.opcode, d.position);
 }
 
-_Noreturn void source_command_error(int disassemble, int code) {
-    if (disassemble) listing_error((Diagnostic){code, 0, 0}, &(ListingFile){0}, NULL);
+_Noreturn void source_command_error(SourceChar *const *listing_args, int code) {
+    if (listing_args) listing_error((Diagnostic){code, 0, 0}, NULL, NULL, listing_args);
     fail(code);
 }
 
 static int write_listing(const Program *program, int regular) {
-    if (!prepare_source_stdout()) return 0;
+    if (!prepare_source_output(stdout)) return 0;
     if (regular && !listing_lock(stdout, 1)) return 0;
     uintmax_t budget = UINTMAX_MAX;
-    int ok = !regular || listing_budget(&budget);
+    int ok = !regular || output_budget(stdout, &budget);
     if (ok && budget != UINTMAX_MAX) ok = render_listing(program, &budget);
     if (ok) ok = render_listing(program, NULL);
     if (fflush(stdout) || ferror(stdout)) ok = 0;
@@ -274,7 +315,7 @@ int disassemble_source(FILE *file) {
         else if (!write_listing(&program, output.regular)) d.code = ERR_WRITE;
         free_program(&program);
     }
-    if (d.code) listing_error(d, input_ok ? &input : NULL, d.code == ERR_WRITE ? &output : NULL);
+    if (d.code) listing_error(d, input_ok ? &input : NULL, d.code == ERR_WRITE ? &output : NULL, NULL);
     return 0;
 }
 
@@ -296,18 +337,18 @@ int run_source(FILE *file) {
 #ifndef _WIN32
 // read_source needs a seekable file. Do not wait for a FIFO writer just to
 // reject the stream, and inspect the opened file rather than a path lookup.
-static FILE *open_regular_input(const char *path, int disassemble) {
+static FILE *open_regular_input(const char *path, char *const *listing_args) {
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
-    if (fd < 0) source_command_error(disassemble, ERR_OPEN_INPUT);
+    if (fd < 0) source_command_error(listing_args, ERR_OPEN_INPUT);
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
         close(fd);
-        source_command_error(disassemble, ERR_READ);
+        source_command_error(listing_args, ERR_READ);
     }
     FILE *file = fdopen(fd, "rb");
     if (!file) {
         close(fd);
-        source_command_error(disassemble, ERR_OPEN_INPUT);
+        source_command_error(listing_args, ERR_OPEN_INPUT);
     }
     return file;
 }
@@ -316,20 +357,21 @@ int source_command(int argc, char **argv) {
     if (argc < 2) fail(ERR_NO_INPUT);
     int check = !strcmp(argv[1], CHARLESS_CHECK_COMMAND);
     int disassemble = !strcmp(argv[1], CHARLESS_DISASSEMBLE_COMMAND);
+    char **listing_args = disassemble ? argv + 2 : NULL;
     int format = !strcmp(argv[1], CHARLESS_FORMAT_COMMAND);
     if (!check && !disassemble && !format && strcmp(argv[1], CHARLESS_RUN_COMMAND))
         fail(ERR_RUN_MODE);
     int write = format && argc > 2 && !strcmp(argv[2], CHARLESS_WRITE_OPTION);
     int first = 2 + write;
-    if (argc <= first) source_command_error(disassemble, ERR_NO_INPUT);
+    if (argc <= first) source_command_error(listing_args, ERR_NO_INPUT);
     for (int i = first; i < argc; ++i)
         if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "-o") || ends_with(argv[i], ".s"))
-            source_command_error(disassemble, ERR_RUN_MODE);
-    if (argc > first + 1) source_command_error(disassemble, ERR_MULTIPLE_INPUTS);
-    if (!ends_with(argv[first], ".63")) source_command_error(disassemble, ERR_EXTENSION);
+            source_command_error(listing_args, ERR_RUN_MODE);
+    if (argc > first + 1) source_command_error(listing_args, ERR_MULTIPLE_INPUTS);
+    if (!ends_with(argv[first], ".63")) source_command_error(listing_args, ERR_EXTENSION);
     if (write) return format_in_place(argv[first]);
     if (check || disassemble || format) {
-        FILE *input = open_regular_input(argv[first], disassemble);
+        FILE *input = open_regular_input(argv[first], listing_args);
         if (check) return check_source(input);
         if (disassemble) return disassemble_source(input);
         return print_formatted(input);

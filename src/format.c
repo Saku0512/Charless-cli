@@ -184,7 +184,7 @@ int source_matches(FILE *file, const char *snapshot) {
 int print_formatted(FILE *file) {
     char *output = format_source(file, NULL);
     size_t size = strlen(output);
-    if (!prepare_source_stdout()) {
+    if (!prepare_source_output(stdout)) {
         free(output);
         fail(ERR_WRITE);
     }
