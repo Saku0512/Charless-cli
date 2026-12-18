@@ -20,9 +20,9 @@ static void cleanup(void) {
     RemoveDirectoryW(stage);
 }
 
-static void full_path(const wchar_t *name, wchar_t *path, enum ErrorCode error) {
+static int full_path(const wchar_t *name, wchar_t *path) {
     DWORD n = GetFullPathNameW(name, MAX_PATH, path, NULL);
-    if (!n || n >= MAX_PATH) fail(error);
+    return n && n < MAX_PATH;
 }
 
 static BOOL file_info(const wchar_t *path, BY_HANDLE_FILE_INFORMATION *info) {
@@ -217,13 +217,13 @@ int wmain(int argc, wchar_t **argv) {
     int write_back = format && argc > 2 && !wcscmp(argv[2], L"" CHARLESS_WRITE_OPTION);
     for (int i = 1 + source_only + write_back; i < argc; ++i) {
         if (source_only && (!wcscmp(argv[i], L"-s") || !wcscmp(argv[i], L"-o")))
-            fail(ERR_RUN_MODE);
+            source_command_error(disassemble, ERR_RUN_MODE);
         if (!wcscmp(argv[i], L"-s")) emit = TRUE;
         else if (!wcscmp(argv[i], L"-o")) {
             if (++i == argc) fail(ERR_MISSING_OUTPUT);
             output = argv[i];
         } else if (inspect && is_assembly_extension(wcsrchr(argv[i], L'.'))) {
-            fail(ERR_RUN_MODE);
+            source_command_error(disassemble, ERR_RUN_MODE);
         } else if (!input) {
             input = argv[i];
         } else {
@@ -232,17 +232,17 @@ int wmain(int argc, wchar_t **argv) {
             multiple_inputs = TRUE;
         }
     }
-    if (multiple_inputs) fail(ERR_MULTIPLE_INPUTS);
-    if (!input) fail(ERR_NO_INPUT);
+    if (multiple_inputs) source_command_error(disassemble, ERR_MULTIPLE_INPUTS);
+    if (!input) source_command_error(disassemble, ERR_NO_INPUT);
     wchar_t src[MAX_PATH], dst[MAX_PATH], name[MAX_PATH];
-    full_path(input, src, ERR_OPEN_INPUT);
+    if (!full_path(input, src)) source_command_error(disassemble, ERR_OPEN_INPUT);
     const wchar_t *base = wcsrchr(src, L'\\');
-    if (!base) fail(ERR_EXTENSION);
+    if (!base) source_command_error(disassemble, ERR_EXTENSION);
     const wchar_t *ext = wcsrchr(++base, L'.');
     BOOL is_asm = is_assembly_extension(ext);
-    if (!is_asm && (!ext || wcscmp(ext, L".63"))) fail(ERR_EXTENSION);
+    if (!is_asm && (!ext || wcscmp(ext, L".63"))) source_command_error(disassemble, ERR_EXTENSION);
     if (source_only) {
-        if (is_asm) fail(ERR_RUN_MODE);
+        if (is_asm) source_command_error(disassemble, ERR_RUN_MODE);
         if (write_back) return format_in_place(src);
         FILE *file = _wfopen(src, L"rb");
         if (check) return check_source(file);
@@ -255,7 +255,7 @@ int wmain(int argc, wchar_t **argv) {
         wcscpy(name + (ext - base), L".s");
         output = name;
     }
-    full_path(output ? output : L"63.out.exe", dst, ERR_OPEN_OUTPUT);
+    if (!full_path(output ? output : L"63.out.exe", dst)) fail(ERR_OPEN_OUTPUT);
     check_output(src, dst);
     prepare(dst);
     if (is_asm) {

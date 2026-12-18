@@ -184,7 +184,10 @@ int source_matches(FILE *file, const char *snapshot) {
 int print_formatted(FILE *file) {
     char *output = format_source(file, NULL);
     size_t size = strlen(output);
-    prepare_source_stdout();
+    if (!prepare_source_stdout()) {
+        free(output);
+        fail(ERR_WRITE);
+    }
     size_t written = fwrite(output, 1, size, stdout);
     free(output);
     if (written != size || fflush(stdout) || ferror(stdout)) fail(ERR_WRITE);

@@ -24,18 +24,19 @@ class Disassemble(unittest.TestCase):
         self.source = self.cwd / "例 64.63"
 
     def invoke(self, *args, listing=b"", error=b"", stdin=subprocess.DEVNULL,
-               stdout=subprocess.PIPE, file_limit=None, cli=None):
+               stdout=subprocess.PIPE, stderr=subprocess.PIPE, file_limit=None, cli=None):
         def limit_output():
             resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
 
         missing = str(self.cwd / "missing")
         result = subprocess.run(
             [str(cli or CLI), "64", *args], cwd=self.cwd, stdin=stdin, stdout=stdout,
-            stderr=subprocess.PIPE, timeout=5,
+            stderr=stderr, timeout=5,
             preexec_fn=limit_output if file_limit is not None else None,
             env=dict(os.environ, PATH=missing, TMPDIR=missing, TEMP=missing, TMP=missing),
         )
-        self.assertEqual(result.stderr, error + os.linesep.encode() if error else b"")
+        if stderr == subprocess.PIPE:
+            self.assertEqual(result.stderr, error + os.linesep.encode() if error else b"")
         self.assertEqual(result.returncode, int(bool(error)))
         if stdout == subprocess.PIPE:
             self.assertEqual(result.stdout, listing)
@@ -132,6 +133,44 @@ class Disassemble(unittest.TestCase):
             self.invoke(self.source.name, stdout=out, error=b"320050010")
         self.assertEqual(self.source.read_bytes(), b"0002005009901200")
 
+    def test_merged_diagnostics_cannot_modify_input(self):
+        self.source.write_bytes(b"")
+        alias = self.cwd / "alias"
+        os.link(self.source, alias)
+        for raw, error in [(b"000", b"20060000"), (b"0002005009901200", b"320050010"),
+                           (b"000\x00", b"30010004")]:
+            for path in (self.source, alias):
+                with self.subTest(path=path.name, raw=raw):
+                    self.source.write_bytes(raw)
+                    with path.open("ab") as out:
+                        self.invoke(self.source.name, stdout=out, stderr=subprocess.STDOUT,
+                                    error=error)
+                    self.assertEqual(self.source.read_bytes(), raw)
+
+    def test_stderr_alone_aliases_input(self):
+        self.source.write_bytes(b"000")
+        with self.source.open("r+b") as err:
+            self.invoke(self.source.name, stderr=err, listing=b"0000  HALT\n")
+        self.assertEqual(self.source.read_bytes(), b"000")
+        raw = b"0002005009901200"
+        self.source.write_bytes(raw)
+        with self.source.open("r+b") as err:
+            self.invoke(self.source.name, stderr=err, error=b"320050010")
+        self.assertEqual(self.source.read_bytes(), raw)
+
+    def test_diagnostics_still_reach_safe_destinations(self):
+        raw = b"0002005009901200"
+        self.source.write_bytes(raw)
+        dest = self.cwd / "diagnostics"
+        expected = b"320050010" + os.linesep.encode()
+        with dest.open("wb") as err:
+            self.invoke(self.source.name, stderr=err, error=b"320050010")
+        self.assertEqual(dest.read_bytes(), expected)
+        with dest.open("wb") as out:
+            self.invoke(self.source.name, stdout=out, stderr=subprocess.STDOUT, error=b"320050010")
+        self.assertEqual(dest.read_bytes(), expected)
+        self.invoke(self.source.name, listing=expected, stderr=subprocess.STDOUT, error=b"320050010")
+
     def test_independent_file_output(self):
         self.source.write_bytes(b"000")
         dest = self.cwd / "listing"
@@ -149,8 +188,12 @@ class Disassemble(unittest.TestCase):
             # A child inheriting this same open file description must still
             # respect the parent's process-owned record lock.
             fcntl.lockf(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.invoke("missing.63", stdout=out, stderr=subprocess.STDOUT, error=b"20010000")
+            self.invoke("-o", stdout=out, stderr=subprocess.STDOUT, error=b"10050000")
             for limit in (None, 15):
                 self.invoke(self.source.name, stdout=out, error=b"20050000", file_limit=limit)
+                self.invoke(self.source.name, stdout=out, stderr=subprocess.STDOUT,
+                            error=b"20050000", file_limit=limit)
             self.assertEqual(out.tell(), 4)
             fcntl.lockf(out, fcntl.LOCK_UN)
             self.invoke(self.source.name, stdout=out, file_limit=15)
@@ -166,10 +209,37 @@ class Disassemble(unittest.TestCase):
         with dest.open("r+b") as holder, dest.open("ab") as out:
             # Lock a byte outside the write range to check whole-file exclusion.
             msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+            self.invoke("missing.63", stdout=out, stderr=subprocess.STDOUT, error=b"20010000")
+            self.invoke("-o", stdout=out, stderr=subprocess.STDOUT, error=b"10050000")
             self.invoke(self.source.name, stdout=out, error=b"20050000")
+            self.invoke(self.source.name, stdout=out, stderr=subprocess.STDOUT, error=b"20050000")
             msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
             self.invoke(self.source.name, stdout=out)
         self.assertEqual(dest.read_bytes(), b"keep0000  HALT\n")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file locks")
+    def test_diagnostics_respect_locks_even_before_output(self):
+        dest = self.cwd / "listing"
+        dest.write_bytes(b"keep")
+        alias = self.cwd / "alias"
+        os.link(dest, alias)
+        with dest.open("ab") as out, alias.open("ab") as err:
+            fcntl.lockf(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.source.write_bytes(b"000")
+            self.invoke(self.source.name, stdout=out, stderr=err, error=b"20050000")
+            self.source.write_bytes(b"0002005009901200")
+            self.invoke(self.source.name, stdout=out, stderr=subprocess.STDOUT, error=b"320050010")
+            self.invoke(self.source.name, stderr=err, error=b"320050010")
+        self.assertEqual(dest.read_bytes(), b"keep")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file size limits")
+    def test_merged_diagnostic_does_not_fill_rejected_output(self):
+        self.source.write_bytes(b"000")
+        dest = self.cwd / "listing"
+        with dest.open("wb") as out:
+            self.invoke(self.source.name, stdout=out, stderr=subprocess.STDOUT,
+                        error=b"20050000", file_limit=8)
+        self.assertEqual(dest.read_bytes(), b"")
 
     @unittest.skipUnless(os.name == "posix", "POSIX concurrent append")
     def test_concurrent_append_keeps_one_complete_listing(self):

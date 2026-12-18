@@ -6,7 +6,7 @@
 #include <signal.h>
 #endif
 
-#include "diagnostic.h"
+#include <stdio.h>
 #include "utils.h"
 
 // Function to check if a filename ends with a specific extension
@@ -18,13 +18,12 @@ int ends_with(const char *str, const char *suffix) {
     return strncmp(str + len_str - len_suffix, suffix, len_suffix) == 0;
 }
 
-void prepare_source_stdout(void) {
+int prepare_source_stdout(void) {
 #ifdef _WIN32
     // Keep line endings identical across platforms.
-    if (_setmode(_fileno(stdout), _O_BINARY) == -1) fail(ERR_WRITE);
+    return _setmode(_fileno(stdout), _O_BINARY) != -1;
 #else
     // Let the caller report EPIPE and EFBIG using the numeric diagnostic.
-    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR || signal(SIGXFSZ, SIG_IGN) == SIG_ERR)
-        fail(ERR_WRITE);
+    return signal(SIGPIPE, SIG_IGN) != SIG_ERR && signal(SIGXFSZ, SIG_IGN) != SIG_ERR;
 #endif
 }
