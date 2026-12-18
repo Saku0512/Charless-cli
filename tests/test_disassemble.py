@@ -7,11 +7,13 @@ import tempfile
 import unittest
 
 if os.name == "posix":
+    import fcntl
     import resource
 
 
 SAMPLES = Path(__file__).resolve().parent
 CLI = SAMPLES.parent / "63"
+LIMIT_FAILURE_CLI = None
 
 
 class Disassemble(unittest.TestCase):
@@ -22,13 +24,13 @@ class Disassemble(unittest.TestCase):
         self.source = self.cwd / "例 64.63"
 
     def invoke(self, *args, listing=b"", error=b"", stdin=subprocess.DEVNULL,
-               stdout=subprocess.PIPE, file_limit=None):
+               stdout=subprocess.PIPE, file_limit=None, cli=None):
         def limit_output():
             resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
 
         missing = str(self.cwd / "missing")
         result = subprocess.run(
-            [str(CLI), "64", *args], cwd=self.cwd, stdin=stdin, stdout=stdout,
+            [str(cli or CLI), "64", *args], cwd=self.cwd, stdin=stdin, stdout=stdout,
             stderr=subprocess.PIPE, timeout=5,
             preexec_fn=limit_output if file_limit is not None else None,
             env=dict(os.environ, PATH=missing, TMPDIR=missing, TEMP=missing, TMP=missing),
@@ -112,6 +114,100 @@ class Disassemble(unittest.TestCase):
             with self.subTest(args=args):
                 self.invoke(*args, error=error)
 
+    def test_input_cannot_be_its_own_output(self):
+        original = b"000"
+        self.source.write_bytes(original)
+        alias = self.cwd / "listing"
+        os.link(self.source, alias)
+        for path in (self.source, alias):
+            for mode in ("ab", "r+b"):
+                with self.subTest(path=path.name, mode=mode):
+                    self.source.write_bytes(original)
+                    with path.open(mode) as out:
+                        self.invoke(self.source.name, stdout=out, error=b"20060000")
+                    self.assertEqual(self.source.read_bytes(), original)
+        self.invoke(self.source.name, listing=b"0000  HALT\n")
+        self.source.write_bytes(b"0002005009901200")
+        with alias.open("ab") as out:
+            self.invoke(self.source.name, stdout=out, error=b"320050010")
+        self.assertEqual(self.source.read_bytes(), b"0002005009901200")
+
+    def test_independent_file_output(self):
+        self.source.write_bytes(b"000")
+        dest = self.cwd / "listing"
+        with dest.open("wb") as out:
+            self.invoke(self.source.name, stdout=out)
+            self.invoke(self.source.name, stdout=out)
+        self.assertEqual(dest.read_bytes(), b"0000  HALT\n" * 2)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file locks")
+    def test_busy_output_fails_without_writing(self):
+        self.source.write_bytes(b"000")
+        dest = self.cwd / "listing"
+        dest.write_bytes(b"keep")
+        with dest.open("ab") as out:
+            # A child inheriting this same open file description must still
+            # respect the parent's process-owned record lock.
+            fcntl.lockf(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for limit in (None, 15):
+                self.invoke(self.source.name, stdout=out, error=b"20050000", file_limit=limit)
+            self.assertEqual(out.tell(), 4)
+            fcntl.lockf(out, fcntl.LOCK_UN)
+            self.invoke(self.source.name, stdout=out, file_limit=15)
+        self.assertEqual(dest.read_bytes(), b"keep0000  HALT\n")
+
+    @unittest.skipUnless(os.name == "nt", "Windows byte-range locks")
+    def test_windows_busy_output_fails_without_writing(self):
+        import msvcrt
+
+        self.source.write_bytes(b"000")
+        dest = self.cwd / "listing"
+        dest.write_bytes(b"keep")
+        with dest.open("r+b") as holder, dest.open("ab") as out:
+            # Lock a byte outside the write range to check whole-file exclusion.
+            msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+            self.invoke(self.source.name, stdout=out, error=b"20050000")
+            msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
+            self.invoke(self.source.name, stdout=out)
+        self.assertEqual(dest.read_bytes(), b"keep0000  HALT\n")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX concurrent append")
+    def test_concurrent_append_keeps_one_complete_listing(self):
+        count = 100000
+        self.source.write_bytes(b"010200" + b"3255" * count + b"200")
+        expected = b'0000  PRINT_STRING "' + b"\\xFF" * count + b'"\n'
+        dest = self.cwd / "listing"
+        prefix = b"keep"
+        dest.write_bytes(prefix)
+
+        def limit():
+            cap = len(prefix) + len(expected) + 1024
+            resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap))
+
+        def start():
+            with dest.open("ab") as out:
+                return subprocess.Popen([str(CLI), "64", self.source.name], cwd=self.cwd,
+                                        stdout=out, stderr=subprocess.PIPE, preexec_fn=limit)
+
+        with start() as first, start() as second:
+            results = [(p.wait(timeout=10), p.stderr.read()) for p in (first, second)]
+        self.assertCountEqual(results, [(0, b""), (1, b"20050000\n")])
+        self.assertEqual(dest.read_bytes(), prefix + expected)
+
+    def test_limit_lookup_failure(self):
+        if LIMIT_FAILURE_CLI is None:
+            self.skipTest("requires the getrlimit failure test binary")
+        self.source.write_bytes(b"000")
+        dest = self.cwd / "listing"
+        dest.write_bytes(b"keep")
+        with dest.open("ab") as out:
+            self.invoke(self.source.name, stdout=out, error=b"20050000", cli=LIMIT_FAILURE_CLI)
+        self.assertEqual(dest.read_bytes(), b"keep")
+        self.invoke(self.source.name, listing=b"0000  HALT\n", cli=LIMIT_FAILURE_CLI)
+        self.source.write_bytes(b"")
+        with dest.open("ab") as out:
+            self.invoke(self.source.name, stdout=out, error=b"20050000", cli=LIMIT_FAILURE_CLI)
+
     @unittest.skipUnless(os.name == "posix" and Path("/dev/full").exists(), "requires /dev/full")
     def test_output_failure_returns_numeric_diagnostic(self):
         with open("/dev/full", "wb") as output:
@@ -168,4 +264,7 @@ class Disassemble(unittest.TestCase):
 if __name__ == "__main__":
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
         CLI = Path(sys.argv.pop(1)).resolve()
+    if len(sys.argv) > 1 and sys.argv[1] == "--limit-failure-cli":
+        del sys.argv[1]
+        LIMIT_FAILURE_CLI = Path(sys.argv.pop(1)).resolve()
     unittest.main()

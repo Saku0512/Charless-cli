@@ -4,6 +4,10 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <io.h>
 #endif
 #include "run.h"
 #include "vm.h"
@@ -49,23 +53,72 @@ int check_source(FILE *file) {
     return 0;
 }
 
-// A finite file size limit applies to the resulting offset, not the number
-// of bytes written by this process. Inspect the offset without changing it.
-static uintmax_t listing_budget(void) {
+// Inspect the open files before load_program consumes the input. Comparing
+// paths would miss aliases and inherited output handles.
+static int listing_destination(FILE *input, int *regular) {
+    if (!input) return ERR_OPEN_INPUT;
+#ifdef _WIN32
+    HANDLE out = (HANDLE)_get_osfhandle(_fileno(stdout));
+    DWORD type = GetFileType(out);
+    if (type == FILE_TYPE_UNKNOWN) return ERR_WRITE;
+    if (type != FILE_TYPE_DISK) return 0;
+    BY_HANDLE_FILE_INFORMATION src, dst;
+    if (!GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(input)), &src))
+        return ERR_READ;
+    if (!GetFileInformationByHandle(out, &dst)) return ERR_WRITE;
+    if (src.dwVolumeSerialNumber == dst.dwVolumeSerialNumber &&
+        src.nFileIndexHigh == dst.nFileIndexHigh && src.nFileIndexLow == dst.nFileIndexLow)
+        return ERR_SAME_FILE;
+#else
+    struct stat src, dst;
+    // Opening input can reuse fd 1 if the caller closed stdout.
+    if (fileno(input) == STDOUT_FILENO || fstat(STDOUT_FILENO, &dst)) return ERR_WRITE;
+    if (!S_ISREG(dst.st_mode)) return 0;
+    if (fstat(fileno(input), &src)) return ERR_READ;
+    if (src.st_dev == dst.st_dev && src.st_ino == dst.st_ino) return ERR_SAME_FILE;
+#endif
+    *regular = 1;
+    return 0;
+}
+
+// Lock the entire file, including future appends. Process-owned POSIX locks
+// also exclude siblings that inherited the same open file description.
+static int listing_lock(int acquire) {
+#ifdef _WIN32
+    HANDLE out = (HANDLE)_get_osfhandle(_fileno(stdout));
+    OVERLAPPED range = {0};
+    if (acquire)
+        return LockFileEx(out, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                          0, MAXDWORD, MAXDWORD, &range);
+    return UnlockFileEx(out, 0, MAXDWORD, MAXDWORD, &range);
+#else
+    struct flock range = {.l_type = acquire ? F_WRLCK : F_UNLCK, .l_whence = SEEK_SET};
+    return fcntl(STDOUT_FILENO, F_SETLK, &range) == 0;
+#endif
+}
+
+// Only query the offset and size of a locked regular file. The file may
+// have grown between the identity check and acquisition of the lock.
+static int listing_budget(uintmax_t *budget) {
+    *budget = UINTMAX_MAX;
 #ifndef _WIN32
     struct rlimit limit;
-    struct stat st;
-    if (getrlimit(RLIMIT_FSIZE, &limit) || limit.rlim_cur == RLIM_INFINITY) return UINTMAX_MAX;
-    if (fstat(STDOUT_FILENO, &st)) return 0;
-    if (!S_ISREG(st.st_mode)) return UINTMAX_MAX;
+    if (getrlimit(RLIMIT_FSIZE, &limit)) return 0;
+    if (limit.rlim_cur == RLIM_INFINITY) return 1;
     int flags = fcntl(STDOUT_FILENO, F_GETFL);
     if (flags < 0) return 0;
-    off_t start = (flags & O_APPEND) ? st.st_size : lseek(STDOUT_FILENO, 0, SEEK_CUR);
-    if (start < 0 || (uintmax_t)start >= limit.rlim_cur) return 0;
-    return limit.rlim_cur - (uintmax_t)start;
-#else
-    return UINTMAX_MAX;
+    off_t start;
+    if (flags & O_APPEND) {
+        struct stat st;
+        if (fstat(STDOUT_FILENO, &st)) return 0;
+        start = st.st_size;
+    } else {
+        start = lseek(STDOUT_FILENO, 0, SEEK_CUR);
+    }
+    if (start < 0) return 0;
+    *budget = (uintmax_t)start >= limit.rlim_cur ? 0 : limit.rlim_cur - (uintmax_t)start;
 #endif
+    return 1;
 }
 
 // Use the same renderer for the optional size check and the actual write.
@@ -140,11 +193,25 @@ static int render_listing(const Program *program, uintmax_t *remaining) {
 }
 
 int disassemble_source(FILE *file) {
+    int regular = 0;
+    int error = listing_destination(file, &regular);
     Program program = load_program(file);
+    // Preserve syntax diagnostics even when stdout is unavailable.
+    if (error) {
+        free_program(&program);
+        fail(error);
+    }
     prepare_source_stdout();
-    uintmax_t budget = listing_budget();
-    int fits = budget == UINTMAX_MAX || render_listing(&program, &budget);
-    int ok = fits && render_listing(&program, NULL) && !fflush(stdout);
+    if (regular && !listing_lock(1)) {
+        free_program(&program);
+        fail(ERR_WRITE);
+    }
+    uintmax_t budget = UINTMAX_MAX;
+    int ok = !regular || listing_budget(&budget);
+    if (ok && budget != UINTMAX_MAX) ok = render_listing(&program, &budget);
+    if (ok) ok = render_listing(&program, NULL);
+    if (fflush(stdout) || ferror(stdout)) ok = 0;
+    if (regular && !listing_lock(0)) ok = 0;
     free_program(&program);
     if (!ok) fail(ERR_WRITE);
     return 0;
