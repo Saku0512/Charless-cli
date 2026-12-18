@@ -1,14 +1,9 @@
 #include "run.h"
 #include "tokenizer.h"
+#include "utils.h"
 #include <ctype.h>
 #include <stdint.h>
 #include <string.h>
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#else
-#include <signal.h>
-#endif
 
 typedef struct {
     size_t comments; // formatted bytes before the instruction
@@ -189,14 +184,10 @@ int source_matches(FILE *file, const char *snapshot) {
 int print_formatted(FILE *file) {
     char *output = format_source(file, NULL);
     size_t size = strlen(output);
-#ifdef _WIN32
-    // CRT text mode would insert CRs after offsets have been finalized.
-    if (_setmode(_fileno(stdout), _O_BINARY) == -1) fail(ERR_WRITE);
-#else
-    // This command exits after printing. Report EFBIG and EPIPE numerically.
-    if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+    if (!prepare_source_output(stdout)) {
+        free(output);
         fail(ERR_WRITE);
-#endif
+    }
     size_t written = fwrite(output, 1, size, stdout);
     free(output);
     if (written != size || fflush(stdout) || ferror(stdout)) fail(ERR_WRITE);

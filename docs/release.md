@@ -30,7 +30,7 @@ Ubuntu x86-64 で、初回のみ次のツールをインストールします。
 sudo apt-get install python3 make gcc binutils gcc-mingw-w64-x86-64 fasm libc6-i386 nsis curl unzip
 ```
 
-リポジトリ直下で実行します。`make test` は Linux 版をビルドしてテストします。構文検査と整形のテストは Python 3 の標準ライブラリを使います。整形のテストには Git も必要です。Windows のインストールテストでは `python`、Linux・macOS では `python3` を使います。
+リポジトリ直下で実行します。`make test` は Linux 版をビルドしてテストします。構文検査、命令一覧、整形のテストは Python 3 の標準ライブラリを使います。整形のテストには Git も必要です。Windows のインストールテストでは `python`、Linux・macOS では `python3` を使います。
 
 ```sh
 make test

@@ -59,6 +59,7 @@ int main(int argc, char *argv[]) {
 
     // Parse command-line arguments
     if (argc > 1 && (!strcmp(argv[1], CHARLESS_CHECK_COMMAND) ||
+                     !strcmp(argv[1], CHARLESS_DISASSEMBLE_COMMAND) ||
                      !strcmp(argv[1], CHARLESS_RUN_COMMAND) ||
                      !strcmp(argv[1], CHARLESS_FORMAT_COMMAND)))
         return source_command(argc, argv);

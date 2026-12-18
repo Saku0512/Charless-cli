@@ -10,6 +10,44 @@ typedef struct {
     Diagnostic error;
 } Parser;
 
+const char *opcode_name(int opcode) {
+    switch (opcode) {
+        case 0: return "HALT";
+        case 10: return "PRINT_STRING";
+        case 20: return "PRINT";
+        case 30: return "PRINT_HEAP_STRING";
+        case 40: return "PRINT_CHAR";
+        case 100: return "READ_CHAR";
+        case 101: return "READ_INT";
+        case 102: return "READ_STRING";
+        case 210: return "NEWLINE";
+        case 500: return "PUSH";
+        case 501: return "POP";
+        case 510: return "STORE";
+        case 511: return "LOAD";
+        case 520: return "MALLOC";
+        case 521: return "FREE";
+        case 522: return "REALLOC";
+        case 523: return "STORE_INDIRECT";
+        case 524: return "LOAD_INDIRECT";
+        case 600: return "ADD";
+        case 601: return "SUB";
+        case 602: return "MUL";
+        case 603: return "DIV";
+        case 604: return "MOD";
+        case 700: return "JUMP";
+        case 701: return "JZ";
+        case 702: return "JNZ";
+        case 800: return "EQS";
+        case 801: return "EQN";
+        case 802: return "GT";
+        case 803: return "LT";
+        case 804: return "GTE";
+        case 805: return "LTE";
+        default: return NULL;
+    }
+}
+
 static size_t position(const Parser *p) {
     return (size_t)(p->cursor - p->source) + 1;
 }

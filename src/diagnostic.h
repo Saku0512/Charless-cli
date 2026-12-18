@@ -49,8 +49,10 @@ enum ErrorCode {
 };
 
 // Four digits, three digits, then a one-based byte position. Zero means unavailable.
+#define CHARLESS_DIAGNOSTIC_FORMAT "%04d%03d%zu\n"
+
 static inline _Noreturn void fail_at(enum ErrorCode code, int opcode, size_t position) {
-    fprintf(stderr, "%04d%03d%zu\n", (int)code, opcode, position);
+    fprintf(stderr, CHARLESS_DIAGNOSTIC_FORMAT, (int)code, opcode, position);
     exit(EXIT_FAILURE);
 }
 
