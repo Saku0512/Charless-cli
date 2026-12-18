@@ -46,6 +46,51 @@ int check_source(FILE *file) {
     return 0;
 }
 
+static void print_string_operand(const Instruction *ins) {
+    fputs(" \"", stdout);
+    for (size_t i = 0; i < ins->length; ++i) {
+        unsigned char byte = (unsigned char)ins->data[i];
+        switch (byte) {
+            case '\0': fputs("\\0", stdout); break;
+            case '\n': fputs("\\n", stdout); break;
+            case '\r': fputs("\\r", stdout); break;
+            case '\t': fputs("\\t", stdout); break;
+            case '"': fputs("\\\"", stdout); break;
+            case '\\': fputs("\\\\", stdout); break;
+            default:
+                if (byte >= ' ' && byte <= '~') putchar(byte);
+                else printf("\\x%02X", (unsigned)byte);
+        }
+    }
+    putchar('"');
+}
+
+int disassemble_source(FILE *file) {
+    Program program = load_program(file);
+    prepare_source_stdout();
+    // The parser's final instruction represents EOF, with no bytes of its own.
+    for (size_t i = 0; i + 1 < program.count; ++i) {
+        const Instruction *ins = &program.items[i];
+        printf("%04zu  %s", ins->position - 1, opcode_name(ins->opcode));
+        switch (ins->opcode) {
+            case 10: print_string_operand(ins); break;
+            case 500:
+                putchar(' ');
+                fwrite(ins->data, 1, ins->length, stdout);
+                break;
+            case 510: case 511: printf(" %zu", ins->argument); break;
+            case 700: case 701: case 702:
+                printf(" %04zu", program.items[ins->argument].position - 1);
+                break;
+        }
+        putchar('\n');
+        if (ferror(stdout)) break;
+    }
+    free_program(&program);
+    if (ferror(stdout) || fflush(stdout)) fail(ERR_WRITE);
+    return 0;
+}
+
 int run_source(FILE *file) {
     Program program = load_program(file);
     VM *vm = vm_create(&program, getchar, putchar);
@@ -83,8 +128,10 @@ static FILE *open_regular_input(const char *path) {
 int source_command(int argc, char **argv) {
     if (argc < 2) fail(ERR_NO_INPUT);
     int check = !strcmp(argv[1], CHARLESS_CHECK_COMMAND);
+    int disassemble = !strcmp(argv[1], CHARLESS_DISASSEMBLE_COMMAND);
     int format = !strcmp(argv[1], CHARLESS_FORMAT_COMMAND);
-    if (!check && !format && strcmp(argv[1], CHARLESS_RUN_COMMAND)) fail(ERR_RUN_MODE);
+    if (!check && !disassemble && !format && strcmp(argv[1], CHARLESS_RUN_COMMAND))
+        fail(ERR_RUN_MODE);
     int write = format && argc > 2 && !strcmp(argv[2], CHARLESS_WRITE_OPTION);
     int first = 2 + write;
     if (argc <= first) fail(ERR_NO_INPUT);
@@ -95,6 +142,7 @@ int source_command(int argc, char **argv) {
     if (!ends_with(argv[first], ".63")) fail(ERR_EXTENSION);
     if (write) return format_in_place(argv[first]);
     if (check) return check_source(open_regular_input(argv[first]));
+    if (disassemble) return disassemble_source(open_regular_input(argv[first]));
     if (format) return print_formatted(open_regular_input(argv[first]));
     return run_source(fopen(argv[first], "rb"));
 }

@@ -27,6 +27,8 @@ typedef struct {
 
 // Bytes of a comment at source (excluding LF), zero if absent, SIZE_MAX if unclosed.
 size_t comment_length(const char *source);
+// The language-spec mnemonic for an instruction, or NULL for an unknown opcode.
+const char *opcode_name(int opcode);
 
 // The program owns all operands. On failure no partial program survives.
 Diagnostic parse_program(Program *program, const char *source);

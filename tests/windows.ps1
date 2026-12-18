@@ -60,6 +60,8 @@ try {
     if ($cc -ne "$dir\63.exe") { throw 'Incorrect compiler path' }
     & $python "$PSScriptRoot\test_check.py" $cc --native
     if ($LASTEXITCODE) { throw 'Syntax check tests failed' }
+    & $python "$PSScriptRoot\test_disassemble.py" $cc
+    if ($LASTEXITCODE) { throw 'Disassembly tests failed' }
     & $python "$PSScriptRoot\test_format.py" $cc
     if ($LASTEXITCODE) { throw 'Formatter tests failed' }
     $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Charless.lnk'

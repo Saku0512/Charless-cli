@@ -210,8 +210,10 @@ int wmain(int argc, wchar_t **argv) {
     BOOL emit = FALSE;
     BOOL multiple_inputs = FALSE;
     int check = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_CHECK_COMMAND);
+    int disassemble = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_DISASSEMBLE_COMMAND);
     int format = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_FORMAT_COMMAND);
-    int source_only = check || format || (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_RUN_COMMAND));
+    int inspect = check || disassemble;
+    int source_only = inspect || format || (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_RUN_COMMAND));
     int write_back = format && argc > 2 && !wcscmp(argv[2], L"" CHARLESS_WRITE_OPTION);
     for (int i = 1 + source_only + write_back; i < argc; ++i) {
         if (source_only && (!wcscmp(argv[i], L"-s") || !wcscmp(argv[i], L"-o")))
@@ -220,13 +222,13 @@ int wmain(int argc, wchar_t **argv) {
         else if (!wcscmp(argv[i], L"-o")) {
             if (++i == argc) fail(ERR_MISSING_OUTPUT);
             output = argv[i];
-        } else if (check && is_assembly_extension(wcsrchr(argv[i], L'.'))) {
+        } else if (inspect && is_assembly_extension(wcsrchr(argv[i], L'.'))) {
             fail(ERR_RUN_MODE);
         } else if (!input) {
             input = argv[i];
         } else {
-            if (!check) fail(ERR_MULTIPLE_INPUTS);
-            // Inspect every check argument before reporting multiple inputs.
+            if (!inspect) fail(ERR_MULTIPLE_INPUTS);
+            // Check all arguments for unsupported options and extensions first.
             multiple_inputs = TRUE;
         }
     }
@@ -244,6 +246,7 @@ int wmain(int argc, wchar_t **argv) {
         if (write_back) return format_in_place(src);
         FILE *file = _wfopen(src, L"rb");
         if (check) return check_source(file);
+        if (disassemble) return disassemble_source(file);
         return format ? print_formatted(file) : run_source(file);
     }
     if (is_asm && emit) fail(ERR_ASM_MODE);

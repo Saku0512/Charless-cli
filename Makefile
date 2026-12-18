@@ -30,6 +30,7 @@ test-vm: vm tests/test_tokenizer_runner tests/test_vm_runner tests/test_windows_
 	./tests/test_vm_runner
 	sh tests/test_vm.sh "$(CURDIR)/build/vm/63"
 	python3 tests/test_check.py "$(CURDIR)/build/vm/63"
+	python3 tests/test_disassemble.py "$(CURDIR)/build/vm/63"
 	python3 tests/test_format.py "$(CURDIR)/build/vm/63"
 
 windows-setup:
@@ -57,6 +58,7 @@ test: all $(TEST_RUNNERS)
 	@./tests/test_windows_replace_runner
 	@sh tests/test_vm.sh "$(CURDIR)/63"
 	@python3 tests/test_check.py "$(CURDIR)/63" --native
+	@python3 tests/test_disassemble.py "$(CURDIR)/63"
 	@python3 tests/test_format.py "$(CURDIR)/63"
 	@echo ""
 	@sh tests/test_files.sh
