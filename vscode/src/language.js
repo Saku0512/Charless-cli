@@ -41,6 +41,11 @@ function digit(char) {
   return char >= '0' && char <= '9';
 }
 
+function commentAt(source, offset) {
+  if (source.startsWith('900200', offset)) return '900200';
+  if (source.startsWith('901200', offset)) return '901200';
+}
+
 // Highlight complete and partially typed instructions. The CLI owns validation.
 function scan(source) {
   const tokens = [];
@@ -58,8 +63,8 @@ function scan(source) {
   }
   while (cursor < source.length) {
     const start = cursor;
-    const comment = source.slice(cursor, cursor + 6);
-    if (comment === '900200' || comment === '901200') {
+    const comment = commentAt(source, cursor);
+    if (comment) {
       const multi = comment === '901200';
       const end = source.indexOf(multi ? comment : '\n', cursor + 6);
       cursor = end === -1 ? source.length : end + (multi ? 6 : 0);
@@ -72,7 +77,8 @@ function scan(source) {
     }
     if (take('200', 'operator') || take('990', 'macro')) continue;
 
-    while (cursor - start < 3 && digit(source[cursor])) cursor++;
+    cursor++;
+    while (cursor - start < 3 && digit(source[cursor]) && !commentAt(source, cursor)) cursor++;
     const opcodeEnd = cursor;
     const instruction = byOpcode.get(source.slice(start, cursor));
     if (instruction) mark(start, 'keyword');
@@ -99,15 +105,17 @@ function scan(source) {
     }
     commands.push({ start, end: cursor, opcodeEnd, complete, instruction });
   }
-  return { tokens, commands };
+  return { source, tokens, commands };
 }
 
-function completionRange({ tokens, commands }, offset) {
+function completionRange({ source, tokens, commands }, offset) {
   if (tokens.some(({ start, end, type, closed }) =>
-    type === 'comment' && offset >= start && (offset < end || (offset === end && !closed)))) {
+    type === 'comment' && offset > start && (offset < end || (offset === end && !closed)))) {
     return undefined;
   }
   const command = commands.find(({ start, end }) => start < offset && offset <= end);
+  const startOfPrefix = command && offset <= command.opcodeEnd ? command.start : offset;
+  if (startOfPrefix > 0 && !/[0-9 \t\r\n\v\f]/.test(source[startOfPrefix - 1])) return undefined;
   if (command) {
     if (offset <= command.opcodeEnd) {
       const { start, end, opcodeEnd, complete, instruction } = command;

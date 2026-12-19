@@ -37,25 +37,29 @@ function activate(context) {
     }, legend),
     vscode.languages.registerCompletionItemProvider(language, {
       provideCompletionItems(document, position) {
-        const offsets = completionRange(scanned(document), document.offsetAt(position));
+        const syntax = scanned(document);
+        const caret = document.offsetAt(position);
+        const offsets = completionRange(syntax, caret);
         if (!offsets) return [];
+        const prefix = syntax.source.slice(offsets.start, caret);
         const start = document.positionAt(offsets.start);
         const replaceCommand = new vscode.Range(start, document.positionAt(offsets.end));
-        return instructions.map((instruction) => {
-          const [opcode, name, description, operand] = instruction;
-          const item = new vscode.CompletionItem({ label: opcode, detail: ' ' + name, description },
-            vscode.CompletionItemKind.Keyword);
-          item.detail = description;
-          item.filterText = [opcode, name, description].join(' ');
-          if (offsets.instruction && offsets.instruction[3] === operand) {
-            item.range = new vscode.Range(start, document.positionAt(offsets.opcodeEnd));
-            item.insertText = opcode;
-          } else {
-            item.range = replaceCommand;
-            item.insertText = new vscode.SnippetString(instructionSnippet(instruction));
-          }
-          return item;
-        });
+        return instructions.filter(([opcode]) => opcode.startsWith(prefix))
+          .map((instruction) => {
+            const [opcode, name, description, operand] = instruction;
+            const item = new vscode.CompletionItem({ label: opcode, detail: ' ' + name, description },
+              vscode.CompletionItemKind.Keyword);
+            item.detail = description;
+            item.filterText = opcode;
+            if (offsets.instruction && offsets.instruction[3] === operand) {
+              item.range = new vscode.Range(start, document.positionAt(offsets.opcodeEnd));
+              item.insertText = opcode;
+            } else {
+              item.range = replaceCommand;
+              item.insertText = new vscode.SnippetString(instructionSnippet(instruction));
+            }
+            return item;
+          });
       },
     }, ...'0123456789'),
   );
@@ -70,6 +74,7 @@ function activate(context) {
     arguments: ['charless.cli.path'],
   };
   const jobs = new Map();
+  const scheduledVersions = new WeakMap();
 
   function cancel(key) {
     const job = jobs.get(key);
@@ -79,12 +84,14 @@ function activate(context) {
     jobs.delete(key);
   }
 
-  function schedule(document) {
+  function schedule(document, force = false) {
+    if (document.languageId !== language) return;
+    if (!force && scheduledVersions.get(document) === document.version) return;
+    scheduledVersions.set(document, document.version);
     const key = document.uri.toString();
     cancel(key);
-    diagnostics.delete(document.uri);
-    if (document.languageId !== language) return;
     if (!vscode.workspace.isTrusted) {
+      diagnostics.delete(document.uri);
       status.detail = 'CLI による構文検査は信頼済みワークスペースで利用できます。';
       return;
     }
@@ -99,9 +106,8 @@ function activate(context) {
     try {
       if (!isCurrent()) return;
       const source = document.getText();
-      const cli = vscode.workspace.getConfiguration('charless').get('cli.path') ||
-        (process.platform === 'win32' ? '63.exe' : '63');
-      const result = await checkSource(cli, source, job.controller.signal);
+      const setting = vscode.workspace.getConfiguration('charless').get('cli.path', '');
+      const result = await checkSource(setting, source, job.controller.signal);
       if (!isCurrent()) return;
       if (result) {
         const offsets = diagnosticOffsets(source, result);
@@ -111,11 +117,14 @@ function activate(context) {
         diagnostic.source = 'Charless';
         diagnostic.code = result.raw;
         diagnostics.set(document.uri, [diagnostic]);
+      } else {
+        diagnostics.delete(document.uri);
       }
       status.severity = vscode.LanguageStatusSeverity.Information;
       status.detail = 'Charless CLI で構文を検査します。';
     } catch (error) {
       if (!isCurrent()) return;
+      diagnostics.delete(document.uri);
       status.severity = vscode.LanguageStatusSeverity.Warning;
       status.detail = error.message;
     } finally {
@@ -124,22 +133,17 @@ function activate(context) {
   }
 
   function scheduleOpenDocuments() {
-    for (const document of vscode.workspace.textDocuments) {
-      if (document.languageId === language) schedule(document);
-    }
+    for (const document of vscode.workspace.textDocuments) schedule(document, true);
   }
   context.subscriptions.push(
     diagnostics,
     status,
     { dispose() { for (const key of jobs.keys()) cancel(key); } },
-    vscode.workspace.onDidOpenTextDocument((document) => {
-      if (document.languageId === language) schedule(document);
-    }),
-    vscode.workspace.onDidChangeTextDocument(({ document }) => {
-      if (document.languageId === language) schedule(document);
-    }),
+    vscode.workspace.onDidOpenTextDocument((document) => schedule(document)),
+    vscode.workspace.onDidChangeTextDocument(({ document }) => schedule(document)),
     vscode.workspace.onDidCloseTextDocument((document) => {
       cancel(document.uri.toString());
+      scheduledVersions.delete(document);
       diagnostics.delete(document.uri);
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {

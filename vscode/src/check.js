@@ -1,7 +1,7 @@
 'use strict';
 
 const { execFile } = require('node:child_process');
-const { mkdtemp, rm, writeFile } = require('node:fs/promises');
+const fs = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { isAbsolute, join } = require('node:path');
 const { promisify } = require('node:util');
@@ -9,6 +9,7 @@ const messages = require('./errors.json');
 
 const exec = promisify(execFile);
 const diagnosticWidths = { '3901': 6, '4000': 3, '4700': 3 };
+const positionedCheckErrors = new Set(['4000', '4700', '5256']);
 
 function parseDiagnostic(stderr) {
   const match = /^(\d{4})(\d{3})(\d+)$/.exec(stderr.trim());
@@ -19,8 +20,20 @@ function parseDiagnostic(stderr) {
   return { raw, code, opcode, position, message: messages[code] ?? 'Charless の構文検査エラー' };
 }
 
+function checkFailure(stderr) {
+  const diagnostic = parseDiagnostic(stderr);
+  if (!diagnostic) return undefined;
+  const { code, position, raw, message } = diagnostic;
+  if (position > 0 && (code.startsWith('3') || positionedCheckErrors.has(code))) return diagnostic;
+  const detail = `Charless CLI の構文検査に失敗しました（${raw} ${message}）。`;
+  if (code.startsWith('1')) {
+    throw new Error(detail + ' `63 63` に対応する v1.1.0 以降の CLI を指定してください。');
+  }
+  throw new Error(detail);
+}
+
 function diagnosticOffsets(source, { code, position }) {
-  if (position === 0) return { start: 0, end: source.length };
+  if (position < 1) return undefined;
   const bytes = Buffer.from(source, 'utf8');
   let index = position - 1;
   if (index > bytes.length) return undefined;
@@ -32,15 +45,20 @@ function diagnosticOffsets(source, { code, position }) {
   return { start, end: Math.min(start + width, source.length) };
 }
 
-async function checkSource(cli, source, signal) {
-  if (!/^[^/\\]+$/.test(cli) && !isAbsolute(cli)) {
-    throw new Error('Charless CLI の絶対パスを指定してください。');
-  }
+function cliExecutable(setting) {
+  const cli = setting.trim();
+  if (!cli) return process.platform === 'win32' ? '63.exe' : '63';
+  if (!isAbsolute(cli)) throw new Error('Charless CLI の絶対パスを指定してください。');
+  return cli;
+}
+
+async function checkSource(setting, source, signal) {
+  const cli = cliExecutable(setting);
   signal.throwIfAborted();
-  const cwd = await mkdtemp(join(tmpdir(), 'charless-vscode-'));
+  const cwd = await fs.mkdtemp(join(tmpdir(), 'charless-vscode-'));
   const input = join(cwd, 'buffer.63');
   try {
-    await writeFile(input, source, { encoding: 'utf8', signal });
+    await fs.writeFile(input, source, { encoding: 'utf8', signal });
     let output;
     try {
       output = await exec(cli, ['63', input], {
@@ -50,7 +68,7 @@ async function checkSource(cli, source, signal) {
       signal.throwIfAborted();
       if (error.code === 'ENOENT') throw new Error('Charless CLI が見つかりません。実行ファイルのパスを設定してください。');
       if (error.code === 1 && !error.stdout) {
-        const diagnostic = parseDiagnostic(error.stderr);
+        const diagnostic = checkFailure(error.stderr);
         if (diagnostic) return diagnostic;
       }
       if (error.killed) throw new Error('Charless CLI の構文検査が時間内に終了しませんでした。');
@@ -58,8 +76,9 @@ async function checkSource(cli, source, signal) {
     }
     if (output.stdout || output.stderr) throw new Error('Charless CLI が予期しない出力を返しました。');
   } finally {
-    await rm(cwd, { recursive: true, force: true, maxRetries: 3 });
+    // Other processes can hold the input open after the CLI exits.
+    await fs.rm(cwd, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
   }
 }
 
-module.exports = { checkSource, diagnosticOffsets, parseDiagnostic };
+module.exports = { checkSource, diagnosticOffsets, parseDiagnostic, checkFailure, cliExecutable };

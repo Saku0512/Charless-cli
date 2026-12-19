@@ -3,12 +3,13 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
+const fs = require('node:fs/promises');
 const { mkdtemp, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const test = require('node:test');
 const { completionRange, instructionSnippet, instructions, scan } = require('../src/language');
-const { checkSource, diagnosticOffsets, parseDiagnostic } = require('../src/check');
+const { checkSource, diagnosticOffsets, parseDiagnostic, checkFailure, cliExecutable } = require('../src/check');
 const messages = require('../src/errors.json');
 
 const root = resolve(__dirname, '../..');
@@ -46,9 +47,13 @@ test('補完で置換する範囲を、連結した命令や引数と区別す�
   assert.deepEqual(at('0202005002009901200', 6), { start: 6, end: 6 });
   assert.deepEqual(at('020200'), { start: 6, end: 6 });
   assert.deepEqual(at('901200x901200'), { start: 13, end: 13 });
+  assert.deepEqual(at('900200 コメント', 0), { start: 0, end: 0 });
+  assert.deepEqual(at('020200 900200 コメント', 7), { start: 7, end: 7 });
+  assert.deepEqual(at('020200901200コメント901200', 6), { start: 6, end: 6 });
+  assert.deepEqual(at('21900200 コメント', 2), { start: 0, end: 2 });
   for (const [source, offset] of [
     ['0102003200399', 10], ['500200990123', 12], ['500200', 6],
-    ['900200 020', 10], ['901200\n500200', 13],
+    ['900200 020', 10], ['901200\n500200', 13], ['PUSH', 4], ['加算', 2], ['PUSH50', 6],
   ]) assert.equal(at(source, offset), undefined);
 });
 
@@ -83,7 +88,7 @@ test('CLI の数値診断を分割し、UTF-8 バイト位置を編集範囲に�
     { start: incomplete.length, end: incomplete.length });
   assert.deepEqual(diagnosticOffsets('🐈', parseDiagnostic('30010001\r\n')), { start: 0, end: 2 });
   assert.deepEqual(diagnosticOffsets('🐈', parseDiagnostic('30010002')), { start: 0, end: 2 });
-  assert.deepEqual(diagnosticOffsets(source, parseDiagnostic('20010000')), { start: 0, end: source.length });
+  assert.equal(diagnosticOffsets(source, parseDiagnostic('20010000')), undefined);
   assert.equal(diagnosticOffsets(source, parseDiagnostic('30010009999')), undefined);
   assert.equal(parseDiagnostic('40009991\nCLI message'), undefined);
 });
@@ -105,4 +110,42 @@ test('VSIXに含むサンプルは構文検査に通り、連結した命令を�
 test('CLI が見つからないときはツールの失敗として返す', async () => {
   await assert.rejects(checkSource(join(root, 'does-not-exist', '63'), '999',
     new AbortController().signal), /CLI が見つかりません/);
+});
+
+test('CLI の引数・環境のエラーはソース診断に含めない', () => {
+  for (const raw of ['10020000', '10050000']) {
+    assert.throws(() => checkFailure(raw + '\n'), new RegExp(raw + '.*v1\\.1\\.0'));
+  }
+  for (const raw of ['20010000', '20040001', '80010000', '80010001', '40009990']) {
+    assert.throws(() => checkFailure(raw + '\n'), new RegExp(raw));
+  }
+  for (const raw of ['30010001', '40009991', '47007001', '525651110']) {
+    assert.equal(checkFailure(raw + '\n').raw, raw);
+  }
+});
+
+test('CLI の設定が空欄の場合だけ PATH を使う', () => {
+  assert.equal(cliExecutable('  \t '), process.platform === 'win32' ? '63.exe' : '63');
+  assert.equal(cliExecutable(' ' + cli + ' '), cli);
+  for (const invalid of ['.', '..', 'C:63.exe', '63', '63.exe', './63', 'bin/63']) {
+    assert.throws(() => cliExecutable(invalid), /絶対パス/);
+  }
+});
+
+test('一時ファイルを削除できなくても検査結果や失敗の理由を保持する', async (t) => {
+  const leftovers = [];
+  const cleanup = t.mock.method(fs, 'rm', async (directory) => {
+    leftovers.push(directory);
+    throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+  });
+  const signal = new AbortController().signal;
+  try {
+    assert.equal(await checkSource(cli, '020200', signal), undefined);
+    assert.equal((await checkSource(cli, '999200', signal)).raw, '40009991');
+    await assert.rejects(checkSource(join(root, 'does-not-exist', '63'), '999', signal), /CLI が見つかりません/);
+    assert.equal(leftovers.length, 3);
+  } finally {
+    cleanup.mock.restore();
+    await Promise.all(leftovers.map((directory) => rm(directory, { recursive: true, force: true })));
+  }
 });
