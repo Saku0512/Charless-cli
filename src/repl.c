@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
+#include <termios.h>
 #include <unistd.h>
 #else
 #include <fcntl.h>
@@ -21,9 +22,14 @@
 
 #define STEP_LIMIT 1000000
 
+// Linux N_TTY keeps 4095 bytes plus the delimiter in canonical mode.
+// At 4095 we cannot distinguish a complete line from a truncated prefix.
+#define CANONICAL_BOUNDARY 4095
+
 // Only the CLI owns stdin. Never let a VM read through a line boundary,
 // including when the operand is malformed or the decoder skips whitespace.
 static const unsigned char *operand;
+enum { SIGNAL_INTERRUPT = 1, TERMINAL_INTERRUPT };
 static volatile sig_atomic_t interrupted;
 #ifndef _WIN32
 // The single-threaded REPL needs at most one cancellable descriptor.
@@ -58,7 +64,7 @@ static int read_operand(void) {
 
 static void interrupt(int sig) {
     (void)sig;
-    interrupted = 1;
+    interrupted = SIGNAL_INTERRUPT;
 #ifndef _WIN32
     // close is async-signal-safe. No other thread can reuse the descriptor
     // before the interrupted call returns.
@@ -67,6 +73,15 @@ static void interrupt(int sig) {
     errno = saved;
 #endif
 }
+
+#ifdef __linux__
+// VINTR is delivered by the kernel. kill/raise do not flush terminal input.
+static void interrupt_with_origin(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    interrupt(sig);
+    if (info->si_code == SI_KERNEL) interrupted = TERMINAL_INTERRUPT;
+}
+#endif
 
 #ifndef _WIN32
 // Block SIGINT only between checking the flag and entering the wait. A signal
@@ -94,6 +109,9 @@ typedef struct {
     char *data;
     size_t size, capacity;
     int input_tty, prompt, discard;
+#ifdef __linux__
+    tcflag_t terminal_flags;
+#endif
     unsigned char bytes[4096];
     size_t next, end;
     int eof;
@@ -136,6 +154,15 @@ static int read_byte(Line *line, int *c) {
 }
 
 static void cancel_line(Line *line, int c, int prompt) {
+#ifdef __linux__
+    // After VINTR flushes the kernel queue, anything still pending there
+    // belongs to the next command. Our own read-ahead buffer is separate.
+    if (interrupted == TERMINAL_INTERRUPT && (line->terminal_flags & ISIG) &&
+        !(line->terminal_flags & NOFLSH) && line->next == line->end) {
+        line->discard = 0;
+        return;
+    }
+#endif
     if (c == '\n') {
         line->discard = 0;
         return;
@@ -167,6 +194,14 @@ static void cancel_line(Line *line, int c, int prompt) {
 // A line excludes its LF or CRLF. Keep the byte count to reject embedded NULs.
 static int read_line(Line *line, int prompt) {
     line->size = 0;
+#ifdef __linux__
+    if (line->input_tty) {
+        struct termios settings;
+        while (tcgetattr(STDIN_FILENO, &settings))
+            if (errno != EINTR) return ERR_READ;
+        line->terminal_flags = settings.c_lflag;
+    }
+#endif
     if (line->prompt && (fprintf(stderr, "%d> ", prompt) < 0 || fflush(stderr))) {
         if (!interrupted || errno != EINTR) return ERR_WRITE;
         clearerr(stderr);
@@ -193,6 +228,11 @@ static int read_line(Line *line, int prompt) {
             line->capacity = capacity;
         }
         if (c == EOF || c == '\n') {
+#ifdef __linux__
+            // Check the raw line before stripping CR, trimming or executing 63.
+            if ((line->terminal_flags & ICANON) && line->size >= CANONICAL_BOUNDARY)
+                return ERR_TERMINAL_LINE;
+#endif
             if (c == '\n' && line->size && line->data[line->size - 1] == '\r')
                 --line->size;
             line->data[line->size] = 0;
@@ -351,7 +391,12 @@ int run_interactive(int argc) {
     line.input_tty = isatty(STDIN_FILENO);
     line.prompt = line.input_tty && isatty(STDERR_FILENO);
     struct sigaction action = {0};
+#ifdef __linux__
+    action.sa_sigaction = interrupt_with_origin;
+    action.sa_flags = SA_SIGINFO;
+#else
     action.sa_handler = interrupt;
+#endif
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGINT, &action, NULL)) fail(ERR_READ);
 #endif
@@ -365,6 +410,7 @@ int run_interactive(int argc) {
         if (status == EOF) break;
         if (status) {
             d.code = status;
+            if (status == ERR_TERMINAL_LINE) d.position = CANONICAL_BOUNDARY;
         } else {
             char *token;
             char *nul = memchr(line.data, 0, line.size);

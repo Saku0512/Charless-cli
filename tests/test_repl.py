@@ -364,8 +364,7 @@ class Repl(unittest.TestCase):
             if args[0] == "69":
                 self.assertEqual(p.stderr.strip(), b"10050000")
 
-    @unittest.skipIf(os.name == "nt", "requires a POSIX pseudo-terminal")
-    def test_interactive_prompts_recovery_interrupt_and_eof(self):
+    def terminal(self, *, controlling=False, canonical=True, noflush=False):
         import pty
         import termios
         import time
@@ -376,9 +375,25 @@ class Repl(unittest.TestCase):
         attrs = termios.tcgetattr(slave)
         attrs[3] &= ~termios.ECHO
         attrs[1] &= ~termios.OPOST
+        if not canonical:
+            attrs[3] &= ~termios.ICANON
+            attrs[6][termios.VMIN] = 1
+            attrs[6][termios.VTIME] = 0
+        if controlling:
+            attrs[3] |= termios.ISIG
+            if noflush:
+                attrs[3] |= termios.NOFLSH
+            else:
+                attrs[3] &= ~termios.NOFLSH
         termios.tcsetattr(slave, termios.TCSANOW, attrs)
+
+        def take_terminal():
+            import fcntl
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
         p = subprocess.Popen([CLI, "69"], stdin=slave, stdout=slave, stderr=slave,
-                             cwd=self.cwd)
+                             cwd=self.cwd, preexec_fn=take_terminal if controlling else None)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
 
@@ -389,13 +404,18 @@ class Repl(unittest.TestCase):
                 if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
                     self.fail((got, data, p.poll()))
                 got += os.read(master, 4096)
-            self.assertEqual(got, data)
+                self.assertEqual(got, data[:len(got)])
 
         def send(line, response=b""):
             os.write(master, line + b"\n")
             expect(response + b"69> ")
 
         expect(b"69> ")
+        return p, master, expect, send
+
+    @unittest.skipIf(os.name == "nt", "requires a POSIX pseudo-terminal")
+    def test_interactive_prompts_recovery_interrupt_and_eof(self):
+        p, master, expect, send = self.terminal()
         send(ONE)
         send(b"999", b"40009991\n")
         send(LOOP, b"61027001\n")
@@ -412,6 +432,76 @@ class Repl(unittest.TestCase):
         send(ONE + b"520200" + SAVE)
         os.write(master, b"\x04")
         self.assertEqual(p.wait(timeout=10), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux terminal signals")
+    def test_vintr_preserves_immediate_next_command(self):
+        p, master, expect, send = self.terminal(controlling=True)
+        for op in (b"100", b"101", b"102"):
+            with self.subTest(op=op):
+                send(ONE)
+                os.write(master, op + b"200\n")
+                expect(op + b"> ")
+                # The line discipline discards the partial value, then queues
+                # PRINT before the REPL has a chance to process the signal.
+                os.write(master, b"63\x03" + PRINT + b"\n999\n")
+                expect(b"6102" + op + b"1\n69> 1\n69> 40009991\n69> ")
+                send(PRINT, b"50020201\n")
+        os.write(master, b"\x04")
+        self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux terminal signals")
+    def test_vintr_without_flush_discards_queued_value_only(self):
+        p, master, expect, send = self.terminal(controlling=True, noflush=True)
+        send(ONE)
+        os.write(master, b"101200\n")
+        expect(b"101> ")
+        # Queue the complete value before VINTR without letting the CLI read it.
+        p.send_signal(signal.SIGSTOP)
+        self.assertTrue(os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1]))
+        os.write(master, b"63\n\x03" + PRINT + b"\n")
+        p.send_signal(signal.SIGCONT)
+        expect(b"61021011\n69> 1\n69> ")
+        os.write(master, b"\x04")
+        self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical line limit")
+    def test_canonical_source_limit_precedes_execution_and_reset(self):
+        p, master, expect, send = self.terminal()
+        send(ONE.ljust(4094))
+        for line in (RESET.ljust(4095), ONE.ljust(4095) + b"999", PRINT.ljust(5000)):
+            send(line, b"61030004095\n")
+        send(PRINT, b"1\n")
+        send(PRINT, b"50020201\n")
+        os.write(master, b"\x04")
+        self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical line limit")
+    def test_canonical_value_limit_preserves_state(self):
+        p, master, expect, send = self.terminal()
+        os.write(master, b"101200020200\n")
+        expect(b"101> ")
+        send(b"9" * 4094, b"9" * 4094 + b"\n")
+        for op, value in [(b"100", b"265".ljust(4095)), (b"101", b"9" * 5000),
+                          (b"102", b"265".ljust(5000))]:
+            os.write(master, ONE + op + b"200" + PRINT + b"\n")
+            expect(op + b"> ")
+            send(value, b"6103" + op + b"14\n")
+            send(PRINT, b"1\n")
+        os.write(master, b"\x04")
+        self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux noncanonical terminal")
+    def test_noncanonical_long_lines_are_complete(self):
+        _, master, expect, send = self.terminal(canonical=False)
+        send(ONE.ljust(4095) + b"999", b"40009994096\n")
+        send(PRINT, b"50020201\n")
+        os.write(master, b"101200020200\n")
+        expect(b"101> ")
+        send(b"9" * 5000, b"9" * 5000 + b"\n")
+
+    def test_long_pipe_lines_are_complete(self):
+        self.session([ONE.ljust(4095) + b"999", PRINT, b"101200020200", b"9" * 5000],
+                     b"9" * 5000 + b"\n", b"40009994096\n50020201\n")
 
 
 if __name__ == "__main__":
