@@ -206,6 +206,8 @@ static BOOL is_assembly_extension(const wchar_t *ext) {
 }
 
 int wmain(int argc, wchar_t **argv) {
+    if (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_INTERACTIVE_COMMAND))
+        return run_interactive(argc);
     const wchar_t *input = NULL, *output = NULL;
     BOOL emit = FALSE;
     BOOL multiple_inputs = FALSE;

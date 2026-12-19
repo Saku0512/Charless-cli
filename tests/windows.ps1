@@ -62,6 +62,8 @@ try {
     if ($LASTEXITCODE) { throw 'Syntax check tests failed' }
     & $python "$PSScriptRoot\test_disassemble.py" $cc
     if ($LASTEXITCODE) { throw 'Disassembly tests failed' }
+    & $python "$PSScriptRoot\test_repl.py" $cc
+    if ($LASTEXITCODE) { throw 'Interactive tests failed' }
     & $python "$PSScriptRoot\test_format.py" $cc
     if ($LASTEXITCODE) { throw 'Formatter tests failed' }
     $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Charless.lnk'

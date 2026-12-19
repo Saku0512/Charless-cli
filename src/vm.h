@@ -7,9 +7,12 @@
 typedef struct VM VM;
 typedef enum { VM_RUNNING, VM_HALTED, VM_ERROR } VMStatus;
 
-// A VM borrows an immutable Program until vm_destroy. Callbacks follow
+// A VM borrows a Program until vm_set_program or vm_destroy. Callbacks follow
 // getchar/putchar conventions. No parse or step error exits the host.
 VM *vm_create(const Program *program, int (*read_char)(void), int (*write_char)(int));
+// Reset only the instruction cursor and diagnostic. NULL detaches the program
+// and leaves a halted VM with no current instruction, also valid at creation.
+void vm_set_program(VM *vm, const Program *program);
 void vm_destroy(VM *vm);
 VMStatus vm_step(VM *vm);
 const Instruction *vm_instruction(const VM *vm);

@@ -99,6 +99,7 @@ jobs:
           sudo apt-get install -y ./dist/*.deb
           python3 tests/test_format.py /usr/bin/63
           python3 tests/test_disassemble.py /usr/bin/63
+          python3 tests/test_repl.py /usr/bin/63
           output=$(/usr/bin/63 72 tests/003.63)
           test "$output" = 42
           if [ "$(uname -m)" = x86_64 ]; then
@@ -122,6 +123,7 @@ jobs:
           python3 tests/test_format.py /usr/local/bin/63
           python3 tests/test_check.py /usr/local/bin/63
           python3 tests/test_disassemble.py /usr/local/bin/63
+          python3 tests/test_repl.py /usr/local/bin/63
           output=$(/usr/local/bin/63 72 tests/003.63)
           test "$output" = 42
           python3 -c 'import subprocess; subprocess.run(["/Applications/Charless.app/Contents/MacOS/Charless", "--smoke-test"], timeout=90, check=True)'

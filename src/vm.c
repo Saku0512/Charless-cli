@@ -16,10 +16,17 @@ struct VM {
 VM *vm_create(const Program *program, int (*read_char)(void), int (*write_char)(int)) {
     VM *vm = calloc(1, sizeof(*vm));
     if (vm) {
-        vm->program = program;
+        vm_set_program(vm, program);
         vm->io = (Services){calloc, free, read_char, write_char};
     }
     return vm;
+}
+
+void vm_set_program(VM *vm, const Program *program) {
+    vm->program = program;
+    vm->pc = 0;
+    vm->status = program ? VM_RUNNING : VM_HALTED;
+    vm->error = 0;
 }
 
 void vm_destroy(VM *vm) {
@@ -117,11 +124,12 @@ VMStatus vm_step(VM *vm) {
 }
 
 const Instruction *vm_instruction(const VM *vm) {
-    return &vm->program->items[vm->pc];
+    return vm->program ? &vm->program->items[vm->pc] : NULL;
 }
 
 Diagnostic vm_location(const VM *vm) {
     const Instruction *ins = vm_instruction(vm);
+    if (!ins) return (Diagnostic){0};
     return (Diagnostic){vm->error, ins->opcode, ins->position};
 }
 

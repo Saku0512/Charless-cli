@@ -62,5 +62,33 @@ int main(void) {
         assert(vm_step(a) == VM_RUNNING && vm_location(a).position == 1);
     vm_destroy(a);
     free_program(&p);
+    // The program may be freed between fragments, even after an error or
+    // a stopped loop. Values and allocations must not borrow its storage.
+    a = vm_create(NULL, read_byte, write_byte);
+    assert(a && !vm_instruction(a) && vm_step(a) == VM_HALTED);
+    assert(!parse_program(&p, "5002009904220050020099012005202005102009901200600200").code);
+    vm_set_program(a, &p);
+    while (vm_step(a) == VM_RUNNING) {}
+    assert(vm_location(a).code == ERR_STACK_UNDERFLOW);
+    vm_set_program(a, NULL);
+    free_program(&p);
+    assert(vm_step(a) == VM_HALTED && !vm_instruction(a) && !vm_location(a).code);
+    assert(vm_stack(a, 0, buffer, sizeof buffer) && !strcmp(buffer, "42"));
+    assert(vm_variable(a, 1, buffer, sizeof buffer) && !strcmp(buffer, "4294967296"));
+    assert(vm_cell(a, 1ULL << 32, buffer, sizeof buffer) && !strcmp(buffer, "0"));
+    assert(!parse_program(&p, "7002009900200").code);
+    vm_set_program(a, &p);
+    assert(vm_step(a) == VM_RUNNING);
+    Program next;
+    assert(!parse_program(&next, "5112009901200521200020200").code);
+    vm_set_program(a, &next);
+    free_program(&p);
+    assert(!vm_location(a).code && vm_location(a).position == 1);
+    used = 0;
+    while (vm_step(a) == VM_RUNNING) {}
+    assert(!vm_location(a).code && !vm_depth(a) && !vm_block(a, 0, &count));
+    assert(used == 3 && !memcmp(output, "42\n", 3));
+    vm_destroy(a);
+    free_program(&next);
     puts("All VM step tests passed!");
 }

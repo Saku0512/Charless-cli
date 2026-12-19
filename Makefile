@@ -2,15 +2,15 @@ CC = gcc
 CFLAGS = -Wall -Wextra -std=c11 -g
 
 # --- Main Compiler ---
-VM_SRCS = src/tokenizer.c src/vm.c src/run.c src/format.c src/overwrite.c src/utils.c
+VM_SRCS = src/tokenizer.c src/vm.c src/run.c src/repl.c src/format.c src/overwrite.c src/utils.c
 SRCS_COMPILER = src/compiler.c src/linker.c src/codegen/codegen.c src/codegen/asm_header.c $(VM_SRCS)
 OBJS_COMPILER = $(SRCS_COMPILER:.c=.o)
 TARGET_COMPILER = 63
 
 # --- Test Configuration ---
 # Add new test runners here
-TEST_RUNNERS = tests/test_overwrite_runner tests/test_windows_replace_runner tests/test_tokenizer_runner tests/test_codegen_runner tests/test_vm_runner tests/test_listing_limit_runner
-TEST_OBJS = tests/test_overwrite.o tests/test_windows_replace.o tests/test_tokenizer.o tests/test_codegen.o tests/test_vm.o tests/test_listing_limit.o
+TEST_RUNNERS = tests/test_overwrite_runner tests/test_windows_replace_runner tests/test_tokenizer_runner tests/test_codegen_runner tests/test_vm_runner tests/test_listing_limit_runner tests/test_repl_interrupt_runner
+TEST_OBJS = tests/test_overwrite.o tests/test_windows_replace.o tests/test_tokenizer.o tests/test_codegen.o tests/test_vm.o tests/test_listing_limit.o tests/test_repl_interrupt.o
 DEPS = $(OBJS_COMPILER:.o=.d) $(TEST_OBJS:.o=.d)
 
 .PHONY: all clean test vm test-vm windows-setup
@@ -23,7 +23,7 @@ build/vm/63: $(VM_SRCS) src/tokenizer.h src/vm.h src/diagnostic.h src/utils.h sr
 	mkdir -p build/vm
 	$(CC) $(CFLAGS) -DCHARLESS_VM_ONLY -o $@ $(VM_SRCS)
 
-test-vm: vm tests/test_tokenizer_runner tests/test_vm_runner tests/test_windows_replace_runner tests/test_overwrite_runner tests/test_listing_limit_runner
+test-vm: vm tests/test_tokenizer_runner tests/test_vm_runner tests/test_windows_replace_runner tests/test_overwrite_runner tests/test_listing_limit_runner tests/test_repl_interrupt_runner
 	./tests/test_overwrite_runner
 	./tests/test_windows_replace_runner
 	./tests/test_tokenizer_runner
@@ -32,6 +32,7 @@ test-vm: vm tests/test_tokenizer_runner tests/test_vm_runner tests/test_windows_
 	python3 tests/test_check.py "$(CURDIR)/build/vm/63"
 	python3 tests/test_disassemble.py "$(CURDIR)/build/vm/63" --limit-failure-cli tests/test_listing_limit_runner
 	python3 tests/test_format.py "$(CURDIR)/build/vm/63"
+	python3 tests/test_repl.py "$(CURDIR)/build/vm/63" --interrupt-cli tests/test_repl_interrupt_runner
 
 windows-setup:
 	bash windows/build.sh
@@ -60,6 +61,7 @@ test: all $(TEST_RUNNERS)
 	@python3 tests/test_check.py "$(CURDIR)/63" --native
 	@python3 tests/test_disassemble.py "$(CURDIR)/63" --limit-failure-cli tests/test_listing_limit_runner
 	@python3 tests/test_format.py "$(CURDIR)/63"
+	@python3 tests/test_repl.py "$(CURDIR)/63" --interrupt-cli tests/test_repl_interrupt_runner
 	@echo ""
 	@sh tests/test_files.sh
 	@sh tests/test_input.sh
@@ -69,6 +71,9 @@ test: all $(TEST_RUNNERS)
 	@echo "--- All Tests Finished ---\n"
 
 tests/test_overwrite_runner: tests/test_overwrite.o $(filter-out src/overwrite.o,$(VM_SRCS:.c=.o))
+	$(CC) $(CFLAGS) -o $@ $^
+
+tests/test_repl_interrupt_runner: tests/test_repl_interrupt.o src/tokenizer.o src/vm.o src/utils.o
 	$(CC) $(CFLAGS) -o $@ $^
 
 tests/test_listing_limit_runner: tests/test_listing_limit.o $(filter-out src/run.o,$(VM_SRCS:.c=.o))
