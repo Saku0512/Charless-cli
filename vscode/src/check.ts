@@ -10,10 +10,20 @@ interface CliDiagnostic {
   readonly raw: string;
   readonly code: string;
   readonly opcode: string;
-  // One-based UTF-8 byte position, with zero for CLI-level errors.
+  // One-based position in the encoded source bytes, zero for CLI-level errors.
   readonly position: number;
   readonly message: string;
 }
+
+export interface SourceEncoding {
+  readonly name: string;
+  readonly encode: (text: string) => Uint8Array | PromiseLike<Uint8Array>;
+  readonly decode: (bytes: Uint8Array) => string | PromiseLike<string>;
+  // For a clean file, confirm that the editor did not normalize/replace bytes.
+  readonly savedBytes?: Uint8Array;
+}
+
+export class SourceEncodingError extends Error {}
 
 const exec = promisify(execFile);
 const messages: Readonly<Record<string, string>> = documentedErrors;
@@ -49,10 +59,74 @@ export function diagnosticOffsets(source: string, { code, position }: CliDiagnos
   if (index > bytes.length) return undefined;
   while (((bytes[index] ?? 0) & 0xc0) === 0x80) index--;
   const start = bytes.subarray(0, index).toString('utf8').length;
+  return rangeAt(source, code, start);
+}
+
+function rangeAt(source: string, code: string, start: number): TextOffsets {
   const char = source.codePointAt(start);
   if (char === undefined || char === 10 || char === 13) return { start, end: start };
   const width = diagnosticWidths[code] ?? (char > 0xffff ? 2 : 1);
   return { start, end: Math.min(start + width, source.length) };
+}
+
+// Encode only at Unicode scalar boundaries, using the same encoding as the
+// complete buffer. Binary search maps even a byte inside a multibyte character
+// (or a BOM) back to its first UTF-16 code unit.
+export async function encodedDiagnosticOffsets(source: string, diagnostic: CliDiagnostic,
+    encoding: SourceEncoding, signal: AbortSignal): Promise<TextOffsets | undefined> {
+  const { code, position } = diagnostic;
+  if (!Number.isSafeInteger(position) || position < 1) return undefined;
+  if (encoding.name === 'utf8') return diagnosticOffsets(source, diagnostic);
+  const bytes = await encoding.encode(source);
+  signal.throwIfAborted();
+  const target = position - 1;
+  if (target > bytes.length) return undefined;
+  if (target === bytes.length) return rangeAt(source, code, source.length);
+  const boundaries = [0];
+  let offset = 0;
+  for (const char of source) {
+    offset += char.length;
+    boundaries.push(offset);
+  }
+  let low = 0;
+  let high = boundaries.length - 1;
+  while (low < high) {
+    const mid = Math.floor((low + high + 1) / 2);
+    const prefix = await encoding.encode(source.slice(0, boundaries[mid]!));
+    signal.throwIfAborted();
+    if (prefix.length <= target) low = mid;
+    else high = mid - 1;
+  }
+  return rangeAt(source, code, boundaries[low]!);
+}
+
+async function sourceBytes(source: string, encoding: SourceEncoding | undefined,
+    signal: AbortSignal): Promise<Uint8Array> {
+  if (!encoding) return Buffer.from(source, 'utf8');
+  let bytes: Uint8Array;
+  let decoded: string;
+  try {
+    bytes = await encoding.encode(source);
+    signal.throwIfAborted();
+    // VS Code's generic decode rejects binary-like inputs (including NUL).
+    // For UTF-8 use Node's lossless text comparison so the CLI can diagnose
+    // invalid source bytes itself.
+    decoded = encoding.name === 'utf8'
+      ? Buffer.from(bytes).toString('utf8')
+      : await encoding.decode(bytes);
+  } catch (error) {
+    signal.throwIfAborted();
+    throw new SourceEncodingError(`文字コード ${encoding.name} の変換に失敗しました。`, { cause: error });
+  }
+  // A lossy encoding would otherwise report success against different text.
+  if (decoded !== source) {
+    throw new SourceEncodingError(`文字コード ${encoding.name} で文書を損失なく保存できません。文字コードを確認してください。`);
+  }
+  signal.throwIfAborted();
+  if (encoding.savedBytes && !Buffer.from(bytes).equals(encoding.savedBytes)) {
+    throw new SourceEncodingError('保存済みファイルとエディタのバイト列が一致しません。文字コードや改行を確認してください。');
+  }
+  return bytes;
 }
 
 export function cliExecutable(setting: unknown): string {
@@ -63,13 +137,16 @@ export function cliExecutable(setting: unknown): string {
   return cli;
 }
 
-export async function checkSource(setting: unknown, source: string, signal: AbortSignal): Promise<CliDiagnostic | undefined> {
+export async function checkSource(setting: unknown, source: string, signal: AbortSignal,
+    encoding?: SourceEncoding): Promise<CliDiagnostic | undefined> {
   const cli = cliExecutable(setting);
+  signal.throwIfAborted();
+  const bytes = await sourceBytes(source, encoding, signal);
   signal.throwIfAborted();
   const cwd = await fs.mkdtemp(join(tmpdir(), 'charless-vscode-'));
   const input = join(cwd, 'buffer.63');
   try {
-    await fs.writeFile(input, source, { encoding: 'utf8', signal });
+    await fs.writeFile(input, bytes, { signal });
     let output: { stdout: string; stderr: string };
     try {
       output = await exec(cli, ['63', input], {

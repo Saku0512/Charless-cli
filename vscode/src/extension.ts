@@ -1,13 +1,17 @@
 import * as vscode from 'vscode';
-import { checkSource, diagnosticOffsets } from './check';
+import { checkSource, encodedDiagnosticOffsets, SourceEncodingError, type SourceEncoding } from './check';
 import { completionRange, instructionSnippet, instructions, scan, tokenTypes, type SourceScan } from './language';
 
 interface VersionedScan extends SourceScan {
   readonly version: number;
 }
 
-interface ValidationJob {
+interface ValidationVersion {
   readonly version: number;
+  readonly encoding: string;
+}
+
+interface ValidationJob extends ValidationVersion {
   readonly controller: AbortController;
   readonly timer: ReturnType<typeof setTimeout>;
 }
@@ -82,7 +86,7 @@ export function activate(context: vscode.ExtensionContext): void {
     arguments: ['charless.cli.path'],
   };
   const jobs = new Map<string, ValidationJob>();
-  const scheduledVersions = new WeakMap<vscode.TextDocument, number>();
+  const scheduledVersions = new WeakMap<vscode.TextDocument, ValidationVersion>();
 
   function cancel(key: string): void {
     const job = jobs.get(key);
@@ -94,8 +98,10 @@ export function activate(context: vscode.ExtensionContext): void {
 
   function schedule(document: vscode.TextDocument, force = false): void {
     if (document.languageId !== language) return;
-    if (!force && scheduledVersions.get(document) === document.version) return;
-    scheduledVersions.set(document, document.version);
+    const version = { version: document.version, encoding: document.encoding };
+    const previous = scheduledVersions.get(document);
+    if (!force && previous?.version === version.version && previous.encoding === version.encoding) return;
+    scheduledVersions.set(document, version);
     const key = document.uri.toString();
     cancel(key);
     if (!vscode.workspace.isTrusted) {
@@ -104,7 +110,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     const job: ValidationJob = {
-      version: document.version,
+      ...version,
       controller: new AbortController(),
       timer: setTimeout(() => void validate(document, key, job), 250),
     };
@@ -113,15 +119,27 @@ export function activate(context: vscode.ExtensionContext): void {
 
   async function validate(document: vscode.TextDocument, key: string, job: ValidationJob): Promise<void> {
     const isCurrent = () => jobs.get(key) === job &&
-      !document.isClosed && document.languageId === language && document.version === job.version;
+      !document.isClosed && document.languageId === language && document.version === job.version &&
+      document.encoding === job.encoding;
     try {
       if (!isCurrent()) return;
       const source = document.getText();
       const setting = vscode.workspace.getConfiguration('charless').get<unknown>('cli.path', '');
-      const result = await checkSource(setting, source, job.controller.signal);
+      const format = { encoding: job.encoding };
+      const encoding: SourceEncoding = {
+        name: job.encoding,
+        encode: (text) => vscode.workspace.encode(text, format),
+        decode: (bytes) => vscode.workspace.decode(bytes, format),
+        ...(!document.isDirty && !document.isUntitled &&
+          (document.uri.scheme === 'file' || document.uri.scheme === 'vscode-remote')
+          ? { savedBytes: await vscode.workspace.fs.readFile(document.uri) } : {}),
+      };
+      if (!isCurrent()) return;
+      const result = await checkSource(setting, source, job.controller.signal, encoding);
       if (!isCurrent()) return;
       if (result) {
-        const offsets = diagnosticOffsets(source, result);
+        const offsets = await encodedDiagnosticOffsets(source, result, encoding, job.controller.signal);
+        if (!isCurrent()) return;
         if (!offsets) throw new Error('Charless CLI が文書外の診断位置を返しました。');
         const range = new vscode.Range(document.positionAt(offsets.start), document.positionAt(offsets.end));
         const diagnostic = new vscode.Diagnostic(range, result.message, vscode.DiagnosticSeverity.Error);
@@ -135,9 +153,18 @@ export function activate(context: vscode.ExtensionContext): void {
       status.detail = 'Charless CLI で構文を検査します。';
     } catch (error) {
       if (!isCurrent()) return;
-      diagnostics.delete(document.uri);
+      const message = error instanceof Error ? error.message : 'Charless CLI の構文検査に失敗しました。';
+      if (error instanceof SourceEncodingError) {
+        const warning = new vscode.Diagnostic(new vscode.Range(0, 0, 0, 0), message,
+          vscode.DiagnosticSeverity.Warning);
+        warning.source = 'Charless';
+        warning.code = 'encoding';
+        diagnostics.set(document.uri, [warning]);
+      } else {
+        diagnostics.delete(document.uri);
+      }
       status.severity = vscode.LanguageStatusSeverity.Warning;
-      status.detail = error instanceof Error ? error.message : 'Charless CLI の構文検査に失敗しました。';
+      status.detail = message;
     } finally {
       if (jobs.get(key) === job) jobs.delete(key);
     }

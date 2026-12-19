@@ -156,6 +156,10 @@ export async function run(): Promise<void> {
     ['500200990200', 3, '500', 12, '5002009901200'],
     ['012005002009901200', 1, '020', 5, '0202005002009901200'],
     ['012005002009901200', 2, '010', 5, '0102002972982005002009901200'],
+    ['01200210200', 1, '020', 5, '020200210200'],
+    ['01200210200', 2, '010', 5, '010200297298200210200'],
+    ['01200297210200', 1, '020', 8, '020200210200'],
+    ['012003210200', 1, '020', 6, '020200210200'],
   ] as const) {
     const completions = await complete(text, column);
     const item = completions.items.find((candidate) => completionLabel(candidate) === opcode);
@@ -189,13 +193,25 @@ export async function run(): Promise<void> {
     await writeFile(diagnosticFile, '40009991');
     await config.update('cli.path', fixture, vscode.ConfigurationTarget.Global);
     await waitForDiagnostic(document, '40009991');
-    const callsBeforeSave = await readFile(callsFile, 'utf8');
+    let callsBeforeSave = await readFile(callsFile, 'utf8');
     const versionBeforeSave = document.version;
     assert(await document.save());
     assert.equal(document.version, versionBeforeSave);
     await delay(700);
     assert.equal(await readFile(callsFile, 'utf8'), callsBeforeSave);
     assert.equal(vscode.languages.getDiagnostics(uri)[0]?.code, '40009991');
+
+    // Reopen identical ASCII contents with a different save encoding.
+    // The validation cache must not key solely on text/version.
+    const reopened = await vscode.workspace.openTextDocument(uri, { encoding: 'shiftjis' });
+    assert.equal(reopened, document);
+    assert.equal(reopened.encoding, 'shiftjis');
+    assert.equal(reopened.getText(), '999200');
+    const encodingDeadline = Date.now() + 8000;
+    while ((await readFile(callsFile, 'utf8')) === callsBeforeSave && Date.now() < encodingDeadline) await delay(50);
+    assert.equal(await readFile(callsFile, 'utf8'), callsBeforeSave + 'x');
+    callsBeforeSave += 'x';
+    await waitForDiagnostic(document, '40009991');
 
     await writeFile(diagnosticFile, '10020000');
     await replace('020200');
@@ -206,6 +222,43 @@ export async function run(): Promise<void> {
   }
 
   await config.update('cli.path', cli, vscode.ConfigurationTarget.Global);
+  // Use actual files and the stable VS Code encoding API rather than a mock.
+  const bomUri = vscode.Uri.joinPath(folder.uri, 'bom.63');
+  const bomBytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('020200')]);
+  await writeFile(bomUri.fsPath, bomBytes);
+  const bomDocument = await vscode.workspace.openTextDocument(bomUri);
+  assert.equal(bomDocument.encoding, 'utf8bom');
+  assert.equal(bomDocument.getText(), '020200');
+  const bomDiagnostic = await waitForDiagnostic(bomDocument, '30010001');
+  assert(bomDiagnostic.range.isEqual(new vscode.Range(0, 0, 0, 1)));
+  assert.deepEqual(await readFile(bomUri.fsPath), bomBytes);
+
+  const shiftUri = vscode.Uri.joinPath(folder.uri, 'shiftjis.63');
+  const shiftPrefix = Buffer.concat([Buffer.from('900200 '), Buffer.from([0x82, 0xa0]), Buffer.from('\n')]);
+  const shiftBytes = Buffer.concat([shiftPrefix, Buffer.from('70020099011200')]);
+  await writeFile(shiftUri.fsPath, shiftBytes);
+  const shiftDocument = await vscode.workspace.openTextDocument(shiftUri, { encoding: 'shiftjis' });
+  const shiftEditor = await vscode.window.showTextDocument(shiftDocument);
+  assert.equal(shiftDocument.encoding, 'shiftjis');
+  assert.equal(shiftDocument.getText(), '900200 あ\n70020099011200');
+  const jumpDiagnostic = await waitForDiagnostic(shiftDocument, '470070011');
+  assert(jumpDiagnostic.range.isEqual(new vscode.Range(1, 0, 1, 3)));
+  async function replaceShift(text: string): Promise<void> {
+    assert(await shiftEditor.edit((edit) => edit.replace(
+      new vscode.Range(0, 0, shiftDocument.lineCount - 1,
+        shiftDocument.lineAt(shiftDocument.lineCount - 1).text.length), text)));
+  }
+  await replaceShift('900200 🐈\n70020099010200');
+  const warning = await waitForDiagnostic(shiftDocument, 'encoding');
+  assert.equal(warning.severity, vscode.DiagnosticSeverity.Warning);
+  await replaceShift('900200 あ\n70020099010200');
+  const shiftDeadline = Date.now() + 8000;
+  while (vscode.languages.getDiagnostics(shiftUri).length && Date.now() < shiftDeadline) await delay(50);
+  assert.deepEqual(vscode.languages.getDiagnostics(shiftUri), []);
+  assert.equal(shiftDocument.isDirty, true);
+  assert.deepEqual(await readFile(shiftUri.fsPath), shiftBytes);
+  assert(await shiftDocument.save());
+  assert.deepEqual(await readFile(shiftUri.fsPath), Buffer.concat([shiftPrefix, Buffer.from('70020099010200')]));
   const closing = await vscode.workspace.openTextDocument({ language: 'charless', content: '999200' });
   await vscode.window.showTextDocument(closing);
   await waitForDiagnostic(closing, '40009991');

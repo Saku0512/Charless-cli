@@ -88,6 +88,15 @@ function commentAt(source: string, offset: number): '900200' | '901200' | undefi
   return undefined;
 }
 
+// Stop speculative operand parsing at a plausible existing command. A known
+// opcode (or comment) is stronger evidence than a
+// partially typed PRINT_STRING opcode.
+function commandBoundary(source: string, offset: number): boolean {
+  if (commentAt(source, offset)) return true;
+  const opcode = source.slice(offset, offset + 3);
+  return byOpcode.has(opcode) && (opcode === '000' || source.startsWith('200', offset + 3));
+}
+
 // Highlight complete and partially typed instructions. The CLI owns validation.
 export function scan(source: string): SourceScan {
   const tokens: Token[] = [];
@@ -149,17 +158,30 @@ export function scan(source: string): SourceScan {
       }
     } else if (hasSeparator && operand === 'string') {
       const operandStart = cursor;
-      // A delimiter can appear inside a length-prefixed byte.
+      // A delimiter can appear inside a length-prefixed byte. For a partial
+      // opcode, never consume a plausible following command as inferred data.
+      let protectedBoundary = false;
       while (!source.startsWith('200', cursor)) {
+        if (partialOpcode && commandBoundary(source, cursor)) {
+          protectedBoundary = true;
+          break;
+        }
         const width = source.charAt(cursor);
         if (!digit(width) || width === '0') break;
         const end = cursor + 1 + Number(width);
         cursor++;
-        while (cursor < end && digit(source.charAt(cursor))) cursor++;
-        if (cursor < end) break;
+        while (cursor < end && digit(source.charAt(cursor))) {
+          // A damaged length prefix can also precede an intact command.
+          if (partialOpcode && commandBoundary(source, cursor)) {
+            protectedBoundary = true;
+            break;
+          }
+          cursor++;
+        }
+        if (protectedBoundary || cursor < end) break;
       }
       // Discard an unsuccessful lookahead before marking any inferred data.
-      if (partialOpcode && !source.startsWith('200', cursor)) cursor = operandStart;
+      if (partialOpcode && !protectedBoundary && !source.startsWith('200', cursor)) cursor = operandStart;
       mark(operandStart, 'string');
       complete = take('200');
       if (complete) tail = { operand, needsSeparator: false };

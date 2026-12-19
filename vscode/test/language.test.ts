@@ -110,6 +110,35 @@ test('部分入力した文字列命令の未終端の先読みは後続の命�
   for (const offset of [1, 2]) assert.deepEqual(completionRange(syntax, offset), { start: 0, end: 5 });
 });
 
+test('部分文字列命令の先読みが成功しても後続の命令とコメントを保持する', async () => {
+  for (const [source, start, end, column, expected] of [
+    ['01200210200', 0, 5, 1, '020200210200'],
+    ['01200210200020200', 0, 5, 1, '020200210200020200'],
+    ['02020001200210200', 6, 11, 7, '020200020200210200'],
+    ['01200297210200', 0, 8, 1, '020200210200'],
+    ['012003210200', 0, 6, 1, '020200210200'],
+    ['01200900200 comment', 0, 5, 1, '020200900200 comment'],
+    ['01200901200x901200', 0, 5, 1, '020200901200x901200'],
+  ] as const) {
+    const range = completionRange(scan(source), column);
+    assert.deepEqual(range, { start, end }, source);
+    const result = source.slice(0, range.start) + '020200' + source.slice(range.end);
+    assert.equal(result, expected);
+    assert.equal(await checkSource(cli, result, new AbortController().signal), undefined);
+  }
+  // Every complete opcode is a possible successor, including HALT without a separator.
+  for (const instruction of instructions) {
+    const suffix = instructionSnippet(instruction)
+      .replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '');
+    assert.deepEqual(completionRange(scan('01200' + suffix), 1), { start: 0, end: 5 }, suffix);
+  }
+  assert.deepEqual(completionRange(scan('01200000'), 1), { start: 0, end: 5 });
+  // A complete PRINT_STRING opcode makes these same digits unambiguous.
+  assert.deepEqual(completionRange(scan('010200210200'), 2), {
+    start: 0, end: 12, opcodeEnd: 3, tail: { operand: 'string', needsSeparator: false },
+  });
+});
+
 test('全命令の補完結果をCLIの命令一覧で検証する', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'charless-snippets-'));
   const sample = join(cwd, 'all.63');
