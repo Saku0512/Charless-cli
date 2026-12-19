@@ -26,7 +26,7 @@ PATH 上に CLI があれば自動で利用します。別の場所にある場�
 
 ## ビルドとテスト
 
-Node.js 24 と npm を使います。リポジトリのルートで実行すると `vscode/charless.vsix` が生成されます。
+Node.js 24 と npm を使います。拡張とテストはTypeScriptで記述し、`npm --prefix vscode run typecheck` で型だけを検査できます。テストとVSIXのビルドでも型を検査します。リポジトリのルートで次を実行すると `vscode/charless.vsix` が生成されます。
 
 ```sh
 make vm

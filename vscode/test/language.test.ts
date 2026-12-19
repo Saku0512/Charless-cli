@@ -1,28 +1,31 @@
-'use strict';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFileSync, type PathLike } from 'node:fs';
+import fs, { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { completionRange, instructionSnippet, instructions, scan } from '../src/language';
+import { checkSource, diagnosticOffsets, parseDiagnostic, checkFailure, cliExecutable } from '../src/check';
+import messages from '../src/errors.json';
 
-const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
-const { readFileSync } = require('node:fs');
-const fs = require('node:fs/promises');
-const { mkdtemp, rm, writeFile } = require('node:fs/promises');
-const { tmpdir } = require('node:os');
-const { join, resolve } = require('node:path');
-const test = require('node:test');
-const { completionRange, instructionSnippet, instructions, scan } = require('../src/language');
-const { checkSource, diagnosticOffsets, parseDiagnostic, checkFailure, cliExecutable } = require('../src/check');
-const messages = require('../src/errors.json');
-
-const root = resolve(__dirname, '../..');
-const cli = resolve(process.env.CHARLESS_TEST_CLI || join(root, 'build/vm/63'));
+const root = resolve(__dirname, '../../..');
+const cli = resolve(process.env['CHARLESS_TEST_CLI'] || join(root, 'build/vm/63'));
 
 test('命令名とエラーの説明がCLIと仕様書に揃っている', () => {
   const tokenizer = readFileSync(join(root, 'src/tokenizer.c'), 'utf8');
   const names = [...tokenizer.matchAll(/case (\d+): return "([A-Z_]+)";/g)]
-    .map(([, opcode, name]) => [opcode.padStart(3, '0'), name]);
+    .map(([, opcode, name]) => {
+      assert(opcode && name);
+      return [opcode.padStart(3, '0'), name];
+    });
   assert.deepEqual(instructions.map(([opcode, name]) => [opcode, name]), names);
   const table = readFileSync(join(root, 'docs/errors.md'), 'utf8');
   assert.deepEqual(messages, Object.fromEntries([...table.matchAll(/^\| `(\d{4})` \| ([^|]+) \|/gm)]
-    .map(([, code, description]) => [code, description])));
+    .map(([, code, description]) => {
+      assert(code && description);
+      return [code, description];
+    })));
 });
 
 test('連続命令、数値、長さ付きデータ、複数行コメントを走査する', () => {
@@ -39,7 +42,7 @@ test('連続命令、数値、長さ付きデータ、複数行コメントを�
 });
 
 test('補完で置換する範囲を、連結した命令や引数と区別する', () => {
-  const at = (source, offset = source.length) => completionRange(scan(source), offset);
+  const at = (source: string, offset = source.length) => completionRange(scan(source), offset);
   assert.deepEqual(at('02020050'), { start: 6, end: 8 });
   assert.deepEqual(at('0202005002009901200020200', 8), {
     start: 6, end: 19, opcodeEnd: 9, instruction: instructions.find(([opcode]) => opcode === '500'),
@@ -54,7 +57,7 @@ test('補完で置換する範囲を、連結した命令や引数と区別す�
   for (const [source, offset] of [
     ['0102003200399', 10], ['500200990123', 12], ['500200', 6],
     ['900200 020', 10], ['901200\n500200', 13], ['PUSH', 4], ['加算', 2], ['PUSH50', 6],
-  ]) assert.equal(at(source, offset), undefined);
+  ] as const) assert.equal(at(source, offset), undefined);
 });
 
 test('全命令の補完結果をCLIの命令一覧で検証する', async () => {
@@ -78,18 +81,26 @@ test('CLI の数値診断を分割し、UTF-8 バイト位置を編集範囲に�
   const source = prefix + '999200';
   const signal = new AbortController().signal;
   const diagnosis = await checkSource(cli, source, signal);
+  assert(diagnosis);
   assert.deepEqual(diagnosis, {
     raw: '4000999' + (Buffer.byteLength(prefix) + 1),
     code: '4000', opcode: '999', position: Buffer.byteLength(prefix) + 1, message: messages['4000'],
   });
   assert.deepEqual(diagnosticOffsets(source, diagnosis), { start: prefix.length, end: prefix.length + 3 });
   const incomplete = prefix + '500';
-  assert.deepEqual(diagnosticOffsets(incomplete, await checkSource(cli, incomplete, signal)),
-    { start: incomplete.length, end: incomplete.length });
-  assert.deepEqual(diagnosticOffsets('🐈', parseDiagnostic('30010001\r\n')), { start: 0, end: 2 });
-  assert.deepEqual(diagnosticOffsets('🐈', parseDiagnostic('30010002')), { start: 0, end: 2 });
-  assert.equal(diagnosticOffsets(source, parseDiagnostic('20010000')), undefined);
-  assert.equal(diagnosticOffsets(source, parseDiagnostic('30010009999')), undefined);
+  const eof = await checkSource(cli, incomplete, signal);
+  assert(eof);
+  assert.deepEqual(diagnosticOffsets(incomplete, eof), { start: incomplete.length, end: incomplete.length });
+  for (const raw of ['30010001\r\n', '30010002']) {
+    const parsed = parseDiagnostic(raw);
+    assert(parsed);
+    assert.deepEqual(diagnosticOffsets('🐈', parsed), { start: 0, end: 2 });
+  }
+  for (const raw of ['20010000', '30010009999']) {
+    const parsed = parseDiagnostic(raw);
+    assert(parsed);
+    assert.equal(diagnosticOffsets(source, parsed), undefined);
+  }
   assert.equal(parseDiagnostic('40009991\nCLI message'), undefined);
 });
 
@@ -120,7 +131,7 @@ test('CLI の引数・環境のエラーはソース診断に含めない', () =
     assert.throws(() => checkFailure(raw + '\n'), new RegExp(raw));
   }
   for (const raw of ['30010001', '40009991', '47007001', '525651110']) {
-    assert.equal(checkFailure(raw + '\n').raw, raw);
+    assert.equal(checkFailure(raw + '\n')?.raw, raw);
   }
 });
 
@@ -130,18 +141,21 @@ test('CLI の設定が空欄の場合だけ PATH を使う', () => {
   for (const invalid of ['.', '..', 'C:63.exe', '63', '63.exe', './63', 'bin/63']) {
     assert.throws(() => cliExecutable(invalid), /絶対パス/);
   }
+  for (const invalid of [null, 63, { path: cli }]) {
+    assert.throws(() => cliExecutable(invalid), /絶対パス/);
+  }
 });
 
 test('一時ファイルを削除できなくても検査結果や失敗の理由を保持する', async (t) => {
-  const leftovers = [];
-  const cleanup = t.mock.method(fs, 'rm', async (directory) => {
+  const leftovers: PathLike[] = [];
+  const cleanup = t.mock.method(fs, 'rm', async (directory: PathLike) => {
     leftovers.push(directory);
     throw Object.assign(new Error('locked'), { code: 'EBUSY' });
   });
   const signal = new AbortController().signal;
   try {
     assert.equal(await checkSource(cli, '020200', signal), undefined);
-    assert.equal((await checkSource(cli, '999200', signal)).raw, '40009991');
+    assert.equal((await checkSource(cli, '999200', signal))?.raw, '40009991');
     await assert.rejects(checkSource(join(root, 'does-not-exist', '63'), '999', signal), /CLI が見つかりません/);
     assert.equal(leftovers.length, 3);
   } finally {

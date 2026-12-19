@@ -1,20 +1,17 @@
-'use strict';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { access, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { downloadAndUnzipVSCode, resolveCliPathFromVSCodeExecutablePath, runTests } from '@vscode/test-electron';
 
-const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
-const { access, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } = require('node:fs/promises');
-const { tmpdir } = require('node:os');
-const { dirname, join, resolve } = require('node:path');
-const { downloadAndUnzipVSCode, resolveCliPathFromVSCodeExecutablePath, runTests } =
-  require('@vscode/test-electron');
-
-async function main() {
-  const root = resolve(__dirname, '..');
-  const cli = resolve(process.env.CHARLESS_TEST_CLI || join(root, '../build/vm/63'));
+async function main(): Promise<void> {
+  const root = resolve(__dirname, '../..');
+  const cli = resolve(process.env['CHARLESS_TEST_CLI'] || join(root, '../build/vm/63'));
   const vsix = join(root, 'charless.vsix');
   await access(cli);
   await access(vsix);
-  const executable = process.env.VSCODE_EXECUTABLE || await downloadAndUnzipVSCode('1.151.0');
+  const executable = process.env['VSCODE_EXECUTABLE'] || await downloadAndUnzipVSCode('1.151.0');
   const directory = await mkdtemp(join(tmpdir(), 'charless-vscode-test-'));
   const extensions = join(directory, 'extensions');
   const workspace = join(directory, 'workspace');
@@ -57,7 +54,7 @@ async function main() {
   }
 }
 
-main().catch((error) => {
+main().catch((error: unknown) => {
   console.error(error);
   process.exitCode = 1;
 });

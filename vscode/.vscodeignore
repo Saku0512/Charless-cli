@@ -1,6 +1,9 @@
 .gitignore
 package-lock.json
+tsconfig.json
+src/**
 test/**
+out/test/**
 node_modules/**
 .vscode-test/**
 *.vsix

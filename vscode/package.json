@@ -14,7 +14,7 @@
     "vscode": "^1.85.0"
   },
   "categories": ["Programming Languages"],
-  "main": "./src/extension.js",
+  "main": "./out/src/extension.js",
   "extensionKind": ["workspace"],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -59,12 +59,18 @@
     }
   },
   "scripts": {
-    "test": "node --test test/*.test.js",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "npm run build && node --test \"out/test/*.test.js\"",
+    "vscode:prepublish": "npm run build",
     "package": "vsce package --out charless.vsix",
-    "test:vscode": "node test/run-vscode.js"
+    "test:vscode": "npm run build && node out/test/run-vscode.js"
   },
   "devDependencies": {
+    "@types/node": "18.19.130",
+    "@types/vscode": "1.85.0",
     "@vscode/test-electron": "4.0.0",
-    "@vscode/vsce": "4.1.1"
+    "@vscode/vsce": "4.1.1",
+    "typescript": "6.0.3"
   }
 }

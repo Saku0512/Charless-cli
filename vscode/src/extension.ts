@@ -1,16 +1,23 @@
-'use strict';
+import * as vscode from 'vscode';
+import { checkSource, diagnosticOffsets } from './check';
+import { completionRange, instructionSnippet, instructions, scan, tokenTypes, type SourceScan } from './language';
 
-const vscode = require('vscode');
-const { checkSource, diagnosticOffsets } = require('./check');
-const { completionRange, instructionSnippet, instructions, scan } = require('./language');
+interface VersionedScan extends SourceScan {
+  readonly version: number;
+}
+
+interface ValidationJob {
+  readonly version: number;
+  readonly controller: AbortController;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
 
 const language = 'charless';
-const tokenTypes = ['keyword', 'operator', 'macro', 'number', 'string', 'comment'];
-const legend = new vscode.SemanticTokensLegend(tokenTypes);
+const legend = new vscode.SemanticTokensLegend([...tokenTypes]);
 
-function activate(context) {
-  const documents = new WeakMap();
-  function scanned(document) {
+export function activate(context: vscode.ExtensionContext): void {
+  const documents = new WeakMap<vscode.TextDocument, VersionedScan>();
+  function scanned(document: vscode.TextDocument): VersionedScan {
     let cached = documents.get(document);
     if (cached?.version !== document.version) {
       cached = { version: document.version, ...scan(document.getText()) };
@@ -73,10 +80,10 @@ function activate(context) {
     title: 'CLI のパスを設定',
     arguments: ['charless.cli.path'],
   };
-  const jobs = new Map();
-  const scheduledVersions = new WeakMap();
+  const jobs = new Map<string, ValidationJob>();
+  const scheduledVersions = new WeakMap<vscode.TextDocument, number>();
 
-  function cancel(key) {
+  function cancel(key: string): void {
     const job = jobs.get(key);
     if (!job) return;
     clearTimeout(job.timer);
@@ -84,7 +91,7 @@ function activate(context) {
     jobs.delete(key);
   }
 
-  function schedule(document, force = false) {
+  function schedule(document: vscode.TextDocument, force = false): void {
     if (document.languageId !== language) return;
     if (!force && scheduledVersions.get(document) === document.version) return;
     scheduledVersions.set(document, document.version);
@@ -95,18 +102,21 @@ function activate(context) {
       status.detail = 'CLI による構文検査は信頼済みワークスペースで利用できます。';
       return;
     }
-    const job = { version: document.version, controller: new AbortController() };
-    job.timer = setTimeout(() => validate(document, key, job), 250);
+    const job: ValidationJob = {
+      version: document.version,
+      controller: new AbortController(),
+      timer: setTimeout(() => void validate(document, key, job), 250),
+    };
     jobs.set(key, job);
   }
 
-  async function validate(document, key, job) {
+  async function validate(document: vscode.TextDocument, key: string, job: ValidationJob): Promise<void> {
     const isCurrent = () => jobs.get(key) === job &&
       !document.isClosed && document.languageId === language && document.version === job.version;
     try {
       if (!isCurrent()) return;
       const source = document.getText();
-      const setting = vscode.workspace.getConfiguration('charless').get('cli.path', '');
+      const setting = vscode.workspace.getConfiguration('charless').get<unknown>('cli.path', '');
       const result = await checkSource(setting, source, job.controller.signal);
       if (!isCurrent()) return;
       if (result) {
@@ -126,7 +136,7 @@ function activate(context) {
       if (!isCurrent()) return;
       diagnostics.delete(document.uri);
       status.severity = vscode.LanguageStatusSeverity.Warning;
-      status.detail = error.message;
+      status.detail = error instanceof Error ? error.message : 'Charless CLI の構文検査に失敗しました。';
     } finally {
       if (jobs.get(key) === job) jobs.delete(key);
     }
@@ -153,5 +163,3 @@ function activate(context) {
   );
   scheduleOpenDocuments();
 }
-
-module.exports = { activate };

@@ -1,7 +1,43 @@
-'use strict';
+type Digit = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9';
+type Opcode = `${Digit}${Digit}${Digit}`;
+type OperandKind = 'number' | 'string';
+type Instruction = readonly [opcode: Opcode, name: string, description: string, operand?: OperandKind];
+
+export const tokenTypes = ['keyword', 'operator', 'macro', 'number', 'string', 'comment'] as const;
+type TokenType = (typeof tokenTypes)[number];
+type NonCommentTokenType = Exclude<TokenType, 'comment'>;
+const markerTokenTypes = { '200': 'operator', '990': 'macro' } as const;
+
+// Offsets count UTF-16 code units, as the VS Code document does.
+export interface TextOffsets {
+  readonly start: number;
+  readonly end: number;
+}
+
+type Token = TextOffsets & (
+  | { readonly type: NonCommentTokenType }
+  | { readonly type: 'comment'; readonly closed: boolean }
+);
+
+interface Command extends TextOffsets {
+  readonly opcodeEnd: number;
+  readonly complete: boolean;
+  readonly instruction: Instruction | undefined;
+}
+
+export interface SourceScan {
+  readonly source: string;
+  readonly tokens: readonly Token[];
+  readonly commands: readonly Command[];
+}
+
+type CompletionRange = TextOffsets & (
+  | { readonly instruction?: never; readonly opcodeEnd?: never }
+  | { readonly instruction: Instruction; readonly opcodeEnd: number }
+);
 
 // Names match the CLI listing. The final field identifies an inline operand.
-const instructions = [
+export const instructions: readonly Instruction[] = [
   ['000', 'HALT', '実行を終了する'],
   ['010', 'PRINT_STRING', '桁数付き文字コードの列を出力する', 'string'],
   ['020', 'PRINT', 'スタックの先頭を十進数で出力し、改行する'],
@@ -35,30 +71,31 @@ const instructions = [
   ['804', 'GTE', '下の値が上の値以上なら 1 を積む'],
   ['805', 'LTE', '下の値が上の値以下なら 1 を積む'],
 ];
-const byOpcode = new Map(instructions.map((instruction) => [instruction[0], instruction]));
+const byOpcode = new Map<string, Instruction>(instructions.map((instruction) => [instruction[0], instruction]));
 
-function digit(char) {
+function digit(char: string): boolean {
   return char >= '0' && char <= '9';
 }
 
-function commentAt(source, offset) {
+function commentAt(source: string, offset: number): '900200' | '901200' | undefined {
   if (source.startsWith('900200', offset)) return '900200';
   if (source.startsWith('901200', offset)) return '901200';
+  return undefined;
 }
 
 // Highlight complete and partially typed instructions. The CLI owns validation.
-function scan(source) {
-  const tokens = [];
-  const commands = [];
+export function scan(source: string): SourceScan {
+  const tokens: Token[] = [];
+  const commands: Command[] = [];
   let cursor = 0;
-  function mark(start, type) {
+  function mark(start: number, type: NonCommentTokenType): void {
     if (cursor > start) tokens.push({ start, end: cursor, type });
   }
-  function take(text, type) {
+  function take(text: keyof typeof markerTokenTypes): boolean {
     if (!source.startsWith(text, cursor)) return false;
     const start = cursor;
     cursor += text.length;
-    mark(start, type);
+    mark(start, markerTokenTypes[text]);
     return true;
   }
   while (cursor < source.length) {
@@ -71,51 +108,53 @@ function scan(source) {
       tokens.push({ start, end: cursor, type: 'comment', closed: multi && end !== -1 });
       continue;
     }
-    if (!digit(source[cursor])) {
+    if (!digit(source.charAt(cursor))) {
       cursor++;
       continue;
     }
-    if (take('200', 'operator') || take('990', 'macro')) continue;
+    if (take('200') || take('990')) continue;
 
     cursor++;
-    while (cursor - start < 3 && digit(source[cursor]) && !commentAt(source, cursor)) cursor++;
+    while (cursor - start < 3 && digit(source.charAt(cursor)) && !commentAt(source, cursor)) cursor++;
     const opcodeEnd = cursor;
     const instruction = byOpcode.get(source.slice(start, cursor));
     if (instruction) mark(start, 'keyword');
-    let complete = cursor - start === 3 && take('200', 'operator');
+    let complete = cursor - start === 3 && take('200');
     if (complete && instruction?.[3] === 'number') {
       complete = false;
-      if (take('990', 'macro')) {
+      if (take('990')) {
         const operand = cursor;
-        while (digit(source[cursor]) && !source.startsWith('200', cursor)) cursor++;
+        while (digit(source.charAt(cursor)) && !source.startsWith('200', cursor)) cursor++;
         mark(operand, 'number');
-        complete = take('200', 'operator');
+        complete = take('200');
       }
     } else if (complete && instruction?.[3] === 'string') {
       const operand = cursor;
       // A delimiter can appear inside a length-prefixed byte.
-      while (source[cursor] >= '1' && source[cursor] <= '9' && !source.startsWith('200', cursor)) {
-        const end = cursor + 1 + Number(source[cursor]);
+      while (!source.startsWith('200', cursor)) {
+        const width = source.charAt(cursor);
+        if (!digit(width) || width === '0') break;
+        const end = cursor + 1 + Number(width);
         cursor++;
-        while (cursor < end && digit(source[cursor])) cursor++;
+        while (cursor < end && digit(source.charAt(cursor))) cursor++;
         if (cursor < end) break;
       }
       mark(operand, 'string');
-      complete = take('200', 'operator');
+      complete = take('200');
     }
     commands.push({ start, end: cursor, opcodeEnd, complete, instruction });
   }
   return { source, tokens, commands };
 }
 
-function completionRange({ source, tokens, commands }, offset) {
-  if (tokens.some(({ start, end, type, closed }) =>
-    type === 'comment' && offset > start && (offset < end || (offset === end && !closed)))) {
+export function completionRange({ source, tokens, commands }: SourceScan, offset: number): CompletionRange | undefined {
+  if (tokens.some((token) => token.type === 'comment' && offset > token.start &&
+    (offset < token.end || (offset === token.end && !token.closed)))) {
     return undefined;
   }
   const command = commands.find(({ start, end }) => start < offset && offset <= end);
   const startOfPrefix = command && offset <= command.opcodeEnd ? command.start : offset;
-  if (startOfPrefix > 0 && !/[0-9 \t\r\n\v\f]/.test(source[startOfPrefix - 1])) return undefined;
+  if (startOfPrefix > 0 && !/[0-9 \t\r\n\v\f]/.test(source.charAt(startOfPrefix - 1))) return undefined;
   if (command) {
     if (offset <= command.opcodeEnd) {
       const { start, end, opcodeEnd, complete, instruction } = command;
@@ -126,7 +165,7 @@ function completionRange({ source, tokens, commands }, offset) {
   return { start: offset, end: offset };
 }
 
-function instructionSnippet([opcode, , , operand]) {
+export function instructionSnippet([opcode, , , operand]: Instruction): string {
   if (operand === 'string') return opcode + '200${1:297298}200$0';
   if (operand === 'number') {
     const defaultValue = opcode === '500' ? '1' : '0';
@@ -134,5 +173,3 @@ function instructionSnippet([opcode, , , operand]) {
   }
   return opcode + '200';
 }
-
-module.exports = { instructions, scan, completionRange, instructionSnippet };

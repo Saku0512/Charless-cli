@@ -38,7 +38,8 @@ jobs:
           cache-dependency-path: vscode/package-lock.json
       - run: make vm
       - run: npm --prefix vscode ci
-      - run: npm --prefix vscode test
+      - name: Type-check and test the extension
+        run: npm --prefix vscode test
       - run: npm --prefix vscode run package
       - run: xvfb-run -a npm --prefix vscode run test:vscode
       - uses: actions/upload-artifact@v4
