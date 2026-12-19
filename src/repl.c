@@ -163,7 +163,7 @@ static int terminal_flushed(const Line *line) {
 // Linux canonical reads return at most one record. VEOF after text makes
 // that text readable without LF; VEOF on an empty line returns zero bytes.
 // Resolve the cancelled record here, never by skipping a future newline.
-static int cancel_canonical_input(Line *line, int pending_value) {
+static int cancel_canonical_input(Line *line, int keep_complete_source) {
     line->discard = 0;
     for (;;) {
         // A second VINTR can also flush the queue between poll and read.
@@ -194,16 +194,17 @@ static int cancel_canonical_input(Line *line, int pending_value) {
             return ERR_INTERRUPTED;
         }
         if (line->bytes[n - 1] == '\n') {
-            if (!pending_value) {
+            if (keep_complete_source) {
                 // Keep this complete command for the next source prompt.
                 line->next = 0;
                 line->end = (size_t)n;
             }
             return ERR_INTERRUPTED;
         }
-        // Drop the VEOF fragment. A subsequent complete record belongs
-        // to the next command, even when an operand was interrupted.
-        pending_value = 0;
+        // As in read_line, VEOF after text splits a read, not a line.
+        // Without a terminal flush, VINTR leaves no marker in the queue.
+        // The next available record can still be part of this same line.
+        keep_complete_source = 0;
     }
 }
 #endif
@@ -219,8 +220,12 @@ static int cancel_line(Line *line, int c, int prompt) {
             line->discard = 0;
             return ERR_INTERRUPTED;
         }
-        if (line->terminal_flags & ICANON)
-            return cancel_canonical_input(line, prompt != 69 && !line->size && c == EOF);
+        if (line->terminal_flags & ICANON) {
+            // Only a fresh source prompt can retain a whole queued line.
+            // A prefix may already be in line->data or in the current byte.
+            int fresh_source = prompt == 69 && !line->size && c == EOF;
+            return cancel_canonical_input(line, fresh_source);
+        }
     }
 #endif
     if (!line->discard && !line->size && c == EOF) {

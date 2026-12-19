@@ -27,7 +27,9 @@ static ssize_t interrupt_read(int fd, void *buf, size_t size) {
     }
     int retry = !strcmp(mode, "veof-retry");
     int fail_read = !strcmp(mode, "veof-error");
-    if (calls == 3 && (!strcmp(mode, "pending") || retry || fail_read)) {
+    // In veof-consumed the prefix has already moved into line->data.
+    if ((calls == 3 && (!strcmp(mode, "pending") || retry || fail_read)) ||
+        (calls == 4 && !strcmp(mode, "veof-consumed"))) {
         // pselect reported a queued terminal value, but read was interrupted.
         fired = 1;
         raise(SIGINT);
