@@ -45,7 +45,7 @@ test('補完で置換する範囲を、連結した命令や引数と区別す�
   const at = (source: string, offset = source.length) => completionRange(scan(source), offset);
   assert.deepEqual(at('02020050'), { start: 6, end: 8 });
   assert.deepEqual(at('0202005002009901200020200', 8), {
-    start: 6, end: 19, opcodeEnd: 9, instruction: instructions.find(([opcode]) => opcode === '500'),
+    start: 6, end: 19, opcodeEnd: 9, tail: { operand: 'number', needsSeparator: false },
   });
   assert.deepEqual(at('0202005002009901200', 6), { start: 6, end: 6 });
   assert.deepEqual(at('020200'), { start: 6, end: 6 });
@@ -58,6 +58,35 @@ test('補完で置換する範囲を、連結した命令や引数と区別す�
     ['0102003200399', 10], ['500200990123', 12], ['500200', 6],
     ['900200 020', 10], ['901200\n500200', 13], ['PUSH', 4], ['加算', 2], ['PUSH50', 6],
   ] as const) assert.equal(at(source, offset), undefined);
+});
+
+test('部分入力の命令番号と予約語の境界を保つ', () => {
+  const source = '502009901200020200';
+  const syntax = scan(source);
+  assert.deepEqual(syntax.tokens.map(({ start, end, type }) => [type, source.slice(start, end)]), [
+    ['operator', '200'], ['macro', '990'], ['number', '1'], ['operator', '200'],
+    ['keyword', '020'], ['operator', '200'],
+  ]);
+  assert.deepEqual(completionRange(syntax, 2), {
+    start: 0, end: 12, opcodeEnd: 2, tail: { operand: 'number', needsSeparator: false },
+  });
+  assert.deepEqual(completionRange(scan('509901200'), 2), {
+    start: 0, end: 9, opcodeEnd: 2, tail: { operand: 'number', needsSeparator: true },
+  });
+  assert.deepEqual(completionRange(scan('02200'), 2), {
+    start: 0, end: 5, opcodeEnd: 2, tail: { operand: undefined, needsSeparator: false },
+  });
+  assert.deepEqual(completionRange(scan('01200297200210200'), 2), {
+    start: 0, end: 11, opcodeEnd: 2, tail: { operand: 'string', needsSeparator: false },
+  });
+  for (const text of ['200', '990']) {
+    for (const offset of [1, 2]) assert.equal(completionRange(scan(text), offset), undefined);
+  }
+  const halt = scan('00050');
+  assert.deepEqual(completionRange(halt, 3), { start: 3, end: 3 });
+  assert.deepEqual(completionRange(halt, 5), { start: 3, end: 5 });
+  assert.deepEqual(completionRange(scan('010200200'), 9), { start: 9, end: 9 });
+  assert.equal(completionRange(scan('500200990200'), 9), undefined);
 });
 
 test('全命令の補完結果をCLIの命令一覧で検証する', async () => {

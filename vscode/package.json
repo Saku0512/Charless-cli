@@ -60,7 +60,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc",
+    "build": "node scripts/clean.mts && tsc",
     "test": "npm run build && node --test \"out/test/*.test.js\"",
     "vscode:prepublish": "npm run build",
     "package": "vsce package --out charless.vsix",

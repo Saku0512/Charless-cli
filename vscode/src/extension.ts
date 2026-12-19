@@ -51,22 +51,23 @@ export function activate(context: vscode.ExtensionContext): void {
         const prefix = syntax.source.slice(offsets.start, caret);
         const start = document.positionAt(offsets.start);
         const replaceCommand = new vscode.Range(start, document.positionAt(offsets.end));
-        return instructions.filter(([opcode]) => opcode.startsWith(prefix))
+        const items = instructions.filter(([opcode]) => opcode.startsWith(prefix))
           .map((instruction) => {
             const [opcode, name, description, operand] = instruction;
             const item = new vscode.CompletionItem({ label: opcode, detail: ' ' + name, description },
               vscode.CompletionItemKind.Keyword);
             item.detail = description;
             item.filterText = opcode;
-            if (offsets.instruction && offsets.instruction[3] === operand) {
+            if (offsets.tail && offsets.tail.operand === operand) {
               item.range = new vscode.Range(start, document.positionAt(offsets.opcodeEnd));
-              item.insertText = opcode;
+              item.insertText = offsets.tail.needsSeparator ? opcode + '200' : opcode;
             } else {
               item.range = replaceCommand;
               item.insertText = new vscode.SnippetString(instructionSnippet(instruction));
             }
             return item;
           });
+        return new vscode.CompletionList(items, true);
       },
     }, ...'0123456789'),
   );

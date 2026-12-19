@@ -22,7 +22,12 @@ type Token = TextOffsets & (
 interface Command extends TextOffsets {
   readonly opcodeEnd: number;
   readonly complete: boolean;
-  readonly instruction: Instruction | undefined;
+  readonly tail: CommandTail | undefined;
+}
+
+interface CommandTail {
+  readonly operand: OperandKind | undefined;
+  readonly needsSeparator: boolean;
 }
 
 export interface SourceScan {
@@ -32,8 +37,8 @@ export interface SourceScan {
 }
 
 type CompletionRange = TextOffsets & (
-  | { readonly instruction?: never; readonly opcodeEnd?: never }
-  | { readonly instruction: Instruction; readonly opcodeEnd: number }
+  | { readonly tail?: never; readonly opcodeEnd?: never }
+  | { readonly tail: CommandTail; readonly opcodeEnd: number }
 );
 
 // Names match the CLI listing. The final field identifies an inline operand.
@@ -115,21 +120,33 @@ export function scan(source: string): SourceScan {
     if (take('200') || take('990')) continue;
 
     cursor++;
-    while (cursor - start < 3 && digit(source.charAt(cursor)) && !commentAt(source, cursor)) cursor++;
+    while (cursor - start < 3 && digit(source.charAt(cursor)) && !commentAt(source, cursor) &&
+           !source.startsWith('200', cursor) && !source.startsWith('990', cursor)) cursor++;
     const opcodeEnd = cursor;
-    const instruction = byOpcode.get(source.slice(start, cursor));
+    const opcode = source.slice(start, cursor);
+    const instruction = byOpcode.get(opcode);
     if (instruction) mark(start, 'keyword');
-    let complete = cursor - start === 3 && take('200');
-    if (complete && instruction?.[3] === 'number') {
+    const hasSeparator = take('200');
+    let operand = instruction?.[3];
+    // An explicit numeric prefix or the unique PRINT_STRING prefix identifies
+    // the operand while the opcode is still being edited.
+    if (opcode.length < 3) {
+      if (source.startsWith('990', cursor)) operand = 'number';
+      else if (opcode === '01' && hasSeparator) operand = 'string';
+    }
+    let complete = hasSeparator || instruction?.[0] === '000';
+    let tail: CommandTail | undefined;
+    if (operand === 'number') {
       complete = false;
       if (take('990')) {
-        const operand = cursor;
+        const operandStart = cursor;
         while (digit(source.charAt(cursor)) && !source.startsWith('200', cursor)) cursor++;
-        mark(operand, 'number');
+        mark(operandStart, 'number');
         complete = take('200');
+        tail = { operand, needsSeparator: !hasSeparator };
       }
-    } else if (complete && instruction?.[3] === 'string') {
-      const operand = cursor;
+    } else if (hasSeparator && operand === 'string') {
+      const operandStart = cursor;
       // A delimiter can appear inside a length-prefixed byte.
       while (!source.startsWith('200', cursor)) {
         const width = source.charAt(cursor);
@@ -139,28 +156,31 @@ export function scan(source: string): SourceScan {
         while (cursor < end && digit(source.charAt(cursor))) cursor++;
         if (cursor < end) break;
       }
-      mark(operand, 'string');
+      mark(operandStart, 'string');
       complete = take('200');
+      tail = { operand, needsSeparator: false };
+    } else if (hasSeparator) {
+      tail = { operand, needsSeparator: false };
     }
-    commands.push({ start, end: cursor, opcodeEnd, complete, instruction });
+    commands.push({ start, end: cursor, opcodeEnd, complete, tail });
   }
   return { source, tokens, commands };
 }
 
 export function completionRange({ source, tokens, commands }: SourceScan, offset: number): CompletionRange | undefined {
-  if (tokens.some((token) => token.type === 'comment' && offset > token.start &&
-    (offset < token.end || (offset === token.end && !token.closed)))) {
-    return undefined;
-  }
-  const command = commands.find(({ start, end }) => start < offset && offset <= end);
+  if (tokens.some((token) => {
+    if (offset <= token.start) return false;
+    if (token.type === 'comment') return offset < token.end || (offset === token.end && !token.closed);
+    return (token.type === 'operator' || token.type === 'macro') && offset < token.end;
+  })) return undefined;
+  const command = commands.find(({ start, end, complete }) =>
+    start < offset && (offset < end || (offset === end && !complete)));
   const startOfPrefix = command && offset <= command.opcodeEnd ? command.start : offset;
   if (startOfPrefix > 0 && !/[0-9 \t\r\n\v\f]/.test(source.charAt(startOfPrefix - 1))) return undefined;
   if (command) {
-    if (offset <= command.opcodeEnd) {
-      const { start, end, opcodeEnd, complete, instruction } = command;
-      return complete && instruction ? { start, end, opcodeEnd, instruction } : { start, end };
-    }
-    if (offset < command.end || !command.complete) return undefined;
+    const { start, end, opcodeEnd, tail } = command;
+    if (offset > opcodeEnd) return undefined;
+    return tail ? { start, end, opcodeEnd, tail } : { start, end };
   }
   return { start: offset, end: offset };
 }

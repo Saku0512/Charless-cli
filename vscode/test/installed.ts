@@ -91,14 +91,15 @@ export async function run(): Promise<void> {
   assert.equal(vscode.languages.getDiagnostics(uri).length, 0);
 
   await config.update('cli.path', join(uri.fsPath, 'missing'), vscode.ConfigurationTarget.Global);
-  async function complete(text: string, column = text.length): Promise<vscode.CompletionItem[]> {
+  async function complete(text: string, column = text.length): Promise<vscode.CompletionList> {
     await replace(text);
     const list = await vscode.commands.executeCommand<vscode.CompletionList>(
       'vscode.executeCompletionItemProvider', uri, new vscode.Position(0, column));
-    return list?.items ?? [];
+    return list ?? new vscode.CompletionList();
   }
   const suggestions = await complete('02020050');
-  const push = suggestions.find((item) => completionLabel(item) === '500');
+  assert.equal(suggestions.isIncomplete, true);
+  const push = suggestions.items.find((item) => completionLabel(item) === '500');
   assert(push?.insertText instanceof vscode.SnippetString);
   assert(push.range instanceof vscode.Range);
   assert.equal(push.detail, '指定した非負整数をスタックに積む');
@@ -109,24 +110,47 @@ export async function run(): Promise<void> {
   assert.equal(document.getText(editor.selection), '1');
 
   const existing = await complete('02020050020099017200020200', 7);
-  const store = existing.find((item) => completionLabel(item) === '510');
+  const store = existing.items.find((item) => completionLabel(item) === '510');
   assert(store?.range instanceof vscode.Range);
   assert.equal(store.insertText, '510');
   assert(store.range.isEqual(new vscode.Range(0, 6, 0, 9)));
 
   const newline = await complete('21');
-  assert.deepEqual(newline.map(completionLabel), ['210']);
-  assert.equal(newline[0]?.filterText, '210');
-  for (const text of ['PUSH', '加算', 'PUSH50']) assert.deepEqual(await complete(text), []);
+  assert.deepEqual(newline.items.map(completionLabel), ['210']);
+  assert.equal(newline.items[0]?.filterText, '210');
+  const narrow = await complete('50');
+  assert.equal(narrow.isIncomplete, true);
+  assert.deepEqual(narrow.items.map(completionLabel), ['500', '501']);
+  const expanded = await complete('5');
+  assert.deepEqual(expanded.items.map(completionLabel), ['500', '501', '510', '511', '520', '521', '522', '523', '524']);
+  for (const text of ['59', 'PUSH', '加算', 'PUSH50']) assert.deepEqual((await complete(text)).items, []);
   const beforeComment = await complete('020200901200 コメント 901200', 6);
-  const append = beforeComment.find((item) => completionLabel(item) === '210');
+  const append = beforeComment.items.find((item) => completionLabel(item) === '210');
   assert(append?.range instanceof vscode.Range);
   assert(append.range.isEqual(new vscode.Range(0, 6, 0, 6)));
   const typedBeforeComment = await complete('21900200 コメント', 2);
-  assert.deepEqual(typedBeforeComment.map(completionLabel), ['210']);
-  const typedRange = typedBeforeComment[0]?.range;
+  assert.deepEqual(typedBeforeComment.items.map(completionLabel), ['210']);
+  const typedRange = typedBeforeComment.items[0]?.range;
   assert(typedRange instanceof vscode.Range);
   assert(typedRange.isEqual(new vscode.Range(0, 0, 0, 2)));
+  for (const [text, opcode, expected] of [
+    ['502009901200020200', '500', '5002009901200020200'],
+    ['5020099042200020200', '500', '50020099042200020200'],
+    ['509901200', '500', '5002009901200'],
+    ['02200', '020', '020200'],
+  ] as const) {
+    const completions = await complete(text, 2);
+    const item = completions.items.find((candidate) => completionLabel(candidate) === opcode);
+    assert(item?.range instanceof vscode.Range);
+    assert(item.range.isEqual(new vscode.Range(0, 0, 0, 2)));
+    const { insertText, range } = item;
+    assert(typeof insertText === 'string');
+    assert(await editor.edit((edit) => edit.replace(range, insertText)));
+    assert.equal(document.getText(), expected);
+  }
+  for (const [text, column] of [['200', 1], ['990', 2], ['500200990200', 9]] as const) {
+    assert.deepEqual((await complete(text, column)).items, []);
+  }
   await delay(600);
   assert.equal(vscode.languages.getDiagnostics(uri).length, 0);
 
@@ -163,6 +187,18 @@ export async function run(): Promise<void> {
     assert.equal(await readFile(callsFile, 'utf8'), callsBeforeSave + 'x');
     assert.equal(vscode.languages.getDiagnostics(uri).length, 0);
   }
+
+  await config.update('cli.path', cli, vscode.ConfigurationTarget.Global);
+  const closing = await vscode.workspace.openTextDocument({ language: 'charless', content: '999200' });
+  await vscode.window.showTextDocument(closing);
+  await waitForDiagnostic(closing, '40009991');
+  await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+  const deadline = Date.now() + 8000;
+  while ((!closing.isClosed || vscode.languages.getDiagnostics(closing.uri).length) && Date.now() < deadline) {
+    await delay(50);
+  }
+  assert(closing.isClosed, 'The test document did not close');
+  assert.equal(vscode.languages.getDiagnostics(closing.uri).length, 0);
 
   console.log('Installed Charless VSIX passed language registration, colors, completion and dirty-buffer diagnostics.');
 }
