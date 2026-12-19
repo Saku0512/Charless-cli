@@ -89,6 +89,27 @@ test('部分入力の命令番号と予約語の境界を保つ', () => {
   assert.equal(completionRange(scan('500200990200'), 9), undefined);
 });
 
+test('未完の引数は命令テンプレートで置き換えられる', () => {
+  for (const [source, offset] of [
+    ['01200', 2], ['50200990', 2], ['50990', 2], ['500200990200', 3],
+  ] as const) {
+    assert.deepEqual(completionRange(scan(source), offset), { start: 0, end: source.length });
+  }
+  assert.deepEqual(completionRange(scan('01200200'), 2), {
+    start: 0, end: 8, opcodeEnd: 2, tail: { operand: 'string', needsSeparator: false },
+  });
+});
+
+test('部分入力した文字列命令の未終端の先読みは後続の命令を取り込まない', () => {
+  const source = '012005002009901200';
+  const syntax = scan(source);
+  assert.deepEqual(syntax.tokens.map(({ start, end, type }) => [type, source.slice(start, end)]), [
+    ['operator', '200'], ['keyword', '500'], ['operator', '200'], ['macro', '990'],
+    ['number', '1'], ['operator', '200'],
+  ]);
+  for (const offset of [1, 2]) assert.deepEqual(completionRange(syntax, offset), { start: 0, end: 5 });
+});
+
 test('全命令の補完結果をCLIの命令一覧で検証する', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'charless-snippets-'));
   const sample = join(cwd, 'all.63');

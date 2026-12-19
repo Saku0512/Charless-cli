@@ -137,6 +137,7 @@ export async function run(): Promise<void> {
     ['502009901200020200', '500', '5002009901200020200'],
     ['5020099042200020200', '500', '50020099042200020200'],
     ['509901200', '500', '5002009901200'],
+    ['01200297200210200', '010', '010200297200210200'],
     ['02200', '020', '020200'],
   ] as const) {
     const completions = await complete(text, 2);
@@ -146,6 +147,22 @@ export async function run(): Promise<void> {
     const { insertText, range } = item;
     assert(typeof insertText === 'string');
     assert(await editor.edit((edit) => edit.replace(range, insertText)));
+    assert.equal(document.getText(), expected);
+  }
+  for (const [text, column, opcode, replaceEnd, expected] of [
+    ['01200', 2, '010', 5, '010200297298200'],
+    ['50200990', 2, '500', 8, '5002009901200'],
+    ['50990', 2, '500', 5, '5002009901200'],
+    ['500200990200', 3, '500', 12, '5002009901200'],
+    ['012005002009901200', 1, '020', 5, '0202005002009901200'],
+    ['012005002009901200', 2, '010', 5, '0102002972982005002009901200'],
+  ] as const) {
+    const completions = await complete(text, column);
+    const item = completions.items.find((candidate) => completionLabel(candidate) === opcode);
+    assert(item?.range instanceof vscode.Range);
+    assert(item.range.isEqual(new vscode.Range(0, 0, 0, replaceEnd)));
+    assert(item.insertText instanceof vscode.SnippetString);
+    assert(await editor.insertSnippet(item.insertText, item.range));
     assert.equal(document.getText(), expected);
   }
   for (const [text, column] of [['200', 1], ['990', 2], ['500200990200', 9]] as const) {

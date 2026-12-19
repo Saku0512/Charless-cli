@@ -127,10 +127,11 @@ export function scan(source: string): SourceScan {
     const instruction = byOpcode.get(opcode);
     if (instruction) mark(start, 'keyword');
     const hasSeparator = take('200');
+    const partialOpcode = opcode.length < 3;
     let operand = instruction?.[3];
     // An explicit numeric prefix or the unique PRINT_STRING prefix identifies
     // the operand while the opcode is still being edited.
-    if (opcode.length < 3) {
+    if (partialOpcode) {
       if (source.startsWith('990', cursor)) operand = 'number';
       else if (opcode === '01' && hasSeparator) operand = 'string';
     }
@@ -141,9 +142,10 @@ export function scan(source: string): SourceScan {
       if (take('990')) {
         const operandStart = cursor;
         while (digit(source.charAt(cursor)) && !source.startsWith('200', cursor)) cursor++;
+        const hasValue = cursor > operandStart;
         mark(operandStart, 'number');
-        complete = take('200');
-        tail = { operand, needsSeparator: !hasSeparator };
+        complete = take('200') && hasValue;
+        if (complete) tail = { operand, needsSeparator: !hasSeparator };
       }
     } else if (hasSeparator && operand === 'string') {
       const operandStart = cursor;
@@ -156,9 +158,11 @@ export function scan(source: string): SourceScan {
         while (cursor < end && digit(source.charAt(cursor))) cursor++;
         if (cursor < end) break;
       }
+      // Discard an unsuccessful lookahead before marking any inferred data.
+      if (partialOpcode && !source.startsWith('200', cursor)) cursor = operandStart;
       mark(operandStart, 'string');
       complete = take('200');
-      tail = { operand, needsSeparator: false };
+      if (complete) tail = { operand, needsSeparator: false };
     } else if (hasSeparator) {
       tail = { operand, needsSeparator: false };
     }
