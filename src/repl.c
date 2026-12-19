@@ -155,29 +155,56 @@ static int read_byte(Line *line, int *c) {
 }
 
 #ifdef __linux__
-// With NOFLSH or an external SIGINT, canonical input may still be in the
-// terminal's edit buffer. FIONREAD reports zero until the line is complete.
-static int cancel_canonical_input(Line *line, int prompt) {
-    struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
-    int ready;
-    do {
-        ready = poll(&input, 1, 0);
-    } while (ready < 0 && errno == EINTR);
-    if (ready < 0 || (input.revents & POLLNVAL)) return ERR_READ;
+static int terminal_flushed(const Line *line) {
+    return interrupted == TERMINAL_INTERRUPT && (line->terminal_flags & ISIG) &&
+           !(line->terminal_flags & NOFLSH);
+}
 
-    if (ready) {
-        // A complete record or EOF is readable. Flushing the whole queue
-        // would also delete later commands. Drain only the cancelled value.
-        if (prompt != 69 || line->size) line->discard = 1;
-    } else {
-        // Clear unfinished input before reporting cancellation. Do not arm
-        // discard: the first line after the prompt is a new command.
-        while (tcflush(STDIN_FILENO, TCIFLUSH)) {
-            if (errno != EINTR) return ERR_READ;
+// Linux canonical reads return at most one record. VEOF after text makes
+// that text readable without LF; VEOF on an empty line returns zero bytes.
+// Resolve the cancelled record here, never by skipping a future newline.
+static int cancel_canonical_input(Line *line, int pending_value) {
+    line->discard = 0;
+    for (;;) {
+        // A second VINTR can also flush the queue between poll and read.
+        // Use the same cancellable descriptor as ordinary terminal reads.
+        if (terminal_flushed(line)) return ERR_INTERRUPTED;
+        interrupted = 0;
+        struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
+        int ready = poll(&input, 1, 0);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (input.revents & POLLNVAL)) return ERR_READ;
+        if (!ready) {
+            // Only the unfinished edit buffer can remain. NOFLSH and an
+            // external SIGINT leave it intact even when FIONREAD is zero.
+            if (interrupted) continue;
+            if (!tcflush(STDIN_FILENO, TCIFLUSH)) return ERR_INTERRUPTED;
+            if (errno == EINTR) continue;
+            return ERR_READ;
         }
-        line->discard = 0;
+
+        int error = prepare_io(STDIN_FILENO);
+        if (error == ERR_INTERRUPTED) continue;
+        if (error) return error;
+        ssize_t n = read(active_fd, line->bytes, sizeof line->bytes);
+        if (n < 0 && (errno == EINTR || (errno == EBADF && interrupted))) continue;
+        if (n < 0) return ERR_READ;
+        if (!n) {
+            line->eof = 1;
+            return ERR_INTERRUPTED;
+        }
+        if (line->bytes[n - 1] == '\n') {
+            if (!pending_value) {
+                // Keep this complete command for the next source prompt.
+                line->next = 0;
+                line->end = (size_t)n;
+            }
+            return ERR_INTERRUPTED;
+        }
+        // Drop the VEOF fragment. A subsequent complete record belongs
+        // to the next command, even when an operand was interrupted.
+        pending_value = 0;
     }
-    return ERR_INTERRUPTED;
 }
 #endif
 
@@ -188,14 +215,12 @@ static int cancel_line(Line *line, int c, int prompt) {
     }
 #ifdef __linux__
     if (line->next == line->end) {
-        // VINTR normally clears the kernel queue. Anything there now
-        // belongs to the next command, even if it is not yet a full line.
-        if (interrupted == TERMINAL_INTERRUPT && (line->terminal_flags & ISIG) &&
-            !(line->terminal_flags & NOFLSH)) {
+        if (terminal_flushed(line)) {
             line->discard = 0;
             return ERR_INTERRUPTED;
         }
-        if (line->terminal_flags & ICANON) return cancel_canonical_input(line, prompt);
+        if (line->terminal_flags & ICANON)
+            return cancel_canonical_input(line, prompt != 69 && !line->size && c == EOF);
     }
 #endif
     if (!line->discard && !line->size && c == EOF) {
@@ -217,6 +242,10 @@ static int cancel_line(Line *line, int c, int prompt) {
             return ERR_INTERRUPTED;
         }
     }
+#ifdef __linux__
+    // A read may have delivered a VEOF fragment just before SIGINT.
+    if (line->terminal_flags & ICANON) return cancel_canonical_input(line, 0);
+#endif
     // The terminal may already have flushed the rest on Ctrl+C. Only
     // non-terminal streams need to drain future bytes up to a delimiter.
     line->discard = !line->input_tty;

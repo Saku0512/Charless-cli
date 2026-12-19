@@ -25,14 +25,26 @@ static ssize_t interrupt_read(int fd, void *buf, size_t size) {
         fired = 1;
         raise(SIGINT);
     }
-    if (!strcmp(mode, "pending") && calls == 3) {
+    int retry = !strcmp(mode, "veof-retry");
+    int fail_read = !strcmp(mode, "veof-error");
+    if (calls == 3 && (!strcmp(mode, "pending") || retry || fail_read)) {
         // pselect reported a queued terminal value, but read was interrupted.
         fired = 1;
         raise(SIGINT);
         errno = EINTR;
         return -1;
     }
+    // The next read inspects the queued record during cancellation.
+    if (calls == 4 && retry) raise(SIGINT);
+    if (calls == 4 && fail_read) {
+        errno = EIO;
+        return -1;
+    }
     ssize_t n = read(fd, buf, size);
+    if (calls == 3 && n > 0 && !strcmp(mode, "veof-read")) {
+        fired = 1;
+        raise(SIGINT);
+    }
     if (!fired && n == 4 && !memcmp(buf, "263\n", 4)) {
         // Optionally include the following line in the same read-ahead buffer.
         if (!strcmp(mode, "read-ahead")) {

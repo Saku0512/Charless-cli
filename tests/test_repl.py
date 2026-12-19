@@ -449,20 +449,88 @@ class Repl(unittest.TestCase):
         os.write(master, b"\x04")
         self.assertEqual(p.wait(timeout=5), 0)
 
+    def queue_vintr(self, p, master, pending, following=b""):
+        # Do not let the REPL read the VEOF record before SIGINT is pending.
+        p.send_signal(signal.SIGSTOP)
+        self.assertTrue(os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1]))
+        try:
+            os.write(master, pending + b"\x03" + following)
+        finally:
+            p.send_signal(signal.SIGCONT)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux terminal signals")
     def test_vintr_without_flush_discards_queued_value_only(self):
         p, master, expect, send = self.terminal(controlling=True, noflush=True)
         send(ONE)
         os.write(master, b"101200\n")
         expect(b"101> ")
-        # Queue the complete value before VINTR without letting the CLI read it.
-        p.send_signal(signal.SIGSTOP)
-        self.assertTrue(os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1]))
-        os.write(master, b"63\n\x03" + PRINT + b"\n")
-        p.send_signal(signal.SIGCONT)
+        self.queue_vintr(p, master, b"63\n", PRINT + b"\n")
         expect(b"61021011\n69> 1\n69> ")
         os.write(master, b"\x04")
         self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_cancel_veof_before_enter_or_next_command(self):
+        for op in (b"", b"100", b"101", b"102"):
+            with self.subTest(op=op):
+                p, master, expect, send = self.terminal(controlling=True, noflush=True)
+                send(VALUE + SAVE + ONE + b"520200501200" + ONE)
+                if op:
+                    os.write(master, op + b"200\n")
+                    expect(op + b"> ")
+                self.queue_vintr(p, master, RESET + b"\x04")
+                expect(b"6102" + (op + b"1" if op else b"0000") + b"\n69> ")
+                if not op:
+                    send(b"")
+                os.write(master, PRINT + b"\n999\n")
+                expect(b"1\n69> 40009991\n69> ")
+                send(LOAD + PRINT, b"42\n")
+                send(ADDR + b"524200" + PRINT, b"0\n")
+                os.write(master, b"\x04")
+                self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_cancel_veof_preserves_queued_commands(self):
+        for op in (b"", b"101"):
+            for partial in (b"63\x04", b"6\x043\x04"):
+                with self.subTest(op=op, partial=partial):
+                    p, master, expect, send = self.terminal(controlling=True, noflush=True)
+                    send(ONE)
+                    if op:
+                        os.write(master, op + b"200\n")
+                        expect(op + b"> ")
+                    self.queue_vintr(p, master, partial, PRINT + b"\n999\n")
+                    diag = b"6102" + (op + b"1" if op else b"0000")
+                    expect(diag + b"\n69> 1\n69> 40009991\n69> ")
+                    os.write(master, b"\x04")
+                    self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_cancel_veof_preserves_empty_line_eof(self):
+        for pending in (b"\x04", b"63\x04\x04"):
+            with self.subTest(pending=pending):
+                p, master, expect, send = self.terminal(controlling=True, noflush=True)
+                self.queue_vintr(p, master, pending)
+                expect(b"61020000\n69> ")
+                self.assertEqual(p.wait(timeout=5), 0)
+                self.assertFalse(select.select([master], [], [], 0)[0])
+
+    @unittest.skipUnless(PROBE and sys.platform.startswith("linux"), "Linux interrupt runner")
+    def test_veof_interrupt_at_read_boundaries(self):
+        import pty
+
+        for mode in ("pending", "veof-read", "veof-retry", "veof-error"):
+            for fragment in (b"6", b"63"):
+                with self.subTest(mode=mode, fragment=fragment):
+                    master, slave = pty.openpty()
+                    self.addCleanup(os.close, master)
+                    self.addCleanup(os.close, slave)
+                    p = self.pipe_process([PROBE, mode], stdin=slave, stdout=subprocess.PIPE)
+                    os.write(master, ONE + b"\n101200\n" + fragment + b"\x04" + PRINT + b"\n\x04")
+                    out, err = p.communicate(timeout=5)
+                    expected = ((1, b"", b"20041011\n") if mode == "veof-error" else
+                                (0, b"1\n", b"61021011\n"))
+                    self.assertEqual((p.returncode, out, err), expected)
 
     def check_unflushed_input(self, *, noflush):
         import termios
