@@ -26,9 +26,30 @@
 static const unsigned char *operand;
 static volatile sig_atomic_t interrupted;
 #ifndef _WIN32
-// Private to the single-threaded REPL. Never change the flags of the
-// caller's stdout or close it when cancelling a write.
-static volatile sig_atomic_t writer = -1;
+// The single-threaded REPL needs at most one cancellable descriptor.
+// Never close the caller's streams or change their shared status flags.
+static volatile sig_atomic_t active_fd = -1;
+
+static void release_io(void) {
+    if (active_fd >= 0) {
+        close(active_fd);
+        active_fd = -1;
+    }
+}
+
+// Publish the duplicate before checking interrupted. A subsequent SIGINT
+// invalidates even an fd already passed as an argument to read or write.
+static int prepare_io(int source) {
+    static int owner = -1;
+    if (owner != source) release_io();
+    if (active_fd < 0) {
+        owner = source;
+        active_fd = fcntl(source, F_DUPFD_CLOEXEC, 3);
+    }
+    if (active_fd < 0 && !interrupted)
+        return source == STDIN_FILENO ? ERR_READ : ERR_WRITE;
+    return interrupted ? ERR_INTERRUPTED : 0;
+}
 #endif
 
 static int read_operand(void) {
@@ -39,14 +60,10 @@ static void interrupt(int sig) {
     (void)sig;
     interrupted = 1;
 #ifndef _WIN32
-    // close is async-signal-safe. A signal just before write invalidates
-    // its descriptor; a signal during a blocked write interrupts the call.
-    // No other thread can reuse the descriptor before write returns.
+    // close is async-signal-safe. No other thread can reuse the descriptor
+    // before the interrupted call returns.
     int saved = errno;
-    if (writer >= 0) {
-        close(writer);
-        writer = -1;
-    }
+    release_io();
     errno = saved;
 #endif
 }
@@ -95,7 +112,15 @@ static int read_byte(Line *line, int *c) {
 #else
         int error = wait_for_input();
         if (error) return error;
-        ssize_t n = read(STDIN_FILENO, line->bytes, sizeof line->bytes);
+        // VINTR can flush the terminal after pselect reports readiness.
+        // A plain blocking read would then consume the next command.
+        int fd = STDIN_FILENO;
+        if (line->input_tty) {
+            error = prepare_io(STDIN_FILENO);
+            if (error) return error;
+            fd = active_fd;
+        }
+        ssize_t n = read(fd, line->bytes, sizeof line->bytes);
 #endif
         if (n < 0 && errno == EINTR && !interrupted) continue;
         if (n < 0) return interrupted ? ERR_INTERRUPTED : ERR_READ;
@@ -213,13 +238,10 @@ static struct {
 static void flush_output(void) {
     size_t sent = 0;
 #ifndef _WIN32
-    if (writer < 0 && !interrupted) {
-        writer = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
-        if (writer < 0 && !interrupted) {
-            output.error = ERR_WRITE;
-            output.used = 0;
-            return;
-        }
+    output.error = prepare_io(STDOUT_FILENO);
+    if (output.error) {
+        output.used = 0;
+        return;
     }
 #endif
     while (sent < output.used) {
@@ -230,7 +252,7 @@ static void flush_output(void) {
 #ifdef _WIN32
         int n = _write(_fileno(stdout), output.bytes + sent, (unsigned)(output.used - sent));
 #else
-        ssize_t n = write(writer, output.bytes + sent, output.used - sent);
+        ssize_t n = write(active_fd, output.bytes + sent, output.used - sent);
         if (n < 0 && errno == EBADF && interrupted) {
             output.error = ERR_INTERRUPTED;
             break;
@@ -290,6 +312,32 @@ static Diagnostic execute_line(VM *vm, Line *line) {
     return d;
 }
 
+// Finish reporting the current line before accepting another one. Unlike
+// program output, a diagnostic must survive an interrupt without replaying
+// any bytes already written. A broken sink is still fatal.
+static int report_diagnostic(Diagnostic d) {
+#ifdef _WIN32
+    return fprintf(stderr, CHARLESS_DIAGNOSTIC_FORMAT,
+                   d.code, d.opcode, d.position) < 0 || fflush(stderr);
+#else
+    char message[64];
+    int len = snprintf(message, sizeof message, CHARLESS_DIAGNOSTIC_FORMAT,
+                       d.code, d.opcode, d.position);
+    if (len < 0 || (size_t)len >= sizeof message) return -1;
+    size_t sent = 0;
+    while (sent < (size_t)len) {
+        // A signal can also cause a short write. Consume it before retrying,
+        // never after the final write (the reader may already have replied).
+        interrupted = 0;
+        ssize_t n = write(STDERR_FILENO, message + sent, (size_t)len - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+#endif
+}
+
 int run_interactive(int argc) {
     if (argc != 2) fail(ERR_RUN_MODE);
     Line line = {0};
@@ -334,16 +382,14 @@ int run_interactive(int argc) {
             signal(SIGINT, interrupt);
 #endif
         }
-        if (d.code && (fprintf(stderr, CHARLESS_DIAGNOSTIC_FORMAT,
-                              d.code, d.opcode, d.position) < 0 || fflush(stderr) ||
-                       d.code == ERR_READ || d.code == ERR_WRITE || d.code == ERR_MEMORY)) {
+        if (d.code && (report_diagnostic(d) || d.code == ERR_READ ||
+                       d.code == ERR_WRITE || d.code == ERR_MEMORY)) {
             result = EXIT_FAILURE;
             break;
         }
     }
 #ifndef _WIN32
-    if (writer >= 0) close(writer);
-    writer = -1;
+    release_io();
 #endif
     vm_destroy(vm);
     free(line.data);

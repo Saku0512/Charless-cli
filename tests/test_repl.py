@@ -1,4 +1,5 @@
 """End-to-end tests for 63 69. Run against both builds and installed CLIs."""
+from contextlib import contextmanager
 import os
 import select
 from pathlib import Path
@@ -104,8 +105,8 @@ class Repl(unittest.TestCase):
         self.session([ONE, LOOP, PRINT, LOOP, VALUE + PRINT], b"1\n42\n",
                      b"61027001\n61027001\n")
 
-    def pipe_process(self, command=None, **options):
-        p = subprocess.Popen(command or [CLI, "69"], cwd=self.cwd, stderr=subprocess.PIPE,
+    def pipe_process(self, command=None, stderr=subprocess.PIPE, **options):
+        p = subprocess.Popen(command or [CLI, "69"], cwd=self.cwd, stderr=stderr,
                              bufsize=0, **options)
         for stream in (p.stdin, p.stdout, p.stderr):
             if stream is not None:
@@ -177,7 +178,8 @@ class Repl(unittest.TestCase):
         out, err = p.communicate(PRINT + b"\n", timeout=5)
         self.assertEqual((p.returncode, out, err), (0, b"1\n", b""))
 
-    def blocked_output(self, code, diagnostic, command=None, check_heap=False):
+    @contextmanager
+    def full_pipe(self):
         # Leave the reader open but fill the pipe before starting the CLI.
         read, write = os.pipe()
         with os.fdopen(read, "rb", 0) as reader, os.fdopen(write, "wb", 0) as writer:
@@ -190,6 +192,17 @@ class Repl(unittest.TestCase):
                     except BlockingIOError:
                         break
             os.set_blocking(write, True)
+            yield reader, writer, size
+
+    def drain_padding(self, reader, size):
+        while size:
+            data = reader.read(min(size, 8192))
+            self.assertEqual(data, b"x" * len(data))
+            self.assertTrue(data)
+            size -= len(data)
+
+    def blocked_output(self, code, diagnostic, command=None, check_heap=False):
+        with self.full_pipe() as (reader, writer, size):
             p = self.pipe_process(command, stdin=subprocess.PIPE, stdout=writer)
             p.stdin.write(ONE + b"\n999\n" + code + b"\n")
             self.expect_diagnostic(p, b"40009991")
@@ -198,11 +211,7 @@ class Repl(unittest.TestCase):
                 p.send_signal(signal.SIGINT)
             self.expect_diagnostic(p, diagnostic)
             # Resume the reader only after the interrupt was reported.
-            while size:
-                data = reader.read(min(size, 8192))
-                self.assertEqual(data, b"x" * len(data))
-                self.assertTrue(data)
-                size -= len(data)
+            self.drain_padding(reader, size)
             # Only the bottom value must remain, even for a consuming opcode.
             followup = PRINT + b"\n" + PRINT + b"\n"
             if check_heap:
@@ -228,6 +237,59 @@ class Repl(unittest.TestCase):
                                  (b"102200\n265\n030200", b"61020301")]:
             with self.subTest(code=code):
                 self.blocked_output(code, diagnostic, check_heap=code.endswith(b"030200"))
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX signals and pipes")
+    def test_interrupt_blocked_diagnostic(self):
+        with self.full_pipe() as (reader, writer, size):
+            p = self.pipe_process(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=writer)
+            p.stdin.write(ONE + b"210200\n999\n" + PRINT + b"\n")
+            self.assertTrue(select.select([p.stdout], [], [], 5)[0])
+            self.assertEqual(p.stdout.read(1), b"\n")
+            self.assertFalse(select.select([p.stdout], [], [], 0.05)[0])
+            p.send_signal(signal.SIGINT)
+            # Do not release the pipe until the CLI has handled the signal.
+            self.assertFalse(select.select([p.stdout], [], [], 0.05)[0])
+            writer.close()
+            self.drain_padding(reader, size)
+            out, _ = p.communicate(timeout=5)
+            self.assertEqual((p.returncode, out, reader.read()), (0, b"1\n", b"40009991\n"))
+
+    @unittest.skipUnless(PROBE, "requires the interrupt test runner")
+    def test_retry_only_unwritten_diagnostic_bytes(self):
+        for merged in (False, True):
+            with self.subTest(merged=merged):
+                p = self.pipe_process([PROBE, "diagnostic"], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT if merged else subprocess.PIPE)
+                out, err = p.communicate(ONE + b"\n999\n" + PRINT + b"\n999\n", timeout=5)
+                expected = (b"40009991\n1\n40009991\n", None) if merged else (b"1\n", b"40009991\n" * 2)
+                self.assertEqual((p.returncode, out, err), (0, *expected))
+
+    @unittest.skipIf(os.name == "nt", "POSIX broken pipe")
+    def test_broken_diagnostic_is_fatal(self):
+        read, write = os.pipe()
+        os.close(read)
+        with os.fdopen(write, "wb") as closed:
+            p = subprocess.run([CLI, "69"], input=b"999\n" + ONE + PRINT + b"\n",
+                               stdout=subprocess.PIPE, stderr=closed, cwd=self.cwd, timeout=5)
+        self.assertEqual((p.returncode, p.stdout), (1, b""))
+
+    @unittest.skipUnless(PROBE, "requires the interrupt test runner")
+    def test_interrupt_after_terminal_flush_before_read(self):
+        import pty
+        for op in (b"", b"100", b"101", b"102"):
+            with self.subTest(op=op):
+                master, slave = pty.openpty()
+                self.addCleanup(os.close, master)
+                self.addCleanup(os.close, slave)
+                mode = "flush-value" if op else "flush-source"
+                p = self.pipe_process([PROBE, mode], stdin=slave, stdout=subprocess.PIPE)
+                os.write(master, ONE + b"\n" + (op + b"200\n" if op else b"") + b"263\n")
+                # No newline or other wake-up until the diagnostic arrives.
+                self.expect_diagnostic(p, b"6102" + (op + b"1" if op else b"0000"))
+                os.write(master, PRINT + b"\n\x04")
+                out, err = p.communicate(timeout=5)
+                self.assertEqual((p.returncode, out, err), (0, b"1\n", b""))
 
     @unittest.skipUnless(PROBE, "requires the interrupt test runner")
     def test_interrupt_before_write(self):

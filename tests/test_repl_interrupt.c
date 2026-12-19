@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
+#include <termios.h>
 #include <unistd.h>
 
 static const char *mode;
@@ -15,7 +16,16 @@ static int fired;
 
 static ssize_t interrupt_read(int fd, void *buf, size_t size) {
     static unsigned calls;
-    if (!strcmp(mode, "pending") && ++calls == 3) {
+    ++calls;
+    if ((!strcmp(mode, "flush-source") && calls == 2) ||
+        (!strcmp(mode, "flush-value") && calls == 3)) {
+        // Model VINTR after readiness but before the kernel enters read.
+        // Let the real read run: it must not wait for the next command.
+        if (tcflush(fd, TCIFLUSH)) return -1;
+        fired = 1;
+        raise(SIGINT);
+    }
+    if (!strcmp(mode, "pending") && calls == 3) {
         // pselect reported a queued terminal value, but read was interrupted.
         fired = 1;
         raise(SIGINT);
@@ -37,7 +47,22 @@ static ssize_t interrupt_read(int fd, void *buf, size_t size) {
 }
 
 static ssize_t interrupt_write(int fd, const void *buf, size_t size) {
-    if (!fired && !strcmp(mode, "write")) {
+    if (fd == STDERR_FILENO && !strcmp(mode, "diagnostic")) {
+        static int calls;
+        ++calls;
+        if ((calls == 1 || calls == 4) && size > 2) {
+            ssize_t n = write(fd, buf, 2);
+            raise(SIGINT);
+            return n;
+        }
+        if (calls == 2 || calls == 3) {
+            fired = 1;
+            raise(SIGINT);
+            errno = EINTR;
+            return -1;
+        }
+    }
+    if (fd != STDERR_FILENO && !fired && !strcmp(mode, "write")) {
         fired = 1;
         raise(SIGINT);
     }
