@@ -1,0 +1,76 @@
+{
+  "name": "charless",
+  "displayName": "Charless",
+  "description": ".63 の色分け、命令補完、構文診断",
+  "version": "0.1.0",
+  "publisher": "saku0512",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Saku0512/Charless-cli.git",
+    "directory": "vscode"
+  },
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": ["Programming Languages"],
+  "main": "./out/src/extension.js",
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "色分けと補完を利用できます。CLIによる構文検査は信頼済みワークスペースで有効になります。"
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "charless",
+        "aliases": ["Charless", "charless"],
+        "extensions": [".63"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "configurationDefaults": {
+      "[charless]": {
+        "editor.semanticHighlighting.enabled": true,
+        "editor.wordBasedSuggestions": "off"
+      }
+    },
+    "semanticTokenScopes": [
+      {
+        "language": "charless",
+        "scopes": {
+          "operator": ["keyword.operator.charless"],
+          "macro": ["entity.name.function.preprocessor.charless"]
+        }
+      }
+    ],
+    "configuration": {
+      "title": "Charless",
+      "properties": {
+        "charless.cli.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "構文検査に使う CLI の絶対パス。空欄の場合は PATH 上の 63（Windows では 63.exe）を使います。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/clean.mts && tsc",
+    "test": "npm run build && node --test \"out/test/*.test.js\"",
+    "vscode:prepublish": "npm run build",
+    "package": "vsce package --out charless.vsix",
+    "test:vscode": "npm run build && node out/test/run-vscode.js"
+  },
+  "devDependencies": {
+    "@types/node": "18.19.130",
+    "@types/vscode": "1.100.0",
+    "@vscode/test-electron": "4.0.0",
+    "@vscode/vsce": "4.1.1",
+    "typescript": "6.0.3"
+  }
+}

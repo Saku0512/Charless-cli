@@ -1,0 +1,244 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFileSync, type PathLike } from 'node:fs';
+import fs, { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { completionRange, instructionSnippet, instructions, scan } from '../src/language';
+import { checkSource, diagnosticOffsets, parseDiagnostic, checkFailure, cliExecutable } from '../src/check';
+import messages from '../src/errors.json';
+
+const root = resolve(__dirname, '../../..');
+const cli = resolve(process.env['CHARLESS_TEST_CLI'] || join(root, 'build/vm/63'));
+
+test('命令名とエラーの説明がCLIと仕様書に揃っている', () => {
+  const tokenizer = readFileSync(join(root, 'src/tokenizer.c'), 'utf8');
+  const names = [...tokenizer.matchAll(/case (\d+): return "([A-Z_]+)";/g)]
+    .map(([, opcode, name]) => {
+      assert(opcode && name);
+      return [opcode.padStart(3, '0'), name];
+    });
+  assert.deepEqual(instructions.map(([opcode, name]) => [opcode, name]), names);
+  const table = readFileSync(join(root, 'docs/errors.md'), 'utf8');
+  assert.deepEqual(messages, Object.fromEntries([...table.matchAll(/^\| `(\d{4})` \| ([^|]+) \|/gm)]
+    .map(([, code, description]) => {
+      assert(code && description);
+      return [code, description];
+    })));
+});
+
+test('連続命令、数値、長さ付きデータ、複数行コメントを走査する', () => {
+  const source = '900200 日本語🐈\r\n901200\r\n020200\r\n901200' +
+    '010200320039902002102005002009909901200020200000';
+  const actual = scan(source).tokens.map(({ start, end, type }) => [type, source.slice(start, end)]);
+  assert.deepEqual(actual, [
+    ['comment', '900200 日本語🐈\r'], ['comment', '901200\r\n020200\r\n901200'],
+    ['keyword', '010'], ['operator', '200'], ['string', '32003990'], ['operator', '200'],
+    ['keyword', '210'], ['operator', '200'],
+    ['keyword', '500'], ['operator', '200'], ['macro', '990'], ['number', '9901'], ['operator', '200'],
+    ['keyword', '020'], ['operator', '200'], ['keyword', '000'],
+  ]);
+});
+
+test('補完で置換する範囲を、連結した命令や引数と区別する', () => {
+  const at = (source: string, offset = source.length) => completionRange(scan(source), offset);
+  assert.deepEqual(at('02020050'), { start: 6, end: 8 });
+  assert.deepEqual(at('0202005002009901200020200', 8), {
+    start: 6, end: 19, opcodeEnd: 9, tail: { operand: 'number', needsSeparator: false },
+  });
+  assert.deepEqual(at('0202005002009901200', 6), { start: 6, end: 6 });
+  assert.deepEqual(at('020200'), { start: 6, end: 6 });
+  assert.deepEqual(at('901200x901200'), { start: 13, end: 13 });
+  assert.deepEqual(at('900200 コメント', 0), { start: 0, end: 0 });
+  assert.deepEqual(at('020200 900200 コメント', 7), { start: 7, end: 7 });
+  assert.deepEqual(at('020200901200コメント901200', 6), { start: 6, end: 6 });
+  assert.deepEqual(at('21900200 コメント', 2), { start: 0, end: 2 });
+  for (const [source, offset] of [
+    ['0102003200399', 10], ['500200990123', 12], ['500200', 6],
+    ['900200 020', 10], ['901200\n500200', 13], ['PUSH', 4], ['加算', 2], ['PUSH50', 6],
+  ] as const) assert.equal(at(source, offset), undefined);
+});
+
+test('部分入力の命令番号と予約語の境界を保つ', () => {
+  const source = '502009901200020200';
+  const syntax = scan(source);
+  assert.deepEqual(syntax.tokens.map(({ start, end, type }) => [type, source.slice(start, end)]), [
+    ['operator', '200'], ['macro', '990'], ['number', '1'], ['operator', '200'],
+    ['keyword', '020'], ['operator', '200'],
+  ]);
+  assert.deepEqual(completionRange(syntax, 2), {
+    start: 0, end: 12, opcodeEnd: 2, tail: { operand: 'number', needsSeparator: false },
+  });
+  assert.deepEqual(completionRange(scan('509901200'), 2), {
+    start: 0, end: 9, opcodeEnd: 2, tail: { operand: 'number', needsSeparator: true },
+  });
+  assert.deepEqual(completionRange(scan('02200'), 2), {
+    start: 0, end: 5, opcodeEnd: 2, tail: { operand: undefined, needsSeparator: false },
+  });
+  assert.deepEqual(completionRange(scan('01200297200210200'), 2), {
+    start: 0, end: 11, opcodeEnd: 2, tail: { operand: 'string', needsSeparator: false },
+  });
+  for (const text of ['200', '990']) {
+    for (const offset of [1, 2]) assert.equal(completionRange(scan(text), offset), undefined);
+  }
+  const halt = scan('00050');
+  assert.deepEqual(completionRange(halt, 3), { start: 3, end: 3 });
+  assert.deepEqual(completionRange(halt, 5), { start: 3, end: 5 });
+  assert.deepEqual(completionRange(scan('010200200'), 9), { start: 9, end: 9 });
+  assert.equal(completionRange(scan('500200990200'), 9), undefined);
+});
+
+test('未完の引数は命令テンプレートで置き換えられる', () => {
+  for (const [source, offset] of [
+    ['01200', 2], ['50200990', 2], ['50990', 2], ['500200990200', 3],
+  ] as const) {
+    assert.deepEqual(completionRange(scan(source), offset), { start: 0, end: source.length });
+  }
+  assert.deepEqual(completionRange(scan('01200200'), 2), {
+    start: 0, end: 8, opcodeEnd: 2, tail: { operand: 'string', needsSeparator: false },
+  });
+});
+
+test('部分入力した文字列命令の未終端の先読みは後続の命令を取り込まない', () => {
+  const source = '012005002009901200';
+  const syntax = scan(source);
+  assert.deepEqual(syntax.tokens.map(({ start, end, type }) => [type, source.slice(start, end)]), [
+    ['operator', '200'], ['keyword', '500'], ['operator', '200'], ['macro', '990'],
+    ['number', '1'], ['operator', '200'],
+  ]);
+  for (const offset of [1, 2]) assert.deepEqual(completionRange(syntax, offset), { start: 0, end: 5 });
+});
+
+test('部分文字列命令の先読みが成功しても後続の命令とコメントを保持する', async () => {
+  for (const [source, start, end, column, expected] of [
+    ['01200210200', 0, 5, 1, '020200210200'],
+    ['01200210200020200', 0, 5, 1, '020200210200020200'],
+    ['02020001200210200', 6, 11, 7, '020200020200210200'],
+    ['01200297210200', 0, 8, 1, '020200210200'],
+    ['012003210200', 0, 6, 1, '020200210200'],
+    ['01200900200 comment', 0, 5, 1, '020200900200 comment'],
+    ['01200901200x901200', 0, 5, 1, '020200901200x901200'],
+  ] as const) {
+    const range = completionRange(scan(source), column);
+    assert.deepEqual(range, { start, end }, source);
+    const result = source.slice(0, range.start) + '020200' + source.slice(range.end);
+    assert.equal(result, expected);
+    assert.equal(await checkSource(cli, result, new AbortController().signal), undefined);
+  }
+  // Every complete opcode is a possible successor, including HALT without a separator.
+  for (const instruction of instructions) {
+    const suffix = instructionSnippet(instruction)
+      .replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '');
+    assert.deepEqual(completionRange(scan('01200' + suffix), 1), { start: 0, end: 5 }, suffix);
+  }
+  assert.deepEqual(completionRange(scan('01200000'), 1), { start: 0, end: 5 });
+  // A complete PRINT_STRING opcode makes these same digits unambiguous.
+  assert.deepEqual(completionRange(scan('010200210200'), 2), {
+    start: 0, end: 12, opcodeEnd: 3, tail: { operand: 'string', needsSeparator: false },
+  });
+});
+
+test('全命令の補完結果をCLIの命令一覧で検証する', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'charless-snippets-'));
+  const sample = join(cwd, 'all.63');
+  try {
+    const source = instructions.map(instructionSnippet)
+      .map((snippet) => snippet.replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, ''));
+    assert(source.every((line) => /^\d+$/.test(line)));
+    await writeFile(sample, source.join('\n'));
+    const listing = execFileSync(cli, ['64', sample], { encoding: 'utf8', timeout: 5000 });
+    assert.deepEqual(listing.trim().split(/\r?\n/).map((line) => line.split(/\s+/)[1]),
+      instructions.map(([, name]) => name));
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('CLI の数値診断を分割し、UTF-8 バイト位置を編集範囲に変換する', async () => {
+  const prefix = '900200 日本語🐈\r\n210200';
+  const source = prefix + '999200';
+  const signal = new AbortController().signal;
+  const diagnosis = await checkSource(cli, source, signal);
+  assert(diagnosis);
+  assert.deepEqual(diagnosis, {
+    raw: '4000999' + (Buffer.byteLength(prefix) + 1),
+    code: '4000', opcode: '999', position: Buffer.byteLength(prefix) + 1, message: messages['4000'],
+  });
+  assert.deepEqual(diagnosticOffsets(source, diagnosis), { start: prefix.length, end: prefix.length + 3 });
+  const incomplete = prefix + '500';
+  const eof = await checkSource(cli, incomplete, signal);
+  assert(eof);
+  assert.deepEqual(diagnosticOffsets(incomplete, eof), { start: incomplete.length, end: incomplete.length });
+  for (const raw of ['30010001\r\n', '30010002']) {
+    const parsed = parseDiagnostic(raw);
+    assert(parsed);
+    assert.deepEqual(diagnosticOffsets('🐈', parsed), { start: 0, end: 2 });
+  }
+  for (const raw of ['20010000', '30010009999']) {
+    const parsed = parseDiagnostic(raw);
+    assert(parsed);
+    assert.equal(diagnosticOffsets(source, parsed), undefined);
+  }
+  assert.equal(parseDiagnostic('40009991\nCLI message'), undefined);
+});
+
+test('構文検査は入力待ち、無限ループ、実行時エラーのある命令を実行しない', async () => {
+  for (const text of ['101200', '7002009900200', '020200']) {
+    assert.equal(await checkSource(cli, text, new AbortController().signal), undefined);
+  }
+});
+
+test('VSIXに含むサンプルは構文検査に通り、連結した命令を実行できる', async () => {
+  const sample = join(root, 'vscode/sample.63');
+  const source = readFileSync(sample, 'utf8');
+  assert.equal(await checkSource(cli, source, new AbortController().signal), undefined);
+  const output = execFileSync(cli, ['72', sample], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(output.replace(/\r\n/g, '\n'), 'ab\n9901\n');
+});
+
+test('CLI が見つからないときはツールの失敗として返す', async () => {
+  await assert.rejects(checkSource(join(root, 'does-not-exist', '63'), '999',
+    new AbortController().signal), /CLI が見つかりません/);
+});
+
+test('CLI の引数・環境のエラーはソース診断に含めない', () => {
+  for (const raw of ['10020000', '10050000']) {
+    assert.throws(() => checkFailure(raw + '\n'), new RegExp(raw + '.*v1\\.1\\.0'));
+  }
+  for (const raw of ['20010000', '20040001', '80010000', '80010001', '40009990']) {
+    assert.throws(() => checkFailure(raw + '\n'), new RegExp(raw));
+  }
+  for (const raw of ['30010001', '40009991', '47007001', '525651110']) {
+    assert.equal(checkFailure(raw + '\n')?.raw, raw);
+  }
+});
+
+test('CLI の設定が空欄の場合だけ PATH を使う', () => {
+  assert.equal(cliExecutable('  \t '), process.platform === 'win32' ? '63.exe' : '63');
+  assert.equal(cliExecutable(' ' + cli + ' '), cli);
+  for (const invalid of ['.', '..', 'C:63.exe', '63', '63.exe', './63', 'bin/63']) {
+    assert.throws(() => cliExecutable(invalid), /絶対パス/);
+  }
+  for (const invalid of [null, 63, { path: cli }]) {
+    assert.throws(() => cliExecutable(invalid), /絶対パス/);
+  }
+});
+
+test('一時ファイルを削除できなくても検査結果や失敗の理由を保持する', async (t) => {
+  const leftovers: PathLike[] = [];
+  const cleanup = t.mock.method(fs, 'rm', async (directory: PathLike) => {
+    leftovers.push(directory);
+    throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+  });
+  const signal = new AbortController().signal;
+  try {
+    assert.equal(await checkSource(cli, '020200', signal), undefined);
+    assert.equal((await checkSource(cli, '999200', signal))?.raw, '40009991');
+    await assert.rejects(checkSource(join(root, 'does-not-exist', '63'), '999', signal), /CLI が見つかりません/);
+    assert.equal(leftovers.length, 3);
+  } finally {
+    cleanup.mock.restore();
+    await Promise.all(leftovers.map((directory) => rm(directory, { recursive: true, force: true })));
+  }
+});

@@ -85,6 +85,7 @@ Hello, World!
 
 ## ドキュメント
 
+- [VS Code 拡張のインストールと動作確認](vscode/README.md)
 - [Playground の使い方と開発手順](playground/README.md)
 - [デバッガでスタック・変数・ヒープを確認する](playground/README.md#メモリの確認)
 - [インストール・更新・削除](docs/install.md) — `install.bat`、バージョン指定、配置先
