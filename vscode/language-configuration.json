@@ -1,0 +1,7 @@
+{
+  "comments": {
+    "lineComment": "900200",
+    "blockComment": ["901200", "901200"]
+  },
+  "wordPattern": "[0-9]+"
+}
