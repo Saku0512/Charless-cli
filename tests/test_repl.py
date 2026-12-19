@@ -14,6 +14,9 @@ PROBE = None
 if sys.argv[1:2] == ["--interrupt-cli"]:
     sys.argv.pop(1)
     PROBE = str(Path(sys.argv.pop(1)).resolve())
+WINDOWS_CONSOLE = sys.argv[1:2] == ["--windows-console"]
+if WINDOWS_CONSOLE:
+    sys.argv.pop(1)
 ONE = b"5002009901200"
 ZERO = b"5002009900200"
 PRINT = b"020200"
@@ -264,6 +267,42 @@ class Repl(unittest.TestCase):
                 out, err = p.communicate(ONE + b"\n999\n" + PRINT + b"\n999\n", timeout=5)
                 expected = (b"40009991\n1\n40009991\n", None) if merged else (b"1\n", b"40009991\n" * 2)
                 self.assertEqual((p.returncode, out, err), (0, *expected))
+
+    @unittest.skipUnless(PROBE, "requires the interrupt test runner")
+    def test_pending_interrupt_before_diagnostic(self):
+        for mode in ("before-diagnostic", "before-diagnostic-retry"):
+            with self.subTest(mode=mode):
+                p = self.pipe_process([PROBE, mode], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                out, _ = p.communicate(ONE + b"\n999\n" + PRINT + b"\n", timeout=5)
+                self.assertEqual((p.returncode, out), (0, b"40009991\n61020000\n1\n"))
+
+    @unittest.skipUnless(PROBE, "requires the interrupt test runner")
+    def test_interrupt_at_end_of_source(self):
+        for mode, source, expected in [
+                ("after-step", ONE, b"61020000"),
+                ("after-step", ONE + b"000200", b"610200014"),
+                ("empty-source", ONE + b"\n", b"61020000")]:
+            with self.subTest(mode=mode, source=source):
+                p = self.pipe_process([PROBE, mode], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                out, _ = p.communicate(source + b"\n" + PRINT + b"\n", timeout=5)
+                self.assertEqual((p.returncode, out), (0, expected + b"\n1\n"))
+
+    @unittest.skipUnless(PROBE and sys.platform.startswith("linux"), "Linux interrupt runner")
+    def test_interrupt_after_source_discards_partial_next_line(self):
+        import pty
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        # Queue a complete source line followed by an unfinished reset.
+        os.write(master, ONE + b"\n" + RESET)
+        p = self.pipe_process([PROBE, "after-step"], stdin=slave, stdout=subprocess.PIPE)
+        self.expect_diagnostic(p, b"61020000")
+        os.write(master, b"\n" + PRINT + b"\n\x04")
+        out, err = p.communicate(timeout=5)
+        self.assertEqual((p.returncode, out, err), (0, b"1\n", b""))
 
     @unittest.skipIf(os.name == "nt", "POSIX broken pipe")
     def test_broken_diagnostic_is_fatal(self):
@@ -674,6 +713,67 @@ class Repl(unittest.TestCase):
     def test_long_pipe_lines_are_complete(self):
         self.session([ONE.ljust(4095) + b"999", PRINT, b"101200020200", b"9" * 5000],
                      b"9" * 5000 + b"\n", b"40009994096\n50020201\n")
+
+    def run_in_new_console(self):
+        # Keep the test screen and broadcast Ctrl+C events in a private console.
+        test = self.id().split(".", 1)[1]
+        p = subprocess.run([sys.executable, str(Path(__file__).resolve()), CLI,
+                            "--windows-console", test],
+                           creationflags=subprocess.CREATE_NEW_CONSOLE,
+                           capture_output=True, timeout=20)
+        self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace"))
+
+    @unittest.skipUnless(os.name == "nt", "requires a Windows console")
+    def test_nul_stdin_with_console_stderr(self):
+        if not WINDOWS_CONSOLE:
+            return self.run_in_new_console()
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+
+        class Coord(ctypes.Structure):
+            _fields_ = [("x", wintypes.SHORT), ("y", wintypes.SHORT)]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateConsoleScreenBuffer
+        create.restype = wintypes.HANDLE
+        screen = create(0xC0000000, 0, None, 1, None)
+        if screen == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        read = kernel.ReadConsoleOutputCharacterW
+        read.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD,
+                         Coord, ctypes.POINTER(wintypes.DWORD))
+        text = ctypes.create_unicode_buffer(5)
+        count = wintypes.DWORD()
+        with os.fdopen(msvcrt.open_osfhandle(screen, os.O_BINARY), "wb", 0) as terminal:
+            p = subprocess.run([CLI, "69"], cwd=self.cwd, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=terminal, timeout=5)
+            self.assertEqual((p.returncode, p.stdout), (0, b""))
+            self.assertTrue(read(screen, text, 4, Coord(), ctypes.byref(count)),
+                            ctypes.get_last_error())
+            self.assertEqual((count.value, text.value), (4, "    "))
+
+    @unittest.skipUnless(os.name == "nt", "requires a Windows console")
+    def test_repeated_ctrl_c_while_input_is_blocked(self):
+        if not WINDOWS_CONSOLE:
+            return self.run_in_new_console()
+        import ctypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.assertTrue(kernel.SetConsoleCtrlHandler(None, False), ctypes.get_last_error())
+        p = self.pipe_process(stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        # Only the test driver ignores the events. The CLI has already started.
+        self.assertTrue(kernel.SetConsoleCtrlHandler(None, True), ctypes.get_last_error())
+        p.stdin.write(ONE + b"\n210200\n")
+        self.assertEqual(p.stdout.read(1), b"\n")
+        # Keep the CLI in a pipe read with no input to let it rearm a one-shot handler.
+        for _ in range(4):
+            self.assertTrue(kernel.GenerateConsoleCtrlEvent(0, 0), ctypes.get_last_error())
+            with self.assertRaises(subprocess.TimeoutExpired):
+                p.wait(timeout=0.15)
+        out, err = p.communicate(b"\n" + PRINT + b"\n", timeout=5)
+        self.assertEqual((p.returncode, out), (0, b"1\n"))
+        self.assertRegex(err, rb"^(?:61020000\r?\n)+\Z")
 
 
 if __name__ == "__main__":

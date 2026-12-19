@@ -10,9 +10,30 @@
 #include <string.h>
 #include <termios.h>
 #include <unistd.h>
+#include "../src/vm.h"
 
 static const char *mode;
 static int fired;
+
+static Diagnostic interrupt_parse(Program *program, const char *source) {
+    Diagnostic d = parse_program(program, source);
+    if (!fired && ((!strcmp(mode, "before-diagnostic") && d.code) ||
+                   (!strcmp(mode, "before-diagnostic-retry") && d.code) ||
+                   (!strcmp(mode, "empty-source") && !d.code && program->count == 1))) {
+        fired = 1;
+        raise(SIGINT);
+    }
+    return d;
+}
+
+static VMStatus interrupt_step(VM *vm) {
+    VMStatus status = vm_step(vm);
+    if (!fired && !strcmp(mode, "after-step") && status == VM_RUNNING) {
+        fired = 1;
+        raise(SIGINT);
+    }
+    return status;
+}
 
 static ssize_t interrupt_read(int fd, void *buf, size_t size) {
     static unsigned calls;
@@ -61,6 +82,14 @@ static ssize_t interrupt_read(int fd, void *buf, size_t size) {
 }
 
 static ssize_t interrupt_write(int fd, const void *buf, size_t size) {
+    if (fd == STDERR_FILENO && !strcmp(mode, "before-diagnostic-retry")) {
+        static int calls;
+        if (++calls == 1 && size > 2) return write(fd, buf, 2);
+        if (calls == 2) {
+            errno = EINTR;
+            return -1;
+        }
+    }
     if (fd == STDERR_FILENO && !strcmp(mode, "diagnostic")) {
         static int calls;
         ++calls;
@@ -119,6 +148,8 @@ static int interrupt_flush(int fd, int queue) {
 #define fprintf interrupt_prompt
 #define read interrupt_read
 #define write interrupt_write
+#define parse_program interrupt_parse
+#define vm_step interrupt_step
 #include "../src/repl.c"
 
 int main(int argc, char **argv) {

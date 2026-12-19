@@ -10,6 +10,8 @@
 #include <termios.h>
 #include <unistd.h>
 #else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <fcntl.h>
 #include <io.h>
 #endif
@@ -30,9 +32,23 @@
 // Only the CLI owns stdin. Never let a VM read through a line boundary,
 // including when the operand is malformed or the decoder skips whitespace.
 static const unsigned char *operand;
+#ifdef _WIN32
+// Console control handlers run on a separate thread.
+static volatile LONG interrupted;
+
+static BOOL WINAPI interrupt_console(DWORD event) {
+    if (event != CTRL_C_EVENT) return FALSE;
+    InterlockedExchange(&interrupted, 1);
+    return TRUE;
+}
+
+static int is_console(int fd) {
+    DWORD mode;
+    return fd >= 0 && GetConsoleMode((HANDLE)_get_osfhandle(fd), &mode);
+}
+#else
 enum { SIGNAL_INTERRUPT = 1, TERMINAL_INTERRUPT };
 static volatile sig_atomic_t interrupted;
-#ifndef _WIN32
 // The single-threaded REPL needs at most one cancellable descriptor.
 // Never close the caller's streams or change their shared status flags.
 static volatile sig_atomic_t active_fd = -1;
@@ -59,20 +75,35 @@ static int prepare_io(int source) {
 }
 #endif
 
+static int interrupt_pending(void) {
+#ifdef _WIN32
+    return InterlockedCompareExchange(&interrupted, 0, 0) != 0;
+#else
+    return interrupted != 0;
+#endif
+}
+
+static void clear_interrupt(void) {
+#ifdef _WIN32
+    InterlockedExchange(&interrupted, 0);
+#else
+    interrupted = 0;
+#endif
+}
+
 static int read_operand(void) {
     return *operand ? *operand++ : EOF;
 }
 
+#ifndef _WIN32
 static void interrupt(int sig) {
     (void)sig;
     interrupted = SIGNAL_INTERRUPT;
-#ifndef _WIN32
     // close is async-signal-safe. No other thread can reuse the descriptor
     // before the interrupted call returns.
     int saved = errno;
     release_io();
     errno = saved;
-#endif
 }
 
 #ifdef __linux__
@@ -84,7 +115,6 @@ static void interrupt_with_origin(int sig, siginfo_t *info, void *context) {
 }
 #endif
 
-#ifndef _WIN32
 // Block SIGINT only between checking the flag and entering the wait. A signal
 // delivered in that window must wake the REPL even if no more data arrives.
 static int wait_for_input(void) {
@@ -122,12 +152,12 @@ typedef struct {
 // record without consuming any part of a following command.
 static int read_byte(Line *line, int *c) {
     *c = EOF;
-    if (interrupted) return ERR_INTERRUPTED;
+    if (interrupt_pending()) return ERR_INTERRUPTED;
     if (line->eof) return 0;
     while (line->next == line->end) {
 #ifdef _WIN32
         int n = _read(_fileno(stdin), line->bytes, sizeof line->bytes);
-        if (interrupted && n <= 0) return ERR_INTERRUPTED;
+        if (n <= 0 && interrupt_pending()) return ERR_INTERRUPTED;
 #else
         int error = wait_for_input();
         if (error) return error;
@@ -141,8 +171,8 @@ static int read_byte(Line *line, int *c) {
         }
         ssize_t n = read(fd, line->bytes, sizeof line->bytes);
 #endif
-        if (n < 0 && errno == EINTR && !interrupted) continue;
-        if (n < 0) return interrupted ? ERR_INTERRUPTED : ERR_READ;
+        if (n < 0 && errno == EINTR && !interrupt_pending()) continue;
+        if (n < 0) return interrupt_pending() ? ERR_INTERRUPTED : ERR_READ;
         if (!n) {
             line->eof = 1;
             return 0;
@@ -151,7 +181,7 @@ static int read_byte(Line *line, int *c) {
         line->end = (size_t)n;
     }
     *c = line->bytes[line->next++];
-    return interrupted ? ERR_INTERRUPTED : 0;
+    return interrupt_pending() ? ERR_INTERRUPTED : 0;
 }
 
 #ifdef __linux__
@@ -209,7 +239,7 @@ static int cancel_canonical_input(Line *line, int keep_complete_source) {
 }
 #endif
 
-static int cancel_line(Line *line, int c, int prompt) {
+static int discard_cancelled_input(Line *line, int c, int prompt) {
     if (c == '\n') {
         line->discard = 0;
         return ERR_INTERRUPTED;
@@ -257,6 +287,12 @@ static int cancel_line(Line *line, int c, int prompt) {
     return ERR_INTERRUPTED;
 }
 
+static int cancel_line(Line *line, int c, int prompt) {
+    int status = discard_cancelled_input(line, c, prompt);
+    clear_interrupt();
+    return status;
+}
+
 // A line excludes its LF or CRLF. Keep the byte count to reject embedded NULs.
 static int read_line(Line *line, int prompt) {
     line->size = 0;
@@ -269,7 +305,7 @@ static int read_line(Line *line, int prompt) {
     }
 #endif
     if (line->prompt && (fprintf(stderr, "%d> ", prompt) < 0 || fflush(stderr))) {
-        if (!interrupted || errno != EINTR) return ERR_WRITE;
+        if (!interrupt_pending() || errno != EINTR) return ERR_WRITE;
         clearerr(stderr);
         return cancel_line(line, EOF, prompt);
     }
@@ -350,7 +386,7 @@ static void flush_output(void) {
     }
 #endif
     while (sent < output.used) {
-        if (interrupted) {
+        if (interrupt_pending()) {
             output.error = ERR_INTERRUPTED;
             break;
         }
@@ -389,7 +425,11 @@ static Diagnostic execute_line(VM *vm, Line *line) {
     for (size_t steps = 0; ; ++steps) {
         const Instruction *ins = vm_instruction(vm);
         int error = 0;
-        if (interrupted || (steps == STEP_LIMIT && ins->opcode))
+        // Leave an interrupt at implicit EOF for the next source read.
+        if (ins->position < ins->end_position && interrupt_pending()) {
+            clear_interrupt();
+            error = ERR_INTERRUPTED;
+        } else if (steps == STEP_LIMIT && ins->opcode)
             error = ERR_INTERRUPTED;
         else if (ins->opcode >= 100 && ins->opcode <= 102)
             error = read_value(line, ins->opcode);
@@ -404,6 +444,7 @@ static Diagnostic execute_line(VM *vm, Line *line) {
             d = output.error == ERR_INTERRUPTED
                 ? (Diagnostic){ERR_INTERRUPTED, ins->opcode, ins->position}
                 : (Diagnostic){ERR_WRITE, 0, 0};
+            if (d.code == ERR_INTERRUPTED) clear_interrupt();
             output.error = 0;
             break;
         }
@@ -430,14 +471,14 @@ static int report_diagnostic(Diagnostic d) {
                        d.code, d.opcode, d.position);
     if (len < 0 || (size_t)len >= sizeof message) return -1;
     size_t sent = 0;
+    const int pending_interrupt = interrupt_pending();
     while (sent < (size_t)len) {
-        // A signal can also cause a short write. Consume it before retrying,
-        // never after the final write (the reader may already have replied).
-        interrupted = 0;
         ssize_t n = write(STDERR_FILENO, message + sent, (size_t)len - sent);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return -1;
-        sent += (size_t)n;
+        if (n > 0) sent += (size_t)n;
+        else if (n == 0 || errno != EINTR) return -1;
+        // Consume interrupts during a write retry. An interrupt already
+        // pending on entry still belongs to the next source read.
+        if (sent < (size_t)len && !pending_interrupt) clear_interrupt();
     }
     return 0;
 #endif
@@ -447,11 +488,11 @@ int run_interactive(int argc) {
     if (argc != 2) fail(ERR_RUN_MODE);
     Line line = {0};
 #ifdef _WIN32
-    line.input_tty = _isatty(_fileno(stdin));
-    line.prompt = line.input_tty && _isatty(_fileno(stderr));
+    line.input_tty = is_console(_fileno(stdin));
+    line.prompt = line.input_tty && is_console(_fileno(stderr));
     if (!line.input_tty && _setmode(_fileno(stdin), _O_BINARY) == -1)
         fail(ERR_READ);
-    if (signal(SIGINT, interrupt) == SIG_ERR) fail(ERR_READ);
+    if (!SetConsoleCtrlHandler(interrupt_console, TRUE)) fail(ERR_READ);
 #else
     line.input_tty = isatty(STDIN_FILENO);
     line.prompt = line.input_tty && isatty(STDERR_FILENO);
@@ -487,19 +528,15 @@ int run_interactive(int argc) {
                 d = execute_line(vm, &line);
             }
         }
-        if (d.code == ERR_INTERRUPTED && interrupted) {
-            interrupted = 0;
-#ifdef _WIN32
-            signal(SIGINT, interrupt);
-#endif
-        }
         if (d.code && (report_diagnostic(d) || d.code == ERR_READ ||
                        d.code == ERR_WRITE || d.code == ERR_MEMORY)) {
             result = EXIT_FAILURE;
             break;
         }
     }
-#ifndef _WIN32
+#ifdef _WIN32
+    SetConsoleCtrlHandler(interrupt_console, FALSE);
+#else
     release_io();
 #endif
     vm_destroy(vm);
