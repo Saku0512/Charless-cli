@@ -464,6 +464,62 @@ class Repl(unittest.TestCase):
         os.write(master, b"\x04")
         self.assertEqual(p.wait(timeout=5), 0)
 
+    def check_unflushed_input(self, *, noflush):
+        import termios
+
+        p, master, expect, send = self.terminal(controlling=True, noflush=noflush)
+        for op in (b"100", b"101", b"102", b""):
+            for partial, enter in [(RESET, True), (RESET, False), (b"", False)]:
+                with self.subTest(op=op, partial=partial, enter=enter):
+                    send(RESET)
+                    # Store 42, allocate a cell and leave 1 on the stack.
+                    send(VALUE + SAVE + ONE + b"520200501200" + ONE)
+                    if op:
+                        os.write(master, op + b"200\n")
+                        expect(op + b"> ")
+                    if partial:
+                        # Wait for the line discipline to accept the characters
+                        # before interrupting. FIONREAD still reports zero.
+                        attrs = termios.tcgetattr(master)
+                        attrs[3] |= termios.ECHO
+                        termios.tcsetattr(master, termios.TCSANOW, attrs)
+                        os.write(master, partial)
+                        expect(partial)
+                        attrs[3] &= ~termios.ECHO
+                        termios.tcsetattr(master, termios.TCSANOW, attrs)
+                    if noflush:
+                        os.write(master, b"\x03")
+                    else:
+                        p.send_signal(signal.SIGINT)
+                    expect(b"6102" + (op + b"1" if op else b"0000") + b"\n69> ")
+                    if enter:
+                        send(b"")
+                    send(PRINT, b"1\n")
+                    send(LOAD + PRINT, b"42\n")
+                    send(ADDR + b"524200" + PRINT, b"0\n")
+        os.write(master, b"\x04")
+        self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_vintr_without_flush_cancels_unfinished_line(self):
+        self.check_unflushed_input(noflush=True)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_external_sigint_cancels_unfinished_line(self):
+        self.check_unflushed_input(noflush=False)
+
+    @unittest.skipUnless(PROBE and sys.platform.startswith("linux"), "Linux interrupt runner")
+    def test_failed_terminal_cleanup_stops_before_source_input(self):
+        import pty
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        p = self.pipe_process([PROBE, "cleanup-error"], stdin=slave, stdout=subprocess.PIPE)
+        os.write(master, ONE + b"\n101200\n63\n")
+        out, err = p.communicate(timeout=5)
+        self.assertEqual((p.returncode, out, err), (1, b"", b"20041011\n"))
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical line limit")
     def test_canonical_source_limit_precedes_execution_and_reset(self):
         p, master, expect, send = self.terminal()

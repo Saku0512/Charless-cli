@@ -18,7 +18,7 @@ static ssize_t interrupt_read(int fd, void *buf, size_t size) {
     static unsigned calls;
     ++calls;
     if ((!strcmp(mode, "flush-source") && calls == 2) ||
-        (!strcmp(mode, "flush-value") && calls == 3)) {
+        ((!strcmp(mode, "flush-value") || !strcmp(mode, "cleanup-error")) && calls == 3)) {
         // Model VINTR after readiness but before the kernel enters read.
         // Let the real read run: it must not wait for the next command.
         if (tcflush(fd, TCIFLUSH)) return -1;
@@ -83,6 +83,24 @@ static int interrupt_prompt(FILE *stream, const char *format, ...) {
     va_end(args);
     return n;
 }
+
+#ifdef __linux__
+// The read hook above drains the line to model an interrupted syscall.
+// Only intercept the subsequent cleanup performed by the REPL.
+static int interrupt_flush(int fd, int queue) {
+    static int attempts;
+    if (fired && !strcmp(mode, "flush-value") && !attempts++) {
+        errno = EINTR;
+        return -1;
+    }
+    if (fired && !strcmp(mode, "cleanup-error")) {
+        errno = EIO;
+        return -1;
+    }
+    return tcflush(fd, queue);
+}
+#define tcflush interrupt_flush
+#endif
 
 #define fprintf interrupt_prompt
 #define read interrupt_read

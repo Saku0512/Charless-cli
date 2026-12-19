@@ -4,6 +4,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <termios.h>
@@ -153,42 +154,73 @@ static int read_byte(Line *line, int *c) {
     return interrupted ? ERR_INTERRUPTED : 0;
 }
 
-static void cancel_line(Line *line, int c, int prompt) {
 #ifdef __linux__
-    // After VINTR flushes the kernel queue, anything still pending there
-    // belongs to the next command. Our own read-ahead buffer is separate.
-    if (interrupted == TERMINAL_INTERRUPT && (line->terminal_flags & ISIG) &&
-        !(line->terminal_flags & NOFLSH) && line->next == line->end) {
+// With NOFLSH or an external SIGINT, canonical input may still be in the
+// terminal's edit buffer. FIONREAD reports zero until the line is complete.
+static int cancel_canonical_input(Line *line, int prompt) {
+    struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
+    int ready;
+    do {
+        ready = poll(&input, 1, 0);
+    } while (ready < 0 && errno == EINTR);
+    if (ready < 0 || (input.revents & POLLNVAL)) return ERR_READ;
+
+    if (ready) {
+        // A complete record or EOF is readable. Flushing the whole queue
+        // would also delete later commands. Drain only the cancelled value.
+        if (prompt != 69 || line->size) line->discard = 1;
+    } else {
+        // Clear unfinished input before reporting cancellation. Do not arm
+        // discard: the first line after the prompt is a new command.
+        while (tcflush(STDIN_FILENO, TCIFLUSH)) {
+            if (errno != EINTR) return ERR_READ;
+        }
         line->discard = 0;
-        return;
     }
+    return ERR_INTERRUPTED;
+}
 #endif
+
+static int cancel_line(Line *line, int c, int prompt) {
     if (c == '\n') {
         line->discard = 0;
-        return;
+        return ERR_INTERRUPTED;
     }
+#ifdef __linux__
+    if (line->next == line->end) {
+        // VINTR normally clears the kernel queue. Anything there now
+        // belongs to the next command, even if it is not yet a full line.
+        if (interrupted == TERMINAL_INTERRUPT && (line->terminal_flags & ISIG) &&
+            !(line->terminal_flags & NOFLSH)) {
+            line->discard = 0;
+            return ERR_INTERRUPTED;
+        }
+        if (line->terminal_flags & ICANON) return cancel_canonical_input(line, prompt);
+    }
+#endif
     if (!line->discard && !line->size && c == EOF) {
         // A complete value can be queued while the terminal read itself is
         // interrupted. Don't interpret that value as the next command.
-        if (!line->input_tty || prompt == 69) return;
+        if (!line->input_tty || prompt == 69) return ERR_INTERRUPTED;
         if (line->next == line->end) {
 #ifndef _WIN32
             int pending = 0;
             if (!ioctl(STDIN_FILENO, FIONREAD, &pending) && pending > 0)
                 line->discard = 1;
 #endif
-            return;
+            return ERR_INTERRUPTED;
         }
     }
     while (line->next < line->end) {
         if (line->bytes[line->next++] == '\n') {
             line->discard = 0;
-            return;
+            return ERR_INTERRUPTED;
         }
     }
     // The terminal may already have flushed the rest on Ctrl+C. Only
     // non-terminal streams need to drain future bytes up to a delimiter.
     line->discard = !line->input_tty;
+    return ERR_INTERRUPTED;
 }
 
 // A line excludes its LF or CRLF. Keep the byte count to reject embedded NULs.
@@ -205,13 +237,12 @@ static int read_line(Line *line, int prompt) {
     if (line->prompt && (fprintf(stderr, "%d> ", prompt) < 0 || fflush(stderr))) {
         if (!interrupted || errno != EINTR) return ERR_WRITE;
         clearerr(stderr);
-        cancel_line(line, EOF, prompt);
-        return ERR_INTERRUPTED;
+        return cancel_line(line, EOF, prompt);
     }
     for (;;) {
         int c;
         int error = read_byte(line, &c);
-        if (error == ERR_INTERRUPTED) cancel_line(line, c, prompt);
+        if (error == ERR_INTERRUPTED) return cancel_line(line, c, prompt);
         if (error) return error;
         if (line->discard) {
             if (c == EOF) return EOF;
