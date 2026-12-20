@@ -334,21 +334,24 @@ export async function run(): Promise<void> {
     assert.equal(vscode.languages.getDiagnostics(uri)[0]?.code, '40009991');
 
     // Reopen identical ASCII contents with a different save encoding.
-    // The validation cache must not key solely on text/version.
+    // The validation cache must not key solely on text/version. Use a
+    // distinct, positioned fixture diagnostic to acknowledge completion of
+    // this validation; the old identical diagnostic intentionally stays
+    // visible until its replacement and is not a completion barrier.
+    await writeFile(diagnosticFile, '30019991');
     const reopened = await vscode.workspace.openTextDocument(uri, { encoding: 'shiftjis' });
     assert.equal(reopened, document);
     assert.equal(reopened.encoding, 'shiftjis');
     assert.equal(reopened.getText(), '999200');
-    const encodingDeadline = Date.now() + 8000;
-    while ((await readFile(callsFile, 'utf8')) === callsBeforeSave && Date.now() < encodingDeadline) await delay(50);
+    await waitForDiagnostic(document, '30019991');
     assert.equal(await readFile(callsFile, 'utf8'), callsBeforeSave + 'x');
     callsBeforeSave += 'x';
-    await waitForDiagnostic(document, '40009991');
 
     await writeFile(diagnosticFile, '10020000');
     await replace('020200');
     const deadline = Date.now() + 8000;
-    while (vscode.languages.getDiagnostics(uri).length !== 0 && Date.now() < deadline) await delay(50);
+    while ((vscode.languages.getDiagnostics(uri).length !== 0 ||
+        (await readFile(callsFile, 'utf8')) === callsBeforeSave) && Date.now() < deadline) await delay(50);
     assert.equal(await readFile(callsFile, 'utf8'), callsBeforeSave + 'x');
     assert.equal(vscode.languages.getDiagnostics(uri).length, 0);
   }
