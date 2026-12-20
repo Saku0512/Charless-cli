@@ -195,6 +195,133 @@ test('代替境界が元の後続命令の途中に食い込む場合は採用�
   }
 });
 
+test('同じEOFへ到達するコメントでも確定済みの後続命令は隠さない', async () => {
+  for (const [field, suffix] of [
+    ...['020200', '5002009901200', '000200', '020200\n210200', '020200999200'].map((suffix) => ['6900200', suffix]),
+    ['6901200', '020200901200900200 x901200'],
+  ] as const) {
+    const original = '010200' + field + '200' + suffix;
+    const partial = original.slice(0, 2) + original.slice(3);
+    const diagnosis = await checkSource(cli, original, new AbortController().signal);
+    if (suffix.endsWith('999200')) assert(diagnosis); else assert.equal(diagnosis, undefined);
+    assert.equal(completedSource(partial, 1, '010'), original);
+    const result = completedSource(partial, 1, '020');
+    assert.equal(result, '020200' + suffix);
+    if (!diagnosis) {
+      const directory = await mkdtemp(join(tmpdir(), 'charless-boundary-'));
+      try {
+        const file = join(directory, 'sample.63');
+        await writeFile(file, original);
+        const before = execFileSync(cli, ['64', file], { encoding: 'utf8' }).trim().split(/\r?\n/);
+        await writeFile(file, result);
+        const after = execFileSync(cli, ['64', file], { encoding: 'utf8' }).trim().split(/\r?\n/);
+        // Compare the native listing without the intentionally moved addresses.
+        assert.deepEqual(after.slice(1).map((line) => line.replace(/^\d+\s+/, '')),
+          before.slice(1).map((line) => line.replace(/^\d+\s+/, '')));
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+    assert(!completionEdits(scan(partial), 1).some((edit) => edit.alternative), partial);
+  }
+});
+
+test('文字列内の範囲外の変数IDや未検証ジャンプを後続命令と誤認しない', async () => {
+  for (const opcode of ['510', '511', '700', '701', '702']) {
+    const original = '0102009' + opcode + '200990256200';
+    const partial = original.slice(0, 2) + original.slice(3);
+    assert.equal(await checkSource(cli, original, new AbortController().signal), undefined, original);
+    assert.equal(completedSource(partial, 1, '010'), original);
+    assert.equal(completedSource(partial, 1, '020'), '020200', partial);
+    assert(!completionEdits(scan(partial), 1).some((edit) => edit.alternative), partial);
+  }
+});
+
+test('有効な変数IDは推定でき、直接の未検証ジャンプは消さない', async () => {
+  for (const opcode of ['510', '511']) {
+    const partial = '012009' + opcode + '200990255200';
+    const result = completedSource(partial, 1, '020');
+    assert.equal(result, '020200' + opcode + '200990255200');
+    assert.equal(await checkSource(cli, result, new AbortController().signal), undefined);
+  }
+  for (const opcode of ['700', '701', '702']) {
+    const suffix = opcode + '2009906200';
+    assert.equal(completedSource('01200' + suffix, 1, '020'), '020200' + suffix);
+    assert.equal(await checkSource(cli, '020200' + suffix, new AbortController().signal), undefined);
+  }
+});
+
+test('PRINT_STRINGの区切りが欠けても完全な引数と後続命令を重複させない', async () => {
+  for (const prefix of ['010', '01', '0']) {
+    for (const suffix of ['', '020200', '5002009901200', '900200 comment']) {
+      const body = '297298200' + suffix;
+      const source = prefix + body;
+      const result = completedSource(source, prefix.length, '010');
+      assert.equal(result, '010200' + body, source);
+      assert.equal(await checkSource(cli, result, new AbortController().signal), undefined, result);
+    }
+  }
+});
+
+test('区切り欠落時に文字コードが命令番号と重なる場合も引数の復元を選べる', async () => {
+  const results: string[] = [];
+  for (let value = 0; value < 256; value++) {
+    for (let width = String(value).length; width <= 9; width++) {
+      const field = String(width) + String(value).padStart(width, '0');
+      if (field === '200') continue;
+      for (const suffix of ['', '020200', '5002009901200']) {
+        const body = field + '200' + suffix;
+        for (const prefix of ['010', '01', '0']) {
+          const source = prefix + body;
+          const expected = '010200' + body;
+          const edits = completionEdits(scan(source), prefix.length).filter((edit) => edit.instruction[0] === '010');
+          const restored = edits.find((edit) => source.slice(0, edit.start) + edit.text + source.slice(edit.end) === expected);
+          // A truly valid complete opcode takes priority over interpreting its
+          // digits as a partial opcode with a missing separator.
+          if (!restored && prefix.length < 3 && instructions.some(([opcode]) => source.startsWith(opcode + '200'))) continue;
+          assert(restored, source);
+          results.push(expected);
+        }
+      }
+    }
+  }
+  assert(results.length > 16_000);
+  assert.equal(await checkSource(cli, results.join('\n'), new AbortController().signal), undefined);
+  assert.equal(completedSource('010210200', 3, '010'), '010200210200');
+  assert.equal(completedSource('010210200', 3, '010', true), '010200297298200210200');
+  assert.equal(completedSource('01210200', 2, '010'), '010200297298200210200');
+  assert.equal(completedSource('01210200', 2, '010', true), '010200210200');
+  assert.deepEqual(completionEdits(scan('010297298200'), 5), []);
+});
+
+test('確定済みの文字列と長いコメントの通常編集は全文先読みを構築しない', () => {
+  const source = '010200297200900200' + 'x'.repeat(200_000);
+  const startsWith = String.prototype.startsWith;
+  const charAt = String.prototype.charAt;
+  let count = 0;
+  try {
+    String.prototype.startsWith = function (search, position) {
+      if (String(this) === source) count++;
+      return startsWith.call(this, search, position);
+    };
+    String.prototype.charAt = function (position) {
+      if (String(this) === source) count++;
+      return charAt.call(this, position);
+    };
+    const syntax = scan(source);
+    assert.equal(syntax.tokens.at(-1)?.type, 'comment');
+    for (const caret of [1, 2, 3]) {
+      assert.equal(completionEdits(syntax, caret).find((edit) => edit.instruction[0] === '010')?.text, '010');
+    }
+    assert.deepEqual(completionEdits(syntax, 8), []);
+    assert.deepEqual(completionEdits(syntax, source.length), []);
+    assert(count < 500, '通常編集で全文先読み: ' + count);
+  } finally {
+    String.prototype.startsWith = startsWith;
+    String.prototype.charAt = charAt;
+  }
+});
+
 test('後続命令のさらに後に別の構文エラーがあっても無関係な命令を削除しない', () => {
   for (const prefix of ['0200', '01200']) {
     for (const suffix of ['5002009901200', '5102009900200', '5112009900200',

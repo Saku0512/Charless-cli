@@ -229,13 +229,41 @@ export async function run(): Promise<void> {
       assert(!list.items.some((candidate) => candidate.sortText === '0101'));
     }
   }
+  // Apply the four review regressions through the installed provider.
+  for (const [text, column, opcode, result] of [
+    ['012006900200200020200', 1, '020', '020200020200'],
+    ['012009510200990256200', 1, '020', '020200'],
+    ['012009511200990256200', 1, '020', '020200'],
+    ['012009700200990256200', 1, '020', '020200'],
+    ['010297298200020200', 3, '010', '010200297298200020200'],
+    ['01297298200', 2, '010', '010200297298200'],
+    ['0297298200', 1, '010', '010200297298200'],
+  ] as const) {
+    const list = await complete(text, column);
+    const primary = list.items.find((candidate) => candidate.sortText === opcode + '0');
+    assert(primary?.range instanceof vscode.Range && primary.insertText);
+    const insertion = primary.insertText;
+    const range = primary.range;
+    if (insertion instanceof vscode.SnippetString) assert(await editor.insertSnippet(insertion, range));
+    else assert(await editor.edit((edit) => edit.replace(range, insertion)));
+    assert.equal(document.getText(), result);
+    assert(!list.items.some((candidate) => candidate.sortText === '0101'));
+  }
+  const ambiguousSeparator = await complete('01210200', 2);
+  const restoreSeparator = ambiguousSeparator.items.find((item) => item.sortText === '0101');
+  assert(restoreSeparator && typeof restoreSeparator.label !== 'string');
+  assert(restoreSeparator.label.detail?.includes('区切りを補う'));
+  assert(restoreSeparator.range instanceof vscode.Range && typeof restoreSeparator.insertText === 'string');
+  const restoredRange = restoreSeparator.range, restoredText = restoreSeparator.insertText;
+  assert(await editor.edit((edit) => edit.replace(restoredRange, restoredText)));
+  assert.equal(document.getText(), '010200210200');
   const uncertain = await complete('012005002009901200999200', 1);
   const conversion = uncertain.items.find((item) => item.sortText === '0200');
   assert(conversion && typeof conversion.label !== 'string');
   assert(conversion.label.detail?.includes('既存引数を置換'));
   const preservation = uncertain.items.find((item) => item.sortText === '0201');
   assert(preservation && typeof preservation.label !== 'string');
-  assert(preservation.label.detail?.includes('未完の構文あり'));
+  assert(preservation.label.detail?.includes('構文未検証'));
   assert(preservation.range instanceof vscode.Range && preservation.insertText instanceof vscode.SnippetString);
   assert(await editor.insertSnippet(preservation.insertText, preservation.range));
   assert.equal(document.getText(), '0202005002009901200999200');
