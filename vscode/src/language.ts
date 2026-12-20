@@ -36,6 +36,8 @@ interface CommandTail {
 
 export interface SourceScan {
   readonly source: string;
+  // True only when every lexical command is complete and recognized.
+  readonly strict: boolean;
   readonly tokens: readonly Token[];
   readonly commands: readonly Command[];
   readonly lookahead: Lookahead;
@@ -440,6 +442,7 @@ export function scan(source: string): SourceScan {
   const tokens: Token[] = [];
   const commands: Command[] = [];
   const lookahead = new Lookahead(source);
+  let strict = true;
   let cursor = 0;
   function mark(start: number, type: NonCommentTokenType): void {
     if (cursor > start) tokens.push({ start, end: cursor, type });
@@ -458,14 +461,19 @@ export function scan(source: string): SourceScan {
       const multi = comment === '901200';
       const end = source.indexOf(multi ? comment : '\n', cursor + 6);
       cursor = end === -1 ? source.length : end + (multi ? 6 : 0);
+      if (multi && end === -1) strict = false;
       tokens.push({ start, end: cursor, type: 'comment', closed: multi && end !== -1 });
       continue;
     }
     if (!digit(source.charAt(cursor))) {
+      if (!whitespace(source.charAt(cursor))) strict = false;
       cursor++;
       continue;
     }
-    if (take('200') || take('990')) continue;
+    if (take('200') || take('990')) {
+      strict = false;
+      continue;
+    }
 
     cursor++;
     while (cursor - start < 3 && digit(source.charAt(cursor)) && !commentAt(source, cursor) &&
@@ -529,15 +537,16 @@ export function scan(source: string): SourceScan {
     } else if (hasSeparator) {
       tail = { operand, needsSeparator: false };
     }
+    if (!instruction || !complete || (!hasSeparator && instruction[0] !== '000')) strict = false;
     commands.push({ start, end: cursor, opcodeEnd, hasSeparator, complete, tail, inferredStringEnd, unverifiedSuccessorStart });
   }
-  return { source, tokens, commands, lookahead };
+  return { source, strict, tokens, commands, lookahead };
 }
 
 // A prefix typed immediately before an intact instruction can be greedily
 // scanned as part of that instruction (or even as a reserved marker).
 // Only consider prefixes at lexical starts, never inside real operands.
-function insertedPrefix({ source, tokens, commands }: SourceScan, offset: number): TextOffsets | undefined {
+function insertedPrefix({ source, strict, tokens, commands, lookahead }: SourceScan, offset: number): TextOffsets | undefined {
   for (const width of [2, 1]) {
     const start = offset - width;
     if (start < 0 || (start > 0 && !/[0-9 \t\r\n\v\f]/.test(source.charAt(start - 1))) ||
@@ -562,6 +571,14 @@ function insertedPrefix({ source, tokens, commands }: SourceScan, offset: number
       }
     }
     if (cursor < successor) return { start, end: offset };
+    // Bare HALTs admit overlapping three-zero interpretations. The greedy
+    // parse may cover the first intact successor, yet leave stray digits at
+    // a later boundary. Only prefer the insertion if its entire suffix is
+    // lexically complete and the original greedy suffix is not.
+    if (!strict && source.startsWith('000', start) && !source.startsWith('200', start + 3) &&
+        lookahead.terminal(offset) === source.length && lookahead.terminal(start) !== source.length) {
+      return { start, end: offset };
+    }
   }
   return undefined;
 }
@@ -594,6 +611,7 @@ export interface CompletionEdit extends TextOffsets {
   readonly unverified?: boolean;
   readonly replacesInferredString?: boolean;
   readonly restoresMissingSeparator?: boolean;
+  readonly requiresOperandEdit?: boolean;
 }
 
 interface StringRecovery {
@@ -620,8 +638,14 @@ function missingStringRecoveries(syntax: SourceScan, range: CompletionRange,
   // resemble 010200 with a separator but no argument. Respect an actual
   // separator after a still-partial opcode, which is already inferred by scan.
   if (command && scannedOpcode && (scannedOpcode === '000' ||
-      (command.hasSeparator && ((command.complete && byOpcode.has(scannedOpcode)) ||
-        (scannedOpcode.length < 3 && '010'.startsWith(scannedOpcode)))))) return [];
+      (command.hasSeparator && scannedOpcode.length < 3 && '010'.startsWith(scannedOpcode)))) return [];
+  const knownCommand = !!(command && scannedOpcode && command.hasSeparator &&
+    command.complete && byOpcode.has(scannedOpcode));
+  // A locally complete command remains the default. But if its suffix is
+  // malformed, a missing-separator interpretation completing the entire
+  // suffix may be useful as a separate, explicitly labeled repair. Never
+  // build the lookahead index for ordinary fully valid documents.
+  if (knownCommand && (syntax.strict || lookahead.terminal(start) === source.length)) return [];
 
   const inserted = insertedPrefix(syntax, offset) !== undefined;
   const establishedEnd = command?.inferredStringEnd ??
@@ -637,6 +661,9 @@ function missingStringRecoveries(syntax: SourceScan, range: CompletionRange,
     if (source.startsWith('200', operandStart)) continue;
     const literal = lookahead.stringEnd(operandStart);
     if (!literal.complete) continue;
+    if (knownCommand && command &&
+        (lookahead.terminal(literal.end) !== source.length ||
+          (literal.end > command.end && lookahead.successorEnd(command.end) !== undefined))) continue;
     // If a real separator belongs to an unfinished 010, do not reinterpret
     // it as the end of a NUL literal unless a continuation is independently
     // established. Otherwise leave normal unfinished-operand repair intact.
@@ -670,7 +697,7 @@ function missingStringRecoveries(syntax: SourceScan, range: CompletionRange,
       lookahead.alternativeBoundary(operandStart, literal);
     recoveries.push({
       operandStart, literalEnd: literal.end, replacementEnd: boundary ?? literal.end,
-      alternative: preserveInsertion || establishedEnd !== undefined || recoveries.length > 0,
+      alternative: knownCommand || preserveInsertion || establishedEnd !== undefined || recoveries.length > 0,
       ...(unverified ? { unverifiedSuccessorStart: operandStart } : {}),
     });
   }
@@ -726,7 +753,17 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
       add({ instruction, start, end: command.opcodeEnd, text: opcode + separator, snippet: false });
       if (end < command.inferredStringEnd) add({ ...snippet, alternative: true });
     } else if (tail && tail.operand === operand) {
-      add({ instruction, start, end: opcodeEnd, text: tail.needsSeparator ? opcode + '200' : opcode, snippet: false });
+      // PUSH accepts arbitrary precision, but STORE/LOAD are bounded by the
+      // native variable-ID rules. Preserve the original digits and select
+      // them for correction rather than silently introducing an invalid ID.
+      const valueStart = opcodeEnd + (tail.needsSeparator ? 0 : 3) + 3;
+      if ((opcode === '510' || opcode === '511') &&
+          !safeNumber(syntax.source, opcode, valueStart, end - 3)) {
+        const value = syntax.source.slice(valueStart, end - 3);
+        add({ ...snippet, text: opcode + '200990${1:' + value + '}200$0', requiresOperandEdit: true });
+      } else {
+        add({ instruction, start, end: opcodeEnd, text: tail.needsSeparator ? opcode + '200' : opcode, snippet: false });
+      }
     } else {
       add(unverified === undefined ? snippet : { ...snippet, replacesInferredString: true });
     }

@@ -288,6 +288,23 @@ export async function run(): Promise<void> {
     else assert(await editor.edit((edit) => edit.replace(range, insertion)));
     assert.equal(document.getText(), result);
   }
+  const bounded = (await complete('500200990256200020200', 1)).items.find((item) => item.sortText === '5100');
+  assert(bounded && typeof bounded.label !== 'string');
+  assert(bounded.label.detail?.includes('変数 ID の修正が必要'));
+  assert(bounded.range instanceof vscode.Range && bounded.insertText instanceof vscode.SnippetString);
+  assert(await editor.insertSnippet(bounded.insertText, bounded.range));
+  assert.equal(document.getText(), '510200990256200020200');
+  assert.equal(document.getText(editor.selection), '256');
+  const overlappingHalt = (await complete('0000000', 1)).items.find((item) => item.sortText === '0200');
+  assert(overlappingHalt?.range instanceof vscode.Range && overlappingHalt.insertText instanceof vscode.SnippetString);
+  assert(await editor.insertSnippet(overlappingHalt.insertText, overlappingHalt.range));
+  assert.equal(document.getText(), '020200000000');
+  const restoredLocal = (await complete('0102008052007012009900200', 1)).items.find((item) => item.sortText === '0101');
+  assert(restoredLocal && typeof restoredLocal.label !== 'string');
+  assert(restoredLocal.label.detail?.includes('既存引数を保持して区切りを補う'));
+  assert(restoredLocal.range instanceof vscode.Range && typeof restoredLocal.insertText === 'string');
+  assert(await editor.edit((edit) => edit.replace(restoredLocal.range as vscode.Range, restoredLocal.insertText as string)));
+  assert.equal(document.getText(), '010200102008052007012009900200');
   const unverifiedInsertion = (await complete('0802200404200020200', 1)).items.find((item) => item.sortText === '0101');
   assert(unverifiedInsertion && typeof unverifiedInsertion.label !== 'string');
   assert(unverifiedInsertion.label.detail?.includes('構文未検証'));

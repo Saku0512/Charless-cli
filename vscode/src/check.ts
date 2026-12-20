@@ -176,9 +176,26 @@ export async function checkSource(setting: unknown, source: string, signal: Abor
     await fs.writeFile(input, bytes, { signal });
     let output: { stdout: string; stderr: string };
     try {
-      output = await exec(cli, ['63', input], {
-        cwd, signal, encoding: 'utf8', shell: false, windowsHide: true, timeout: 5000, maxBuffer: 65536,
+      signal.throwIfAborted();
+      const pending = exec(cli, ['63', input], {
+        cwd, encoding: 'utf8', shell: false, windowsHide: true, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 65536,
       });
+      // execFile's killSignal controls its timeout, not the AbortSignal
+      // forwarded to spawn. Cancel explicitly so a CLI ignoring SIGTERM
+      // cannot survive an edit or close. Wait for the child before cleanup.
+      const abort = () => {
+        pending.child.stdout?.destroy();
+        pending.child.stderr?.destroy();
+        pending.child.kill('SIGKILL');
+      };
+      signal.addEventListener('abort', abort, { once: true });
+      try {
+        if (signal.aborted) abort();
+        output = await pending;
+        signal.throwIfAborted();
+      } finally {
+        signal.removeEventListener('abort', abort);
+      }
     } catch (error) {
       signal.throwIfAborted();
       if (typeof error === 'object' && error !== null) {

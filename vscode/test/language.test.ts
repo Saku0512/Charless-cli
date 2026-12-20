@@ -777,3 +777,122 @@ test('一時ファイルを削除できなくても検査結果や失敗の理�
     await Promise.all(leftovers.map((directory) => rm(directory, { recursive: true, force: true })));
   }
 });
+
+test('PUSH から変数命令への補完で範囲外の値は明示的に選択して修正できる', async () => {
+  for (const [value, valid] of [['0', true], ['255', true], ['256', false],
+    ['0'.repeat(62) + '1', true], ['0'.repeat(63) + '1', false], ['9'.repeat(100), false]] as const) {
+    for (const [prefix, separator] of [['500', '200'], ['5', '200'], ['5', '']] as const) {
+      const source = prefix + separator + '990' + value + '200020200';
+      for (const opcode of ['510', '511']) {
+        const edit = completionEdits(scan(source), 1).find((e) => e.instruction[0] === opcode);
+        assert(edit, source);
+        if (valid) {
+          assert.equal(edit.snippet, false, source);
+          assert.equal(edit.text, opcode + (separator ? '' : '200'));
+          assert.equal(await checkSource(cli, source.slice(0, edit.start) + edit.text + source.slice(edit.end),
+            new AbortController().signal), undefined);
+        } else {
+          assert.equal(edit.snippet, true, source);
+          assert.equal(edit.requiresOperandEdit, true);
+          assert.equal(edit.text, opcode + '200990${1:' + value + '}200$0');
+          assert.equal(source.slice(edit.end), '020200');
+          const corrected = source.slice(0, edit.start) + edit.text.replace(/\$\{1:[0-9]+\}/, '255').replace('$0', '') +
+            source.slice(edit.end);
+          assert.equal(await checkSource(cli, corrected, new AbortController().signal), undefined);
+        }
+      }
+    }
+  }
+});
+
+test('連続する区切りなしHALTの直前に入力したprefixは完全な後続命令列を維持する', async () => {
+  for (const previous of ['', '020200', '000200']) {
+    for (const suffix of ['000000', '000000200', '000040200', '000010200297200']) {
+      for (const [prefix, opcode] of [['0', '020'], ['00', '000']] as const) {
+        const source = previous + prefix + suffix;
+        const caret = previous.length + prefix.length;
+        const expected = previous + opcode + '200' + suffix;
+        assert.equal(completedSource(source, caret, opcode), expected, source);
+        assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined);
+      }
+    }
+  }
+  // Do not reinterpret an established, valid HALT sequence as an insertion.
+  assert.equal(completedSource('000000200', 1, '000'), '000200000200');
+});
+
+test('局所的に完全な命令と欠落した文字列区切りが重なる場合も妥当な復元を選択できる', async () => {
+  for (const [body, suffix] of [['10200', '8052007012009900200'],
+    ['40200297200', ''], ['10200', '60020001020018284550993200']] as const) {
+    const source = '0' + body + suffix;
+    // The greedy first command is complete, but the remainder is malformed.
+    assert(await checkSource(cli, source, new AbortController().signal), source);
+    for (const opcode of ['010', '020']) {
+      const expected = opcode + '200' + (opcode === '010' ? body : '') + suffix;
+      const candidates = completionEdits(scan(source), 1).filter((edit) => edit.instruction[0] === opcode);
+      assert(candidates.some((edit) => edit.alternative &&
+        source.slice(0, edit.start) + edit.text + source.slice(edit.end) === expected), source + ' / ' + opcode);
+      assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined);
+    }
+  }
+  // A fully valid source must still prioritize the existing real separator.
+  assert.equal(completedSource('010200210200', 1, '010'), '010200210200');
+});
+
+test('固定seedの複数命令・複数文字フィールドで補完の境界を再検証する', async () => {
+  let state = 123456789;
+  const random = (bound: number): number => {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    return (state >>> 0) % bound;
+  };
+  const argument = (): string => {
+    let value = '';
+    const fields = 1 + random(8);
+    for (let i = 0; i < fields; i++) {
+      const width = 1 + random(9);
+      const digits = String(random(10 ** Math.min(width, 8))).padStart(width, '0');
+      // 200 is reserved at a field boundary.
+      value += width === 2 && digits === '00' ? '201' : String(width) + digits;
+    }
+    return value + '200';
+  };
+  const command = (): string => {
+    const [opcode, , , kind] = instructions[random(instructions.length)]!;
+    if (opcode === '000') return random(2) ? '000' : '000200';
+    if (kind === 'string') return opcode + '200' + argument();
+    if (kind === 'number') return opcode + '200990' + (opcode.startsWith('7') ? '0' : random(200)) + '200';
+    return opcode + '200';
+  };
+  const expand = (snippet: string) => snippet.replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '');
+  const results: string[] = [];
+  let insertionChecks = 0, recoveryChecks = 0;
+  function verify(source: string, caret: number, opcode: string, expected: string): void {
+    const syntax = scan(source);
+    // Ambiguity in an already valid command stream is intentionally resolved
+    // in favor of that stream, rather than guessing the editing history.
+    assert.equal(syntax.strict, syntax.lookahead.terminal(0) === source.length, source);
+    if (syntax.strict) return;
+    const edits = completionEdits(syntax, caret).filter((edit) => edit.instruction[0] === opcode);
+    assert(edits.some((edit) => source.slice(0, edit.start) + expand(edit.text) + source.slice(edit.end) === expected),
+      source + ' / ' + opcode);
+    results.push(expected);
+    if (opcode === '010') recoveryChecks++;
+    else insertionChecks++;
+  }
+  for (let i = 0; i < 12000; i++) {
+    const previous = random(2) ? command() : '';
+    const suffix = command() + command();
+    const instruction = instructions[random(instructions.length)]!;
+    const opcode = instruction[0];
+    const prefix = opcode.slice(0, 1 + random(2));
+    verify(previous + prefix + suffix, previous.length + prefix.length, opcode,
+      previous + expand(instructionSnippet(instruction)) + suffix);
+    const body = argument(), stringPrefix = random(2) ? '0' : '01';
+    verify(previous + stringPrefix + body + suffix, previous.length + stringPrefix.length, '010',
+      previous + '010200' + body + suffix);
+  }
+  assert(insertionChecks > 9000 && recoveryChecks > 9000, 'Insufficient malformed-source coverage');
+  assert.equal(await checkSource(cli, results.join('\n'), new AbortController().signal), undefined);
+});

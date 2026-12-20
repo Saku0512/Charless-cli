@@ -52,10 +52,11 @@ export function activate(context: vscode.ExtensionContext): void {
         const caret = document.offsetAt(position);
         const sortCounts = new Map<string, number>();
         const items = completionEdits(syntax, caret).map(({
-          instruction, start, end, text, snippet, alternative, unverified, replacesInferredString, restoresMissingSeparator,
+          instruction, start, end, text, snippet, alternative, unverified, replacesInferredString, restoresMissingSeparator, requiresOperandEdit,
         }) => {
           const [opcode, name, description] = instruction;
-          const qualification = unverified ? '（後続入力を保持・構文未検証）'
+          const qualification = requiresOperandEdit ? '（変数 ID の修正が必要）'
+            : unverified ? '（後続入力を保持・構文未検証）'
             : restoresMissingSeparator ? '（既存引数を保持して区切りを補う）'
             : replacesInferredString ? '（既存引数を置換）'
             : alternative ? '（後続命令を保持して引数を挿入）' : '';
