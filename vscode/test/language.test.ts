@@ -164,6 +164,116 @@ test('部分文字列命令を元に戻す補完は完全な長さ付き引数�
   }
 });
 
+test('1桁まで削った文字列命令を復元しても元の引数が重複しない', async () => {
+  for (const original of [
+    '010200297298200', '010200210200', '010200200', '01020040001200',
+    '01020010200020200', '0102009900000000200', '020200010200297298200210200',
+  ]) {
+    const start = original.startsWith('020200') ? 6 : 0;
+    const partial = original.slice(0, start + 1) + original.slice(start + 3);
+    const result = completedSource(partial, start + 1, '010');
+    assert.equal(result, original, partial);
+    assert.equal(await checkSource(cli, result, new AbortController().signal), undefined, result);
+  }
+});
+
+test('代替境界が元の後続命令の途中に食い込む場合は採用しない', async () => {
+  for (const [partial, original, converted] of [
+    ['0120010200020200', '01020010200020200', '020200020200'],
+    ['0120010200000200', '01020010200000200', '020200000200'],
+    ['0120011200030200', '01020011200030200', '020200030200'],
+    ['0120010200010200297298200', '01020010200010200297298200', '020200010200297298200'],
+  ] as const) {
+    assert.equal(await checkSource(cli, original, new AbortController().signal), undefined);
+    for (const caret of [1, 2]) {
+      assert.equal(completedSource(partial, caret, '010'), original);
+      assert.equal(completionEdits(scan(partial), caret).some((edit) => edit.alternative), false, partial);
+    }
+    const actual = completedSource(partial, 1, '020');
+    assert.equal(actual, converted);
+    assert.equal(await checkSource(cli, actual, new AbortController().signal), undefined);
+  }
+});
+
+test('後続命令のさらに後に別の構文エラーがあっても無関係な命令を削除しない', () => {
+  for (const prefix of ['0200', '01200']) {
+    for (const suffix of ['5002009901200', '5102009900200', '5112009900200',
+      '010200297298200', '01020040001200']) {
+      for (const invalid of ['999200', '500', '?', ' 500']) {
+        const source = prefix + suffix + invalid;
+        const expected = '020200' + suffix + invalid;
+        const primary = completedSource(source, 1, '020');
+        if (primary !== expected) {
+          // A complete literal can also explain the whole input. Preserve
+          // the known successor by a separately labelled, explicit choice.
+          assert.equal(completedSource(source, 1, '020', true), expected, source);
+          const candidate = completionEdits(scan(source), 1).find((edit) =>
+            edit.instruction[0] === '020' && edit.alternative);
+          assert(candidate && candidate.end === prefix.length);
+        }
+      }
+    }
+  }
+});
+
+test('有効な文字列とエラーの残る後続入力の両解釈を明示的に区別する', async () => {
+  const source = '012005002009901200999200';
+  const literal = '0102005002009901200999200';
+  assert.equal(await checkSource(cli, literal, new AbortController().signal), undefined);
+  assert.equal(completedSource(source, 1, '010'), literal);
+  assert.equal(completedSource(source, 1, '020'), '020200');
+  assert.equal(completedSource(source, 1, '020', true), '0202005002009901200999200');
+  assert.equal(completedSource(source, 2, '010', true), '0102002972982005002009901200999200');
+});
+
+test('区切りなしHALTの直後に入力したprefixを既存の区切りと誤認しない', async () => {
+  for (const [source, caret, expected] of [
+    ['0002000200', 4, '000210200000200'],
+    ['0002000', 4, '000210200000'],
+    ['0202000002000200', 10, '020200000210200000200'],
+    ['0000002000200', 7, '000000210200000200'],
+  ] as const) {
+    assert.equal(completedSource(source, caret, '210'), expected);
+    assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined);
+  }
+  // A real separator inside a valid HALT is not an insertion point.
+  for (const source of ['000200', '000200020200', '000200000200']) {
+    assert.deepEqual(completionEdits(scan(source), 4), [], source);
+    assert.deepEqual(completionEdits(scan(source), 5), [], source);
+  }
+});
+
+test('長い未終端文字列で先読みの文字アクセス数が二次的に増加しない', () => {
+  // Count real string operations, not wall-clock time (which depends on CI load).
+  function accesses(repetitions: number): number {
+    const source = '01200' + '6010200'.repeat(repetitions);
+    const startsWith = String.prototype.startsWith;
+    const charAt = String.prototype.charAt;
+    let count = 0;
+    try {
+      String.prototype.startsWith = function (search, position) {
+        if (String(this) === source) count++;
+        return startsWith.call(this, search, position);
+      };
+      String.prototype.charAt = function (position) {
+        if (String(this) === source) count++;
+        return charAt.call(this, position);
+      };
+      const syntax = scan(source);
+      assert.equal(syntax.source, source);
+      assert(syntax.commands.length > 0);
+      return count;
+    } finally {
+      String.prototype.startsWith = startsWith;
+      String.prototype.charAt = charAt;
+    }
+  }
+  const small = accesses(128);
+  const large = accesses(1024);
+  assert(small > 0);
+  assert(large <= small * 12, `8倍の入力で文字アクセスが ${(large / small).toFixed(1)} 倍: ${small} → ${large}`);
+});
+
 test('全256バイト値と長さ1〜9の有効な文字コード表現を補完で維持する', async () => {
   const originals: string[] = [];
   for (let value = 0; value < 256; value++) {
@@ -173,11 +283,51 @@ test('全256バイト値と長さ1〜9の有効な文字コード表現を補完
       if (field === '200') continue; // Reserved terminator, not a character.
       const original = '010200' + field + '200';
       originals.push(original);
-      assert.equal(completedSource(original.slice(0, 2) + original.slice(3), 2, '010'), original);
+      for (const length of [1, 2]) assert.equal(completedSource(original.slice(0, length) + original.slice(3), length, '010'), original);
     }
   }
   // Validate the entire generated corpus using the native tokenizer.
   assert.equal(await checkSource(cli, originals.join('\n'), new AbortController().signal), undefined);
+});
+
+test('全バイト表現と全後続命令で復元・変換・代替補完がCLIの構文検査を通る', async () => {
+  const expand = (snippet: string) => snippet.replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '');
+  const successors = ['', '000', ...instructions.map((instruction) => expand(instructionSnippet(instruction)))];
+  const results: string[] = [];
+  for (let value = 0; value < 256; value++) {
+    const digits = String(value);
+    for (let width = digits.length; width <= 9; width++) {
+      const field = String(width) + digits.padStart(width, '0');
+      if (field === '200') continue;
+      for (const suffix of successors) {
+        const original = '010200' + field + '200' + suffix;
+        for (const length of [1, 2]) {
+          const partial = original.slice(0, length) + original.slice(3);
+          // At the first digit PRINT and PRINT_STRING are both candidates.
+          for (const edit of completionEdits(scan(partial), 1)) {
+            const opcode = edit.instruction[0];
+            if (opcode !== '010' && opcode !== '020') continue;
+            const result = partial.slice(0, edit.start) + expand(edit.text) + partial.slice(edit.end);
+            if (opcode === '010' && !edit.alternative) assert.equal(result, original);
+            if (edit.unverified) {
+              // These choices intentionally retain a pre-existing malformed
+              // suffix rather than claiming to be syntax-valid.
+              assert(edit.alternative);
+              assert.equal(edit.end, length + 3);
+              assert.equal(result, expand(instructionSnippet(edit.instruction)) + partial.slice(length + 3));
+            } else {
+              results.push(result);
+            }
+          }
+        }
+      }
+    }
+  }
+  // A single invocation tests all edits independently of the tolerant scanner.
+  // All jump fixtures target byte 0, a real instruction boundary in this batch.
+  assert(results.length > 250_000);
+  const diagnosis = await checkSource(cli, results.join('\n'), new AbortController().signal);
+  assert.equal(diagnosis, undefined, diagnosis?.raw);
 });
 
 test('既存命令の直前の1桁・2桁の補完は既存命令を1文字も変更しない', async () => {
@@ -198,7 +348,7 @@ test('全命令の1桁・2桁入力と全後続命令の組み合わせで後続
   const expand = (snippet: string) => snippet.replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '');
   const successors = [...instructions.map((instruction) => expand(instructionSnippet(instruction))),
     '000', '900200 comment', '901200x901200', '01020040001200'];
-  for (const previous of ['', '020200', '901200x901200']) {
+  for (const previous of ['', '020200', '000', '901200x901200']) {
     for (const instruction of instructions) {
       for (const length of [1, 2]) {
         const opcode = instruction[0];

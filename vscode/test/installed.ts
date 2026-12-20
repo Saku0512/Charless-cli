@@ -207,6 +207,38 @@ export async function run(): Promise<void> {
     assert(await editor.insertSnippet(item.insertText, item.range));
     assert.equal(document.getText(), expected);
   }
+  // Restore a one-digit prefix, and ensure alternatives cannot break a successor.
+  for (const [text, column, opcode, result] of [
+    ['0200297298200', 1, '010', '010200297298200'],
+    ['0200200', 1, '010', '010200200'],
+    ['0120010200020200', 1, '020', '020200020200'],
+    ['0002000200', 4, '210', '000210200000200'],
+  ] as const) {
+    const list = await complete(text, column);
+    const item = list.items.find((candidate) => candidate.sortText === opcode + '0');
+    assert(item?.range instanceof vscode.Range && item.insertText);
+    const insertion = item.insertText;
+    const range = item.range;
+    if (insertion instanceof vscode.SnippetString) {
+      assert(await editor.insertSnippet(insertion, range));
+    } else {
+      assert(await editor.edit((edit) => edit.replace(range, insertion)));
+    }
+    assert.equal(document.getText(), result);
+    if (text === '0120010200020200') {
+      assert(!list.items.some((candidate) => candidate.sortText === '0101'));
+    }
+  }
+  const uncertain = await complete('012005002009901200999200', 1);
+  const conversion = uncertain.items.find((item) => item.sortText === '0200');
+  assert(conversion && typeof conversion.label !== 'string');
+  assert(conversion.label.detail?.includes('既存引数を置換'));
+  const preservation = uncertain.items.find((item) => item.sortText === '0201');
+  assert(preservation && typeof preservation.label !== 'string');
+  assert(preservation.label.detail?.includes('未完の構文あり'));
+  assert(preservation.range instanceof vscode.Range && preservation.insertText instanceof vscode.SnippetString);
+  assert(await editor.insertSnippet(preservation.insertText, preservation.range));
+  assert.equal(document.getText(), '0202005002009901200999200');
   for (const [text, column] of [['200', 1], ['990', 2], ['500200990200', 9]] as const) {
     assert.deepEqual((await complete(text, column)).items, []);
   }

@@ -50,9 +50,14 @@ export function activate(context: vscode.ExtensionContext): void {
       provideCompletionItems(document, position) {
         const syntax = scanned(document);
         const caret = document.offsetAt(position);
-        const items = completionEdits(syntax, caret).map(({ instruction, start, end, text, snippet, alternative }) => {
+        const items = completionEdits(syntax, caret).map(({
+          instruction, start, end, text, snippet, alternative, unverified, replacesInferredString,
+        }) => {
           const [opcode, name, description] = instruction;
-          const detail = alternative ? ' ' + name + '（後続命令を保持して引数を挿入）' : ' ' + name;
+          const qualification = unverified ? '（後続入力を保持・未完の構文あり）'
+            : alternative ? '（後続命令を保持して引数を挿入）'
+            : replacesInferredString ? '（既存引数を置換）' : '';
+          const detail = ' ' + name + qualification;
           const item = new vscode.CompletionItem({ label: opcode, detail, description },
             vscode.CompletionItemKind.Keyword);
           item.detail = description;

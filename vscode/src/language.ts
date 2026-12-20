@@ -23,6 +23,9 @@ interface Command extends TextOffsets {
   readonly opcodeEnd: number;
   readonly complete: boolean;
   readonly tail: CommandTail | undefined;
+  // Complete inferred string, even when highlighting chose a different boundary.
+  readonly inferredStringEnd: number | undefined;
+  readonly unverifiedSuccessorStart: number | undefined;
 }
 
 interface CommandTail {
@@ -34,6 +37,7 @@ export interface SourceScan {
   readonly source: string;
   readonly tokens: readonly Token[];
   readonly commands: readonly Command[];
+  readonly lookahead: Lookahead;
 }
 
 type CompletionRange = TextOffsets & (
@@ -88,88 +92,201 @@ function commentAt(source: string, offset: number): '900200' | '901200' | undefi
   return undefined;
 }
 
-// Parse length-prefixed fields exactly as the CLI does: reserved markers
-// inside a field are digits, not command boundaries.
-function stringEnd(source: string, start: number): { end: number; complete: boolean } {
-  let cursor = start;
-  while (!source.startsWith('200', cursor)) {
-    const width = source.charAt(cursor);
-    if (!digit(width) || width === '0') return { end: cursor, complete: false };
-    const end = cursor + 1 + Number(width);
-    cursor++;
-    while (cursor < end && digit(source.charAt(cursor))) cursor++;
-    if (cursor < end) return { end: cursor, complete: false };
-  }
-  return { end: cursor + 3, complete: true };
+// Each strict command has at most one successor (the CLI's HALT separator
+// is greedy). Compute field ends and the first invalid command/EOF backwards,
+// once per source version. Every edge advances, including comments/whitespace.
+// This avoids rescanning overlapping length-prefixed strings and numbers.
+interface SyntaxIndex {
+  readonly stringEnds: Uint32Array;
+  readonly stringComplete: Uint8Array;
+  readonly successorEnds: Uint32Array;
+  readonly terminals: Uint32Array;
 }
 
-// Recognize complete successor syntax, rather than an opcode-shaped substring.
-// Operand values and jump targets are still validated only by the CLI.
-function successorEnd(source: string, start: number): number | undefined {
-  const comment = commentAt(source, start);
-  if (comment) {
-    const multi = comment === '901200';
-    const end = source.indexOf(multi ? comment : '\n', start + 6);
-    // Preserve comments even while the closing delimiter is being typed.
-    return end === -1 ? source.length : end + (multi ? 6 : 0);
-  }
-  const instruction = byOpcode.get(source.slice(start, start + 3));
-  if (!instruction) return undefined;
-  for (let i = start; i < start + 3; i++) {
-    if (commentAt(source, i) || source.startsWith('200', i) || source.startsWith('990', i)) return undefined;
-  }
-  let cursor = start + 3;
-  const separator = source.startsWith('200', cursor);
-  if (separator) cursor += 3;
-  if (instruction[0] === '000') return cursor;
-  if (!separator) return undefined;
-  if (instruction[3] === 'string') {
-    const result = stringEnd(source, cursor);
-    return result.complete ? result.end : undefined;
-  }
-  if (instruction[3] === 'number') {
-    if (!source.startsWith('990', cursor)) return undefined;
-    cursor += 3;
-    const valueStart = cursor;
-    while (digit(source.charAt(cursor)) && !source.startsWith('200', cursor)) cursor++;
-    if (cursor === valueStart || !source.startsWith('200', cursor)) return undefined;
-    cursor += 3;
-  }
-  return cursor;
-}
+class Lookahead {
+  private cached: SyntaxIndex | undefined;
+  private byTerminal: Map<number, number[]> | undefined;
+  private maxima: Uint32Array | undefined;
 
-// A split is defensible only if complete successor commands cover the
-// potentially consumed literal. Cache suffix results to avoid rechecking
-// the same command chain for each candidate.
-function alternativeBoundary(source: string, start: number, limit: number): number | undefined {
-  const reachable = new Map<number, boolean>();
-  function reachesLimit(from: number): boolean {
-    const path: number[] = [];
-    let cursor = from;
-    while (cursor < limit && !reachable.has(cursor)) {
-      path.push(cursor);
-      const end = successorEnd(source, cursor);
-      if (end === undefined) {
-        reachable.set(cursor, false);
-        break;
+  constructor(private readonly source: string) {}
+
+  private index(): SyntaxIndex {
+    if (this.cached) return this.cached;
+    const source = this.source;
+    const n = source.length;
+    const stringEnds = new Uint32Array(n + 1);
+    const stringComplete = new Uint8Array(n + 1);
+    const numberStops = new Uint32Array(n + 1);
+    const successorEnds = new Uint32Array(n + 1);
+    const terminals = new Uint32Array(n + 1);
+    stringEnds[n] = numberStops[n] = terminals[n] = n;
+    let nextNonDigit = n;
+    let nextLine = n;
+    let nextMulti = n;
+
+    for (let i = n - 1; i >= 0; i--) {
+      const char = source.charAt(i);
+      const isDigit = digit(char);
+      const separator = source.startsWith('200', i);
+      numberStops[i] = separator || !isDigit ? i : numberStops[i + 1]!;
+
+      // A marker inside a length-prefixed field is just part of its digits.
+      if (separator) {
+        stringEnds[i] = i + 3;
+        stringComplete[i] = 1;
+      } else if (!isDigit || char === '0') {
+        stringEnds[i] = i;
+      } else {
+        const next = i + 1 + Number(char);
+        if (next > nextNonDigit) {
+          stringEnds[i] = nextNonDigit;
+        } else {
+          stringEnds[i] = stringEnds[next]!;
+          stringComplete[i] = stringComplete[next]!;
+        }
       }
-      cursor = end;
-      while (cursor < limit && /[ \t\r\n\v\f]/.test(source.charAt(cursor))) cursor++;
+      if (!isDigit) nextNonDigit = i;
+
+      const comment = commentAt(source, i);
+      let end = 0;
+      let unclosed = false;
+      if (comment) {
+        // Preserve a comment being edited even before its closing delimiter.
+        unclosed = comment === '901200' && nextMulti === n;
+        end = comment === '900200' ? nextLine : unclosed ? n : nextMulti + 6;
+        if (comment === '901200') nextMulti = i;
+      } else {
+        const instruction = byOpcode.get(source.slice(i, i + 3));
+        // The CLI rejects reserved markers at *any* digit of the opcode.
+        if (instruction && ![i, i + 1, i + 2].some((p) =>
+          commentAt(source, p) || source.startsWith('200', p) || source.startsWith('990', p))) {
+          let cursor = i + 3;
+          const hasSeparator = source.startsWith('200', cursor);
+          if (hasSeparator) cursor += 3;
+          if (instruction[0] === '000') {
+            end = cursor;
+          } else if (hasSeparator) {
+            if (instruction[3] === 'string') {
+              if (stringComplete[cursor]) end = stringEnds[cursor]!;
+            } else if (instruction[3] === 'number') {
+              if (source.startsWith('990', cursor)) {
+                const start = cursor + 3;
+                const stop = numberStops[start]!;
+                if (stop > start && source.startsWith('200', stop)) end = stop + 3;
+              }
+            } else {
+              end = cursor;
+            }
+          }
+        }
+      }
+      if (char === '\n') nextLine = i;
+      successorEnds[i] = end;
+      // The unclosed comment is preserved as a token, but does not prove a
+      // syntactically complete alternative suffix.
+      terminals[i] = end && !unclosed ? terminals[end]! : /[ \t\r\n\v\f]/.test(char) ? terminals[i + 1]! : i;
     }
-    const result = cursor >= limit || reachable.get(cursor) === true;
-    for (const offset of path) reachable.set(offset, result);
-    return result;
+    return this.cached = { stringEnds, stringComplete, successorEnds, terminals };
   }
-  for (let cursor = start; cursor < limit; cursor++) {
-    if (reachesLimit(cursor)) return cursor;
+
+  stringEnd(start: number): { end: number; complete: boolean } {
+    const { stringEnds, stringComplete } = this.index();
+    return { end: stringEnds[start]!, complete: Boolean(stringComplete[start]) };
   }
-  return undefined;
+
+  successorEnd(start: number): number | undefined {
+    if (start + 3 > this.source.length) return undefined;
+    return this.index().successorEnds[start] || undefined;
+  }
+
+  terminal(start: number): number {
+    return this.index().terminals[start]!;
+  }
+
+  // For complete literals, two interpretations can coexist only if their
+  // strict command chains rejoin (possibly at EOF or a common syntax error).
+  // Since the chains are deterministic and forward-only, equal terminals
+  // prove a shared boundary. Accept an independently complete suffix too.
+  private firstWithTerminal(start: number, limit: number, terminal: number): number | undefined {
+    if (!this.byTerminal) {
+      const { successorEnds, terminals } = this.index();
+      this.byTerminal = new Map();
+      for (let i = 0; i < this.source.length; i++) {
+        if (!successorEnds[i]) continue;
+        const target = terminals[i]!;
+        const positions = this.byTerminal.get(target);
+        if (positions) positions.push(i);
+        else this.byTerminal.set(target, [i]);
+      }
+    }
+    const positions = this.byTerminal.get(terminal);
+    if (!positions) return undefined;
+    let lo = 0, hi = positions.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (positions[mid]! < start) lo = mid + 1;
+      else hi = mid;
+    }
+    const first = positions[lo];
+    return first !== undefined && first < limit ? first : undefined;
+  }
+
+  // Incomplete literals have no established end boundary. Find the earliest
+  // complete command chain covering the failed lookahead. A range-maximum
+  // tree avoids repeatedly walking long overlapping candidate ranges.
+  private firstReaching(start: number, limit: number): number | undefined {
+    const n = this.source.length;
+    if (start >= n) return undefined;
+    if (!this.maxima) {
+      const { successorEnds, terminals } = this.index();
+      let leaves = 1;
+      while (leaves < n) leaves *= 2;
+      const tree = new Uint32Array(2 * leaves);
+      for (let i = 0; i < n; i++) if (successorEnds[i]) tree[leaves + i] = terminals[i]!;
+      for (let i = leaves - 1; i > 0; i--) tree[i] = Math.max(tree[2 * i]!, tree[2 * i + 1]!);
+      this.maxima = tree;
+    }
+    const tree = this.maxima;
+    function find(node: number, left: number, right: number): number | undefined {
+      if (right <= start || left >= limit || tree[node]! < limit) return undefined;
+      if (right - left === 1) return left;
+      const mid = (left + right) / 2;
+      return find(node * 2, left, mid) ?? find(node * 2 + 1, mid, right);
+    }
+    return find(1, 0, tree.length / 2);
+  }
+
+  // A valid inferred literal may hide an intact command followed by a
+  // separate error. Only an exact operand-start successor is defensible
+  // here, and it must not cross the known literal end. Present the raw
+  // preservation choice separately, rather than treating it as valid.
+  unverifiedSuccessor(start: number, literal: { end: number; complete: boolean }): boolean {
+    if (!literal.complete || this.terminal(literal.end) !== this.source.length) return false;
+    const end = this.successorEnd(start);
+    return end !== undefined && end <= literal.end && this.terminal(start) !== this.source.length;
+  }
+
+  alternativeBoundary(start: number, literal: { end: number; complete: boolean }): number | undefined {
+    const limit = Math.max(start + 1, literal.end);
+    const terminal = literal.complete ? this.terminal(literal.end) : undefined;
+    // If the inferred literal or its continuation is already malformed,
+    // an intact command immediately after the separator is stronger than
+    // a speculative boundary inside its operand. An unrelated later error
+    // must not make us delete part of that command.
+    if (terminal !== this.source.length && this.successorEnd(start) !== undefined) return start;
+    if (terminal === undefined) return this.firstReaching(start, limit);
+    const same = this.firstWithTerminal(start, limit, terminal);
+    const finished = this.firstWithTerminal(start, limit, this.source.length);
+    if (same === undefined) return finished;
+    return finished === undefined ? same : Math.min(same, finished);
+  }
 }
 
 // Highlight complete and partially typed instructions. The CLI owns validation.
 export function scan(source: string): SourceScan {
   const tokens: Token[] = [];
   const commands: Command[] = [];
+  const lookahead = new Lookahead(source);
   let cursor = 0;
   function mark(start: number, type: NonCommentTokenType): void {
     if (cursor > start) tokens.push({ start, end: cursor, type });
@@ -207,14 +324,17 @@ export function scan(source: string): SourceScan {
     const hasSeparator = take('200');
     const partialOpcode = opcode.length < 3;
     let operand = instruction?.[3];
-    // An explicit numeric prefix or the unique PRINT_STRING prefix identifies
-    // the operand while the opcode is still being edited.
+    // Infer only operand kinds compatible with the typed opcode prefix.
+    // A leading 990 can be data in a length-prefixed string, too.
     if (partialOpcode) {
-      if (source.startsWith('990', cursor)) operand = 'number';
-      else if (opcode === '01' && hasSeparator) operand = 'string';
+      if (source.startsWith('990', cursor) && instructions.some(([code, , , kind]) =>
+        code.startsWith(opcode) && kind === 'number')) operand = 'number';
+      else if ('010'.startsWith(opcode) && hasSeparator) operand = 'string';
     }
     let complete = hasSeparator || instruction?.[0] === '000';
     let tail: CommandTail | undefined;
+    let inferredStringEnd: number | undefined;
+    let unverifiedSuccessorStart: number | undefined;
     if (operand === 'number') {
       complete = false;
       if (take('990')) {
@@ -227,13 +347,15 @@ export function scan(source: string): SourceScan {
       }
     } else if (hasSeparator && operand === 'string') {
       const operandStart = cursor;
-      const literal = stringEnd(source, operandStart);
+      const literal = lookahead.stringEnd(operandStart);
+      if (partialOpcode && literal.complete) inferredStringEnd = literal.end;
       // In ambiguous partial input, prefer highlighting the complete
       // successor. Completion can independently restore the intact literal.
-      // Include one candidate even if the literal stopped at an invalid width.
-      const boundary = partialOpcode
-        ? alternativeBoundary(source, operandStart, Math.max(operandStart + 1, literal.end))
-        : undefined;
+      if (partialOpcode && lookahead.unverifiedSuccessor(operandStart, literal)) {
+        unverifiedSuccessorStart = operandStart;
+      }
+      const boundary = partialOpcode && unverifiedSuccessorStart === undefined
+        ? lookahead.alternativeBoundary(operandStart, literal) : undefined;
       if (boundary !== undefined) {
         cursor = boundary;
       } else if (!partialOpcode || literal.complete) {
@@ -245,31 +367,28 @@ export function scan(source: string): SourceScan {
     } else if (hasSeparator) {
       tail = { operand, needsSeparator: false };
     }
-    commands.push({ start, end: cursor, opcodeEnd, complete, tail });
+    commands.push({ start, end: cursor, opcodeEnd, complete, tail, inferredStringEnd, unverifiedSuccessorStart });
   }
-  return { source, tokens, commands };
+  return { source, tokens, commands, lookahead };
 }
 
 // A prefix typed immediately before an intact instruction can be greedily
 // scanned as part of that instruction (or even as a reserved marker).
 // Only consider prefixes at lexical starts, never inside real operands.
-function insertedPrefix({ source, tokens, commands }: SourceScan, offset: number): TextOffsets | undefined {
-  const successor = successorEnd(source, offset);
+function insertedPrefix({ source, tokens, commands, lookahead }: SourceScan, offset: number): TextOffsets | undefined {
+  const successor = lookahead.successorEnd(offset);
   if (successor === undefined) return undefined;
   for (const width of [2, 1]) {
     const start = offset - width;
     if (start < 0 || (start > 0 && !/[0-9 \t\r\n\v\f]/.test(source.charAt(start - 1))) ||
         !instructions.some(([opcode]) => opcode.startsWith(source.slice(start, offset)))) continue;
-    // Prefer ordinary opcode editing when the existing complete commands
-    // already account for the digits that look like an overlapping successor.
-    let existing = start;
-    while (existing < successor) {
-      const end = successorEnd(source, existing);
-      if (end === undefined) break;
-      existing = end;
-    }
-    if (existing >= successor) continue;
-    if (commands.some((command) => command.start === start) ||
+    // A bare HALT can precede a new prefix which looks like its optional
+    // separator. Consider this boundary only if the greedy original parse
+    // cannot already account for the overlapping successor.
+    const halt = commands.find((command) => command.opcodeEnd === start &&
+      command.end === start + 3 && source.slice(command.start, start) === '000');
+    if (lookahead.terminal(halt?.start ?? start) >= successor) continue;
+    if (halt || commands.some((command) => command.start === start) ||
         (tokens.some((token) => token.start === start && (token.type === 'operator' || token.type === 'macro')) &&
           !commands.some((command) => command.start < start && start < command.end))) {
       return { start, end: offset };
@@ -303,6 +422,8 @@ export interface CompletionEdit extends TextOffsets {
   readonly text: string;
   readonly snippet: boolean;
   readonly alternative?: boolean;
+  readonly unverified?: boolean;
+  readonly replacesInferredString?: boolean;
 }
 
 export function completionEdits(syntax: SourceScan, offset: number): CompletionEdit[] {
@@ -311,24 +432,25 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
   const { start, end, tail, opcodeEnd } = range;
   const prefix = syntax.source.slice(start, offset);
   const edits: CompletionEdit[] = [];
+  const command = syntax.commands.find((candidate) => candidate.start === start &&
+    candidate.opcodeEnd >= offset && end >= candidate.opcodeEnd + 3);
   for (const instruction of instructions) {
     const [opcode, , , operand] = instruction;
     if (!opcode.startsWith(prefix)) continue;
     const snippet = { instruction, start, end, text: instructionSnippet(instruction), snippet: true };
-    // Restoring 010 must never change a complete length-prefixed literal.
-    // If that literal also parses as a successor, expose both interpretations.
-    if (opcode === '010' && end >= start + 5 && syntax.source.startsWith('01200', start)) {
-      const literal = stringEnd(syntax.source, start + 5);
-      if (literal.complete) {
-        edits.push({ instruction, start, end: start + 2, text: opcode, snippet: false });
-        if (end < literal.end) edits.push({ ...snippet, alternative: true });
-        continue;
-      }
-    }
-    if (tail && tail.operand === operand) {
+    const unverified = command?.unverifiedSuccessorStart;
+    // Use the inferred argument of this exact command, rather than matching
+    // a particular textual prefix. Both 0 and 01 can restore PRINT_STRING.
+    if (opcode === '010' && command?.inferredStringEnd !== undefined) {
+      edits.push({ instruction, start, end: command.opcodeEnd, text: opcode, snippet: false });
+      if (end < command.inferredStringEnd) edits.push({ ...snippet, alternative: true });
+    } else if (tail && tail.operand === operand) {
       edits.push({ instruction, start, end: opcodeEnd, text: tail.needsSeparator ? opcode + '200' : opcode, snippet: false });
     } else {
-      edits.push(snippet);
+      edits.push(unverified === undefined ? snippet : { ...snippet, replacesInferredString: true });
+    }
+    if (unverified !== undefined) {
+      edits.push({ ...snippet, end: unverified, alternative: true, unverified: true });
     }
   }
   return edits;
