@@ -257,6 +257,40 @@ export async function run(): Promise<void> {
   const restoredRange = restoreSeparator.range, restoredText = restoreSeparator.insertText;
   assert(await editor.edit((edit) => edit.replace(restoredRange, restoredText)));
   assert.equal(document.getText(), '010200210200');
+  // A recovered complete opcode is not proof that the prior digits were
+  // part of the opcode rather than a NUL character in the literal.
+  const nulCollision = await complete('010297200', 1);
+  const nulItems = nulCollision.items.filter((item) => completionLabel(item) === '010');
+  assert.equal(nulItems.length, 2);
+  const nulPreservation = nulItems.find((item) => item.sortText === '0101');
+  assert(nulPreservation && typeof nulPreservation.label !== 'string');
+  assert(nulPreservation.label.detail?.includes('既存引数を保持'));
+  assert(nulPreservation.range instanceof vscode.Range && typeof nulPreservation.insertText === 'string');
+  const nulRange = nulPreservation.range, nulText = nulPreservation.insertText;
+  assert.equal(nulRange.end.character, 1);
+  assert(await editor.edit((edit) => edit.replace(nulRange, nulText)));
+  assert.equal(document.getText(), '01020010297200');
+
+  const threeInterpretations = (await complete('010210200', 1)).items.filter((item) => completionLabel(item) === '010');
+  assert.deepEqual(threeInterpretations.map((item) => item.sortText), ['0100', '0101', '0102']);
+  assert(threeInterpretations.some((item) => typeof item.label !== 'string' && item.label.detail?.includes('既存引数を保持')));
+
+  for (const [text, column, opcode, result] of [
+    ['0297298200020200', 1, '020', '020200020200'],
+    ['01297298200020200', 1, '040', '040200020200'],
+    ['010200900200 comment', 1, '010', '01020010200900200 comment'],
+    ['09002000000200020200', 1, '020', '020200020200'],
+  ] as const) {
+    const primary = (await complete(text, column)).items.find((item) => item.sortText === opcode + '0');
+    assert(primary?.range instanceof vscode.Range && primary.insertText);
+    const range = primary.range, insertion = primary.insertText;
+    if (insertion instanceof vscode.SnippetString) assert(await editor.insertSnippet(insertion, range));
+    else assert(await editor.edit((edit) => edit.replace(range, insertion)));
+    assert.equal(document.getText(), result);
+  }
+  const unverifiedInsertion = (await complete('0802200404200020200', 1)).items.find((item) => item.sortText === '0101');
+  assert(unverifiedInsertion && typeof unverifiedInsertion.label !== 'string');
+  assert(unverifiedInsertion.label.detail?.includes('構文未検証'));
   const uncertain = await complete('012005002009901200999200', 1);
   const conversion = uncertain.items.find((item) => item.sortText === '0200');
   assert(conversion && typeof conversion.label !== 'string');

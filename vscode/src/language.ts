@@ -21,6 +21,7 @@ type Token = TextOffsets & (
 
 interface Command extends TextOffsets {
   readonly opcodeEnd: number;
+  readonly hasSeparator: boolean;
   readonly complete: boolean;
   readonly tail: CommandTail | undefined;
   // Complete inferred string, even when highlighting chose a different boundary.
@@ -404,6 +405,15 @@ class Lookahead {
     return cursor === literal.end;
   }
 
+  // A known literal continuation is evidence independent of the alternative
+  // lexical chain, including a real next command followed by a later error.
+  hasEstablishedContinuation(end: number): boolean {
+    if (this.terminal(end) === this.source.length) return true;
+    let next = end;
+    while (whitespace(this.source.charAt(next))) next++;
+    return this.successorEnd(next) !== undefined;
+  }
+
   alternativeBoundary(start: number, literal: { end: number; complete: boolean }): number | undefined {
     const limit = Math.max(start + 1, literal.end);
     // Incomplete fields have no confirmed end: preserve an intact direct
@@ -412,12 +422,9 @@ class Lookahead {
       if (this.successorEnd(start) !== undefined) return start;
       return this.firstReaching(start, limit);
     }
-    const terminal = this.terminal(literal.end);
-    let next = literal.end;
-    while (whitespace(this.source.charAt(next))) next++;
     // A complete established continuation must remain byte-for-byte intact.
     // A speculative chain must reach the literal end itself, not merely EOF.
-    if (terminal === this.source.length || this.successorEnd(next) !== undefined) {
+    if (this.hasEstablishedContinuation(literal.end)) {
       return this.exactBoundary(start, literal.end);
     }
     // The inferred literal ends inside another command or malformed input.
@@ -481,6 +488,13 @@ export function scan(source: string): SourceScan {
     let tail: CommandTail | undefined;
     let inferredStringEnd: number | undefined;
     let unverifiedSuccessorStart: number | undefined;
+    // A complete opcode with a real separator consumes its operand once.
+    // Without that separator, a failed speculative read may leave the cursor
+    // at the same place and overlap many later reads. Share the lazy index
+    // for *all* speculative reads, not just one- or two-digit opcodes.
+    const stringLiteral = operand === 'string'
+      ? hasSeparator && !partialOpcode ? readStringEnd(source, cursor) : lookahead.stringEnd(cursor)
+      : undefined;
     if (operand === 'number') {
       complete = false;
       if (take('990')) {
@@ -491,10 +505,11 @@ export function scan(source: string): SourceScan {
         complete = take('200') && hasValue;
         if (complete) tail = { operand, needsSeparator: !hasSeparator };
       }
-    } else if (operand === 'string' && (hasSeparator || (!partialOpcode && readStringEnd(source, cursor).complete))) {
+    } else if (stringLiteral && (hasSeparator || stringLiteral.complete)) {
       const operandStart = cursor;
-      const literal = partialOpcode ? lookahead.stringEnd(operandStart) : readStringEnd(source, operandStart);
-      const ambiguous = partialOpcode || (!hasSeparator && localSuccessorEnd(source, operandStart) !== undefined);
+      const literal = stringLiteral;
+      const ambiguous = partialOpcode || (!hasSeparator &&
+        lookahead.successorEnd(operandStart) !== undefined && lookahead.terminal(operandStart) > operandStart);
       if (ambiguous && literal.complete) inferredStringEnd = literal.end;
       // In ambiguous partial input, prefer highlighting the complete
       // successor. Completion can independently restore the intact literal.
@@ -510,11 +525,11 @@ export function scan(source: string): SourceScan {
       }
       mark(operandStart, 'string');
       complete = take('200');
-      if (complete) tail = { operand, needsSeparator: !hasSeparator };
+      if (complete) tail = { operand: 'string', needsSeparator: !hasSeparator };
     } else if (hasSeparator) {
       tail = { operand, needsSeparator: false };
     }
-    commands.push({ start, end: cursor, opcodeEnd, complete, tail, inferredStringEnd, unverifiedSuccessorStart });
+    commands.push({ start, end: cursor, opcodeEnd, hasSeparator, complete, tail, inferredStringEnd, unverifiedSuccessorStart });
   }
   return { source, tokens, commands, lookahead };
 }
@@ -581,6 +596,87 @@ export interface CompletionEdit extends TextOffsets {
   readonly restoresMissingSeparator?: boolean;
 }
 
+interface StringRecovery {
+  // End of the intended opcode prefix, which can differ from the greedy scan.
+  readonly operandStart: number;
+  readonly literalEnd: number;
+  readonly replacementEnd: number;
+  readonly alternative: boolean;
+  readonly unverifiedSuccessorStart?: number;
+}
+
+// A missing separator is a separate interpretation, not a property of the
+// greedy command range. Keep the recovered literal and conversion boundaries
+// together so every candidate uses the same evidence.
+function missingStringRecoveries(syntax: SourceScan, range: CompletionRange,
+    command: Command | undefined, offset: number): StringRecovery[] {
+  const { source, lookahead } = syntax;
+  const { start, tail } = range;
+  const prefix = source.slice(start, offset);
+  if (!prefix || prefix.length >= 3 || !'010'.startsWith(prefix)) return [];
+  const scannedOpcode = command && source.slice(start, command.opcodeEnd);
+  // Only a real separator plus a complete recognized command (or bare
+  // HALT) establishes an opcode boundary. 0 + the literal 10200 can even
+  // resemble 010200 with a separator but no argument. Respect an actual
+  // separator after a still-partial opcode, which is already inferred by scan.
+  if (command && scannedOpcode && (scannedOpcode === '000' ||
+      (command.hasSeparator && ((command.complete && byOpcode.has(scannedOpcode)) ||
+        (scannedOpcode.length < 3 && '010'.startsWith(scannedOpcode)))))) return [];
+
+  const inserted = insertedPrefix(syntax, offset) !== undefined;
+  const establishedEnd = command?.inferredStringEnd ??
+    (tail?.operand === 'string' && tail.needsSeparator ? command?.end : undefined);
+  const starts = [offset];
+  // If the caret is within a partially typed 01, its second digit can still
+  // be part of the intended opcode. Never extend an actual insertion range.
+  if (!inserted && offset === start + 1 && source.startsWith('01', start) &&
+      establishedEnd === undefined) starts.push(start + 2);
+
+  const recoveries: StringRecovery[] = [];
+  for (const operandStart of starts) {
+    if (source.startsWith('200', operandStart)) continue;
+    const literal = lookahead.stringEnd(operandStart);
+    if (!literal.complete) continue;
+    // If a real separator belongs to an unfinished 010, do not reinterpret
+    // it as the end of a NUL literal unless a continuation is independently
+    // established. Otherwise leave normal unfinished-operand repair intact.
+    if (command?.hasSeparator && scannedOpcode === '010' && !command.complete &&
+        !lookahead.hasEstablishedContinuation(literal.end)) continue;
+    // When another complete interpretation is already established, both
+    // must meet at its exact continuation, not just a common EOF.
+    const knownEnd = establishedEnd ?? recoveries[0]?.literalEnd;
+    if (knownEnd !== undefined && literal.end !== knownEnd) continue;
+    const unverified = lookahead.unverifiedSuccessor(operandStart, literal);
+    let preserveInsertion = inserted;
+    if (inserted) {
+      // A valid exact successor remains the default. A raw chain that fails
+      // or crosses the literal end cannot override a confirmed continuation.
+      // Preserve a non-crossing but unverified raw chain only as an explicit
+      // choice; never silently hide the established next instruction.
+      let cursor = offset;
+      while (cursor < literal.end) {
+        const next = whitespace(source.charAt(cursor)) ? cursor + 1 : localSuccessorEnd(source, cursor);
+        if (next === undefined) break;
+        cursor = next;
+      }
+      if (cursor !== literal.end || unverified) {
+        if (!lookahead.hasEstablishedContinuation(literal.end)) continue;
+        preserveInsertion = false;
+      }
+    }
+    // If the very successor that justified a real insertion was disproved,
+    // do not replace it with a different speculative command inside the data.
+    const boundary = unverified || (inserted && !preserveInsertion) ? undefined :
+      lookahead.alternativeBoundary(operandStart, literal);
+    recoveries.push({
+      operandStart, literalEnd: literal.end, replacementEnd: boundary ?? literal.end,
+      alternative: preserveInsertion || establishedEnd !== undefined || recoveries.length > 0,
+      ...(unverified ? { unverifiedSuccessorStart: operandStart } : {}),
+    });
+  }
+  return recoveries;
+}
+
 export function completionEdits(syntax: SourceScan, offset: number): CompletionEdit[] {
   const range = completionRange(syntax, offset);
   if (!range) return [];
@@ -589,29 +685,14 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
   const edits: CompletionEdit[] = [];
   const command = syntax.commands.find((candidate) => candidate.start === start &&
     candidate.opcodeEnd >= offset && end >= candidate.opcodeEnd);
-  // A partial 010 with no separator can be greedily scanned as another
-  // opcode. Recover its argument at the caret only when the scanned command
-  // has no established complete syntax. A real insertion before a successor
-  // remains the default; an exact alternate interpretation is explicit.
-  let missingStringSeparator = false;
-  let missingStringAlternative = false;
-  if (prefix && prefix.length < 3 && '010'.startsWith(prefix) &&
-      !(command?.complete && byOpcode.has(syntax.source.slice(start, command.opcodeEnd))) &&
-      !syntax.source.startsWith('200', offset)) {
-    const literal = readStringEnd(syntax.source, offset);
-    if (literal.complete) {
-      const inserted = insertedPrefix(syntax, offset);
-      if (!inserted) missingStringSeparator = true;
-      else {
-        let cursor = offset;
-        while (cursor < literal.end) {
-          const next = whitespace(syntax.source.charAt(cursor)) ? cursor + 1 : localSuccessorEnd(syntax.source, cursor);
-          if (next === undefined) break;
-          cursor = next;
-        }
-        missingStringAlternative = cursor === literal.end;
-      }
-    }
+  const recoveries = missingStringRecoveries(syntax, range, command, offset);
+  const primaryRecovery = recoveries.find((recovery) => !recovery.alternative);
+  // Distinct interpretations can result in the very same conversion. Expose
+  // the edit once, with the default candidate taking priority.
+  function add(edit: CompletionEdit): void {
+    if (!edits.some((previous) => previous.instruction[0] === edit.instruction[0] &&
+        previous.start === edit.start && previous.end === edit.end && previous.text === edit.text &&
+        previous.snippet === edit.snippet)) edits.push(edit);
   }
   for (const instruction of instructions) {
     const [opcode, , , operand] = instruction;
@@ -620,23 +701,48 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
     const unverified = command?.unverifiedSuccessorStart;
     // Use the inferred argument of this exact command, rather than matching
     // a particular textual prefix. Both 0 and 01 can restore PRINT_STRING.
-    if (opcode === '010' && command?.inferredStringEnd !== undefined) {
+    if (primaryRecovery) {
+      if (opcode === '010') {
+        add({ instruction, start, end: primaryRecovery.operandStart, text: opcode + '200', snippet: false });
+        if (primaryRecovery.replacementEnd < primaryRecovery.literalEnd) {
+          add({ ...snippet, end: primaryRecovery.replacementEnd, alternative: true });
+        }
+        // A real separator may also precede an unfinished 010 operand.
+        // Keep the template choice, but never use the greedy malformed range
+        // to replace any bytes after the recovered literal.
+        if (command?.hasSeparator && !command.complete &&
+            syntax.source.slice(start, command.opcodeEnd) === '010') {
+          add({ ...snippet, end: primaryRecovery.literalEnd, alternative: true, replacesInferredString: true });
+        }
+      } else {
+        add({ ...snippet, end: primaryRecovery.replacementEnd,
+          ...(primaryRecovery.unverifiedSuccessorStart !== undefined ? { replacesInferredString: true } : {}) });
+      }
+      if (primaryRecovery.unverifiedSuccessorStart !== undefined) {
+        add({ ...snippet, end: primaryRecovery.unverifiedSuccessorStart, alternative: true, unverified: true });
+      }
+    } else if (opcode === '010' && command?.inferredStringEnd !== undefined) {
       const separator = syntax.source.startsWith('200', command.opcodeEnd) ? '' : '200';
-      edits.push({ instruction, start, end: command.opcodeEnd, text: opcode + separator, snippet: false });
-      if (end < command.inferredStringEnd) edits.push({ ...snippet, alternative: true });
-    } else if (opcode === '010' && missingStringSeparator && !(tail?.operand === 'string')) {
-      edits.push({ instruction, start, end: offset, text: opcode + '200', snippet: false });
+      add({ instruction, start, end: command.opcodeEnd, text: opcode + separator, snippet: false });
+      if (end < command.inferredStringEnd) add({ ...snippet, alternative: true });
     } else if (tail && tail.operand === operand) {
-      edits.push({ instruction, start, end: opcodeEnd, text: tail.needsSeparator ? opcode + '200' : opcode, snippet: false });
+      add({ instruction, start, end: opcodeEnd, text: tail.needsSeparator ? opcode + '200' : opcode, snippet: false });
     } else {
-      edits.push(unverified === undefined ? snippet : { ...snippet, replacesInferredString: true });
+      add(unverified === undefined ? snippet : { ...snippet, replacesInferredString: true });
     }
-    if (opcode === '010' && missingStringAlternative) {
-      edits.push({ instruction, start, end: offset, text: opcode + '200', snippet: false,
-        alternative: true, restoresMissingSeparator: true });
+    for (const recovery of recoveries) {
+      if (!recovery.alternative) continue;
+      if (opcode === '010') {
+        add({ instruction, start, end: recovery.operandStart, text: opcode + '200', snippet: false,
+          alternative: true, restoresMissingSeparator: true });
+      } else {
+        // A separately offered literal interpretation explicitly replaces
+        // the argument, while retaining the exact established continuation.
+        add({ ...snippet, end: recovery.literalEnd, alternative: true, replacesInferredString: true });
+      }
     }
     if (unverified !== undefined) {
-      edits.push({ ...snippet, end: unverified, alternative: true, unverified: true });
+      add({ ...snippet, end: unverified, alternative: true, unverified: true });
     }
   }
   return edits;

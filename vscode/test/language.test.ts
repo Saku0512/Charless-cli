@@ -294,6 +294,168 @@ test('区切り欠落時に文字コードが命令番号と重なる場合も�
   assert.deepEqual(completionEdits(scan('010297298200'), 5), []);
 });
 
+test('区切りを欠いた暫定010と1桁prefixの両方の文字列を復元できる', async () => {
+  for (const previous of ['', '020200', '901200x901200']) {
+    for (const suffix of ['', '020200', '5002009901200']) {
+      for (const body of ['297200', '297298200', '210200', '9900000000200']) {
+        // 10 is a length-one NUL character, not necessarily part of 010.
+        const source = previous + '010' + body + suffix;
+        const expected = previous + '01020010' + body + suffix;
+        const candidates = completionEdits(scan(source), previous.length + 1)
+          .filter((edit) => edit.instruction[0] === '010');
+        const recovered = candidates.find((edit) =>
+          source.slice(0, edit.start) + edit.text + source.slice(edit.end) === expected);
+        assert(recovered, source);
+        assert.equal(recovered.end, previous.length + 1);
+        assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined);
+        assert(candidates.some((edit) => source.slice(0, edit.start) + edit.text + source.slice(edit.end) ===
+          previous + '010200' + body + suffix), source);
+      }
+    }
+  }
+  // Both interpretations are valid, but have different actual data.
+  const source = '010297200';
+  const restored = completionEdits(scan(source), 1).find((edit) => edit.instruction[0] === '010' && edit.end === 1);
+  assert(restored);
+  const directory = await mkdtemp(join(tmpdir(), 'charless-nul-'));
+  try {
+    const path = join(directory, 'sample.63');
+    await writeFile(path, source.slice(0, restored.start) + restored.text + source.slice(restored.end));
+    assert.equal(execFileSync(cli, ['64', path], { encoding: 'utf8' }).trim(), '0000  PRINT_STRING "\\0a"');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('区切り欠落の文字列境界を別命令の補完でも共有する', async () => {
+  for (const previous of ['', '020200', '901200x901200']) {
+    for (const suffix of ['', '020200', '5002009901200', '900200 comment']) {
+      for (const prefix of ['0', '01', '010']) {
+        const source = previous + prefix + '297298200' + suffix;
+        for (const opcode of ['000', '020', '030', '040']) {
+          const result = completedSource(source, previous.length + 1, opcode);
+          assert.equal(result, previous + opcode + '200' + suffix, source);
+          assert.equal(await checkSource(cli, result, new AbortController().signal), undefined, result);
+        }
+      }
+    }
+  }
+});
+
+test('偶然できた010200が不完全な命令なら確定済みの区切りと誤認しない', async () => {
+  for (const suffix of ['', '100200', '900200 x\n020200', '101200']) {
+    const source = '010200' + suffix;
+    for (const [opcode, expected] of [
+      ['010', '01020010200' + suffix],
+      ['020', '020200' + suffix],
+    ] as const) {
+      assert.equal(completedSource(source, 1, opcode), expected, source);
+      assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined);
+    }
+  }
+  // A genuinely valid complete 010 still owns its explicit separator.
+  assert.equal(completedSource('010200210200', 1, '010'), '010200210200');
+  assert.equal(completedSource('010200210200', 1, '020'), '020200');
+});
+
+test('実在する区切りの後ろに未完の文字列がある場合はテンプレートで修復する', async () => {
+  for (const source of ['010200297', '01020029729', '010200297298', '010200990', '0102002']) {
+    for (const caret of [1, 2, 3]) {
+      const result = completedSource(source, caret, '010');
+      assert.equal(result, '010200297298200', source);
+      assert.equal(await checkSource(cli, result, new AbortController().signal), undefined);
+    }
+  }
+});
+
+test('区切り欠落の直接の後続候補が不正なら完全な文字列を優先する', async () => {
+  for (const prefix of ['0', '01']) {
+    const body = '802200404200';
+    const suffix = '020200';
+    const source = prefix + body + suffix;
+    assert.equal(completedSource(source, prefix.length, '010'), '010200' + body + suffix);
+    assert.equal(await checkSource(cli, '010200' + body + suffix, new AbortController().signal), undefined);
+    const edits = completionEdits(scan(source), prefix.length);
+    const raw = edits.find((edit) => edit.instruction[0] === '010' && edit.unverified);
+    assert(raw?.alternative);
+    assert.equal(raw.end, prefix.length);
+    if (prefix === '0') assert.equal(completedSource(source, 1, '020'), '020200' + suffix);
+  }
+});
+
+test('区切り欠落でも直接のコメント候補に確定した後続命令を隠させない', async () => {
+  const body = '9002000000200';
+  const suffix = '020200';
+  for (const prefix of ['0', '01']) {
+    const source = prefix + body + suffix;
+    assert.equal(completedSource(source, prefix.length, '010'), '010200' + body + suffix);
+    assert.equal(await checkSource(cli, '010200' + body + suffix, new AbortController().signal), undefined);
+    if (prefix === '0') assert.equal(completedSource(source, 1, '020'), '020200' + suffix);
+    assert(!completionEdits(scan(source), prefix.length).some((edit) => edit.alternative), source);
+  }
+});
+
+test('区切りなし未完了文字列を繰り返しても文字アクセスが二次的に増えない', () => {
+  function accesses(repetitions: number): number {
+    const source = '0103'.repeat(repetitions);
+    const original = String.prototype.charAt;
+    const startsWith = String.prototype.startsWith;
+    let count = 0;
+    try {
+      String.prototype.charAt = function (position) {
+        if (String(this) === source) count++;
+        return original.call(this, position);
+      };
+      String.prototype.startsWith = function (search, position) {
+        if (String(this) === source) count++;
+        return startsWith.call(this, search, position);
+      };
+      assert(scan(source).commands.length > 0);
+      return count;
+    } finally {
+      String.prototype.charAt = original;
+      String.prototype.startsWith = startsWith;
+    }
+  }
+  const small = accesses(128);
+  const large = accesses(1024);
+  assert(small > 0);
+  assert(large <= small * 12, '8倍の入力で文字アクセスが増加: ' + small + ' → ' + large);
+});
+
+test('先頭NULに全バイト・全桁幅を連結した区切り欠落の補完をCLIで検証する', async () => {
+  const results: string[] = [];
+  for (let value = 0; value < 256; value++) {
+    for (let width = String(value).length; width <= 9; width++) {
+      const field = String(width) + String(value).padStart(width, '0');
+      if (field === '200') continue;
+      for (const suffix of ['', '020200', '5002009901200']) {
+        const body = '10' + field + '200';
+        const expected = '010200' + body + suffix;
+        for (const prefix of ['0', '01', '010']) {
+          const source = prefix + body + suffix;
+          const edits = completionEdits(scan(source), prefix.length);
+          let restored = false;
+          for (const edit of edits) {
+            const expanded = edit.text.replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '');
+            const result = source.slice(0, edit.start) + expanded + source.slice(edit.end);
+            if (edit.instruction[0] === '010' && result === expected) restored = true;
+            if (edit.unverified) {
+              assert(edit.alternative, source);
+              continue;
+            }
+            assert(result.endsWith(suffix), source);
+            results.push(result);
+          }
+          assert(restored, source);
+        }
+      }
+    }
+  }
+  assert(results.length > 40_000);
+  assert.equal(await checkSource(cli, results.join('\n'), new AbortController().signal), undefined);
+});
+
 test('確定済みの文字列と長いコメントの通常編集は全文先読みを構築しない', () => {
   const source = '010200297200900200' + 'x'.repeat(200_000);
   const startsWith = String.prototype.startsWith;

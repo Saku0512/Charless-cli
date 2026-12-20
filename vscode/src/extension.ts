@@ -50,20 +50,23 @@ export function activate(context: vscode.ExtensionContext): void {
       provideCompletionItems(document, position) {
         const syntax = scanned(document);
         const caret = document.offsetAt(position);
+        const sortCounts = new Map<string, number>();
         const items = completionEdits(syntax, caret).map(({
           instruction, start, end, text, snippet, alternative, unverified, replacesInferredString, restoresMissingSeparator,
         }) => {
           const [opcode, name, description] = instruction;
           const qualification = unverified ? '（後続入力を保持・構文未検証）'
             : restoresMissingSeparator ? '（既存引数を保持して区切りを補う）'
-            : alternative ? '（後続命令を保持して引数を挿入）'
-            : replacesInferredString ? '（既存引数を置換）' : '';
+            : replacesInferredString ? '（既存引数を置換）'
+            : alternative ? '（後続命令を保持して引数を挿入）' : '';
           const detail = ' ' + name + qualification;
           const item = new vscode.CompletionItem({ label: opcode, detail, description },
             vscode.CompletionItemKind.Keyword);
           item.detail = description;
           item.filterText = opcode;
-          item.sortText = opcode + (alternative ? '1' : '0');
+          const ordinal = sortCounts.get(opcode) ?? 0;
+          item.sortText = opcode + ordinal;
+          sortCounts.set(opcode, ordinal + 1);
           item.range = new vscode.Range(document.positionAt(start), document.positionAt(end));
           item.insertText = snippet ? new vscode.SnippetString(text) : text;
           return item;
