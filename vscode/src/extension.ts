@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { checkSource, encodedDiagnosticOffsets, SourceEncodingError, type SourceEncoding } from './check';
-import { completionRange, instructionSnippet, instructions, scan, tokenTypes, type SourceScan } from './language';
+import { completionEdits, scan, tokenTypes, type SourceScan } from './language';
 
 interface VersionedScan extends SourceScan {
   readonly version: number;
@@ -50,27 +50,18 @@ export function activate(context: vscode.ExtensionContext): void {
       provideCompletionItems(document, position) {
         const syntax = scanned(document);
         const caret = document.offsetAt(position);
-        const offsets = completionRange(syntax, caret);
-        if (!offsets) return [];
-        const prefix = syntax.source.slice(offsets.start, caret);
-        const start = document.positionAt(offsets.start);
-        const replaceCommand = new vscode.Range(start, document.positionAt(offsets.end));
-        const items = instructions.filter(([opcode]) => opcode.startsWith(prefix))
-          .map((instruction) => {
-            const [opcode, name, description, operand] = instruction;
-            const item = new vscode.CompletionItem({ label: opcode, detail: ' ' + name, description },
-              vscode.CompletionItemKind.Keyword);
-            item.detail = description;
-            item.filterText = opcode;
-            if (offsets.tail && offsets.tail.operand === operand) {
-              item.range = new vscode.Range(start, document.positionAt(offsets.opcodeEnd));
-              item.insertText = offsets.tail.needsSeparator ? opcode + '200' : opcode;
-            } else {
-              item.range = replaceCommand;
-              item.insertText = new vscode.SnippetString(instructionSnippet(instruction));
-            }
-            return item;
-          });
+        const items = completionEdits(syntax, caret).map(({ instruction, start, end, text, snippet, alternative }) => {
+          const [opcode, name, description] = instruction;
+          const detail = alternative ? ' ' + name + '（後続命令を保持して引数を挿入）' : ' ' + name;
+          const item = new vscode.CompletionItem({ label: opcode, detail, description },
+            vscode.CompletionItemKind.Keyword);
+          item.detail = description;
+          item.filterText = opcode;
+          item.sortText = opcode + (alternative ? '1' : '0');
+          item.range = new vscode.Range(document.positionAt(start), document.positionAt(end));
+          item.insertText = snippet ? new vscode.SnippetString(text) : text;
+          return item;
+        });
         return new vscode.CompletionList(items, true);
       },
     }, ...'0123456789'),

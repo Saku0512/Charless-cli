@@ -5,7 +5,7 @@ import fs, { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { completionRange, instructionSnippet, instructions, scan } from '../src/language';
+import { completionEdits, completionRange, instructionSnippet, instructions, scan } from '../src/language';
 import { checkSource, diagnosticOffsets, parseDiagnostic, checkFailure, cliExecutable } from '../src/check';
 import messages from '../src/errors.json';
 
@@ -133,10 +133,106 @@ test('部分文字列命令の先読みが成功しても後続の命令とコ�
     assert.deepEqual(completionRange(scan('01200' + suffix), 1), { start: 0, end: 5 }, suffix);
   }
   assert.deepEqual(completionRange(scan('01200000'), 1), { start: 0, end: 5 });
+  // The same ambiguous suffix can still be edited as a successor.
+  assert.deepEqual(completionRange(scan('01200210200'), 6), {
+    start: 5, end: 11, opcodeEnd: 8, tail: { operand: undefined, needsSeparator: false },
+  });
   // A complete PRINT_STRING opcode makes these same digits unambiguous.
   assert.deepEqual(completionRange(scan('010200210200'), 2), {
     start: 0, end: 12, opcodeEnd: 3, tail: { operand: 'string', needsSeparator: false },
   });
+});
+
+// Apply the replacement selected by the completion provider, not a hand-built
+// corrected source. The CLI is the independent syntax/argument oracle.
+function completedSource(source: string, caret: number, opcode: string, alternative = false): string {
+  const edit = completionEdits(scan(source), caret).find((candidate) =>
+    candidate.instruction[0] === opcode && Boolean(candidate.alternative) === alternative);
+  assert(edit, source + ' @ ' + caret + ' / ' + opcode);
+  return source.slice(0, edit.start) + edit.text.replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '') +
+    source.slice(edit.end);
+}
+
+test('部分文字列命令を元に戻す補完は完全な長さ付き引数を変更しない', async () => {
+  for (const original of ['01020040001200', '0102003210200', '010200210200',
+    '010200297298210200', '01020032003990200']) {
+    assert.equal(await checkSource(cli, original, new AbortController().signal), undefined, original);
+    const partial = original.slice(0, 2) + original.slice(3);
+    const result = completedSource(partial, 2, '010');
+    assert.equal(result, original, original);
+    assert.equal(await checkSource(cli, result, new AbortController().signal), undefined, result);
+  }
+});
+
+test('全256バイト値と長さ1〜9の有効な文字コード表現を補完で維持する', async () => {
+  const originals: string[] = [];
+  for (let value = 0; value < 256; value++) {
+    const digits = String(value);
+    for (let width = digits.length; width <= 9; width++) {
+      const field = String(width) + digits.padStart(width, '0');
+      if (field === '200') continue; // Reserved terminator, not a character.
+      const original = '010200' + field + '200';
+      originals.push(original);
+      assert.equal(completedSource(original.slice(0, 2) + original.slice(3), 2, '010'), original);
+    }
+  }
+  // Validate the entire generated corpus using the native tokenizer.
+  assert.equal(await checkSource(cli, originals.join('\n'), new AbortController().signal), undefined);
+});
+
+test('既存命令の直前の1桁・2桁の補完は既存命令を1文字も変更しない', async () => {
+  for (const successor of ['210200', '020200', '000200', '000', '5002009901200', '0102003210200']) {
+    for (const [prefix, opcode, text] of [
+      ['5', '500', '5002009901200'], ['50', '500', '5002009901200'],
+      ['2', '210', '210200'], ['21', '210', '210200'],
+    ] as const) {
+      const source = prefix + successor;
+      const expected = text + successor;
+      assert.equal(completedSource(source, prefix.length, opcode), expected, source);
+      assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined, expected);
+    }
+  }
+});
+
+test('全命令の1桁・2桁入力と全後続命令の組み合わせで後続を保持する', () => {
+  const expand = (snippet: string) => snippet.replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '');
+  const successors = [...instructions.map((instruction) => expand(instructionSnippet(instruction))),
+    '000', '900200 comment', '901200x901200', '01020040001200'];
+  for (const previous of ['', '020200', '901200x901200']) {
+    for (const instruction of instructions) {
+      for (const length of [1, 2]) {
+        const opcode = instruction[0];
+        const prefix = previous + opcode.slice(0, length);
+        for (const suffix of successors) {
+          const source = prefix + suffix;
+          assert.equal(completedSource(source, prefix.length, opcode),
+            previous + expand(instructionSnippet(instruction)) + suffix, source + ' / ' + opcode);
+        }
+      }
+    }
+  }
+});
+
+test('曖昧な部分文字列命令では元の引数を優先し、別の補完で後続命令を保持する', async () => {
+  for (const [source, original, inserted] of [
+    ['01200210200', '010200210200', '010200297298200210200'],
+    ['012003210200', '0102003210200', '010200297298200210200'],
+    ['01200297210200', '010200297210200', '010200297298200210200'],
+  ] as const) {
+    assert.equal(completedSource(source, 2, '010'), original);
+    assert.equal(completedSource(source, 2, '010', true), inserted);
+    for (const text of [original, inserted]) assert.equal(await checkSource(cli, text, new AbortController().signal), undefined);
+  }
+  assert.equal(completionEdits(scan('0120040001200'), 2).filter((edit) => edit.instruction[0] === '010').length, 1);
+  // A caret inside an already-valid HALT must not be interpreted as a new
+  // prefix overlapping the next HALT.
+  for (const caret of [1, 2]) {
+    assert.equal(completedSource('000000200', caret, '000'), '000200000200');
+  }
+  for (const [source, offset] of [
+    ['0102005210200200', 7], ['5002009905210200', 10], ['900200 5210200', 8], ['PUSH5210200', 5],
+    ['5002009901200', 4], ['5002009901200', 7],
+  ] as const) assert.deepEqual(completionEdits(scan(source), offset), [], source);
 });
 
 test('全命令の補完結果をCLIの命令一覧で検証する', async () => {

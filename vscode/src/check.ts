@@ -108,14 +108,41 @@ async function sourceBytes(source: string, encoding: SourceEncoding | undefined,
   try {
     bytes = await encoding.encode(source);
     signal.throwIfAborted();
-    // VS Code's generic decode rejects binary-like inputs (including NUL).
-    // For UTF-8 use Node's lossless text comparison so the CLI can diagnose
-    // invalid source bytes itself.
-    decoded = encoding.name === 'utf8'
-      ? Buffer.from(bytes).toString('utf8')
-      : await encoding.decode(bytes);
+    // VS Code's text decoder may reject a buffer containing NUL as binary.
+    // For UTF-8 (with or without BOM), compare the actual decoded bytes.
+    if (encoding.name === 'utf8') {
+      decoded = Buffer.from(bytes).toString('utf8');
+    } else if (encoding.name === 'utf8bom' && Buffer.from(bytes.subarray(0, 3)).equals(Buffer.from([0xef, 0xbb, 0xbf]))) {
+      decoded = Buffer.from(bytes.subarray(3)).toString('utf8');
+    } else {
+      try {
+        decoded = await encoding.decode(bytes);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!source.includes('\0') || !bytes.includes(0)) throw error;
+        // Verify the other characters are losslessly encodable with a text-only
+        // probe. Pass the original (invalid) bytes to the CLI, never the probe.
+        const probe = source.replace(/\0/g, '0');
+        const probeBytes = await encoding.encode(probe);
+        signal.throwIfAborted();
+        if (await encoding.decode(probeBytes) !== probe) {
+          throw new SourceEncodingError(`文字コード ${encoding.name} で文書を損失なく保存できません。文字コードを確認してください。`);
+        }
+        // Confirm the substitution changed precisely the raw NUL bytes.
+        let replaced = 0;
+        if (bytes.length !== probeBytes.length) throw error;
+        for (let i = 0; i < bytes.length; i++) {
+          if (bytes[i] === probeBytes[i]) continue;
+          if (bytes[i] !== 0 || probeBytes[i] !== 0x30) throw error;
+          replaced++;
+        }
+        if (replaced !== (source.match(/\0/g)?.length ?? 0)) throw error;
+        decoded = source;
+      }
+    }
   } catch (error) {
     signal.throwIfAborted();
+    if (error instanceof SourceEncodingError) throw error;
     throw new SourceEncodingError(`文字コード ${encoding.name} の変換に失敗しました。`, { cause: error });
   }
   // A lossy encoding would otherwise report success against different text.

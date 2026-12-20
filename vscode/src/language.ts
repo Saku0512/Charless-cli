@@ -88,13 +88,82 @@ function commentAt(source: string, offset: number): '900200' | '901200' | undefi
   return undefined;
 }
 
-// Stop speculative operand parsing at a plausible existing command. A known
-// opcode (or comment) is stronger evidence than a
-// partially typed PRINT_STRING opcode.
-function commandBoundary(source: string, offset: number): boolean {
-  if (commentAt(source, offset)) return true;
-  const opcode = source.slice(offset, offset + 3);
-  return byOpcode.has(opcode) && (opcode === '000' || source.startsWith('200', offset + 3));
+// Parse length-prefixed fields exactly as the CLI does: reserved markers
+// inside a field are digits, not command boundaries.
+function stringEnd(source: string, start: number): { end: number; complete: boolean } {
+  let cursor = start;
+  while (!source.startsWith('200', cursor)) {
+    const width = source.charAt(cursor);
+    if (!digit(width) || width === '0') return { end: cursor, complete: false };
+    const end = cursor + 1 + Number(width);
+    cursor++;
+    while (cursor < end && digit(source.charAt(cursor))) cursor++;
+    if (cursor < end) return { end: cursor, complete: false };
+  }
+  return { end: cursor + 3, complete: true };
+}
+
+// Recognize complete successor syntax, rather than an opcode-shaped substring.
+// Operand values and jump targets are still validated only by the CLI.
+function successorEnd(source: string, start: number): number | undefined {
+  const comment = commentAt(source, start);
+  if (comment) {
+    const multi = comment === '901200';
+    const end = source.indexOf(multi ? comment : '\n', start + 6);
+    // Preserve comments even while the closing delimiter is being typed.
+    return end === -1 ? source.length : end + (multi ? 6 : 0);
+  }
+  const instruction = byOpcode.get(source.slice(start, start + 3));
+  if (!instruction) return undefined;
+  for (let i = start; i < start + 3; i++) {
+    if (commentAt(source, i) || source.startsWith('200', i) || source.startsWith('990', i)) return undefined;
+  }
+  let cursor = start + 3;
+  const separator = source.startsWith('200', cursor);
+  if (separator) cursor += 3;
+  if (instruction[0] === '000') return cursor;
+  if (!separator) return undefined;
+  if (instruction[3] === 'string') {
+    const result = stringEnd(source, cursor);
+    return result.complete ? result.end : undefined;
+  }
+  if (instruction[3] === 'number') {
+    if (!source.startsWith('990', cursor)) return undefined;
+    cursor += 3;
+    const valueStart = cursor;
+    while (digit(source.charAt(cursor)) && !source.startsWith('200', cursor)) cursor++;
+    if (cursor === valueStart || !source.startsWith('200', cursor)) return undefined;
+    cursor += 3;
+  }
+  return cursor;
+}
+
+// A split is defensible only if complete successor commands cover the
+// potentially consumed literal. Cache suffix results to avoid rechecking
+// the same command chain for each candidate.
+function alternativeBoundary(source: string, start: number, limit: number): number | undefined {
+  const reachable = new Map<number, boolean>();
+  function reachesLimit(from: number): boolean {
+    const path: number[] = [];
+    let cursor = from;
+    while (cursor < limit && !reachable.has(cursor)) {
+      path.push(cursor);
+      const end = successorEnd(source, cursor);
+      if (end === undefined) {
+        reachable.set(cursor, false);
+        break;
+      }
+      cursor = end;
+      while (cursor < limit && /[ \t\r\n\v\f]/.test(source.charAt(cursor))) cursor++;
+    }
+    const result = cursor >= limit || reachable.get(cursor) === true;
+    for (const offset of path) reachable.set(offset, result);
+    return result;
+  }
+  for (let cursor = start; cursor < limit; cursor++) {
+    if (reachesLimit(cursor)) return cursor;
+  }
+  return undefined;
 }
 
 // Highlight complete and partially typed instructions. The CLI owns validation.
@@ -158,30 +227,18 @@ export function scan(source: string): SourceScan {
       }
     } else if (hasSeparator && operand === 'string') {
       const operandStart = cursor;
-      // A delimiter can appear inside a length-prefixed byte. For a partial
-      // opcode, never consume a plausible following command as inferred data.
-      let protectedBoundary = false;
-      while (!source.startsWith('200', cursor)) {
-        if (partialOpcode && commandBoundary(source, cursor)) {
-          protectedBoundary = true;
-          break;
-        }
-        const width = source.charAt(cursor);
-        if (!digit(width) || width === '0') break;
-        const end = cursor + 1 + Number(width);
-        cursor++;
-        while (cursor < end && digit(source.charAt(cursor))) {
-          // A damaged length prefix can also precede an intact command.
-          if (partialOpcode && commandBoundary(source, cursor)) {
-            protectedBoundary = true;
-            break;
-          }
-          cursor++;
-        }
-        if (protectedBoundary || cursor < end) break;
+      const literal = stringEnd(source, operandStart);
+      // In ambiguous partial input, prefer highlighting the complete
+      // successor. Completion can independently restore the intact literal.
+      // Include one candidate even if the literal stopped at an invalid width.
+      const boundary = partialOpcode
+        ? alternativeBoundary(source, operandStart, Math.max(operandStart + 1, literal.end))
+        : undefined;
+      if (boundary !== undefined) {
+        cursor = boundary;
+      } else if (!partialOpcode || literal.complete) {
+        cursor = literal.complete ? literal.end - 3 : literal.end;
       }
-      // Discard an unsuccessful lookahead before marking any inferred data.
-      if (partialOpcode && !protectedBoundary && !source.startsWith('200', cursor)) cursor = operandStart;
       mark(operandStart, 'string');
       complete = take('200');
       if (complete) tail = { operand, needsSeparator: false };
@@ -193,12 +250,42 @@ export function scan(source: string): SourceScan {
   return { source, tokens, commands };
 }
 
-export function completionRange({ source, tokens, commands }: SourceScan, offset: number): CompletionRange | undefined {
-  if (tokens.some((token) => {
-    if (offset <= token.start) return false;
-    if (token.type === 'comment') return offset < token.end || (offset === token.end && !token.closed);
-    return (token.type === 'operator' || token.type === 'macro') && offset < token.end;
-  })) return undefined;
+// A prefix typed immediately before an intact instruction can be greedily
+// scanned as part of that instruction (or even as a reserved marker).
+// Only consider prefixes at lexical starts, never inside real operands.
+function insertedPrefix({ source, tokens, commands }: SourceScan, offset: number): TextOffsets | undefined {
+  const successor = successorEnd(source, offset);
+  if (successor === undefined) return undefined;
+  for (const width of [2, 1]) {
+    const start = offset - width;
+    if (start < 0 || (start > 0 && !/[0-9 \t\r\n\v\f]/.test(source.charAt(start - 1))) ||
+        !instructions.some(([opcode]) => opcode.startsWith(source.slice(start, offset)))) continue;
+    // Prefer ordinary opcode editing when the existing complete commands
+    // already account for the digits that look like an overlapping successor.
+    let existing = start;
+    while (existing < successor) {
+      const end = successorEnd(source, existing);
+      if (end === undefined) break;
+      existing = end;
+    }
+    if (existing >= successor) continue;
+    if (commands.some((command) => command.start === start) ||
+        (tokens.some((token) => token.start === start && (token.type === 'operator' || token.type === 'macro')) &&
+          !commands.some((command) => command.start < start && start < command.end))) {
+      return { start, end: offset };
+    }
+  }
+  return undefined;
+}
+
+export function completionRange(syntax: SourceScan, offset: number): CompletionRange | undefined {
+  const { source, tokens, commands } = syntax;
+  if (tokens.some((token) => token.type === 'comment' && offset > token.start &&
+      (offset < token.end || (offset === token.end && !token.closed)))) return undefined;
+  const inserted = insertedPrefix(syntax, offset);
+  if (inserted) return inserted;
+  if (tokens.some((token) => offset > token.start && offset < token.end &&
+      (token.type === 'operator' || token.type === 'macro'))) return undefined;
   const command = commands.find(({ start, end, complete }) =>
     start < offset && (offset < end || (offset === end && !complete)));
   const startOfPrefix = command && offset <= command.opcodeEnd ? command.start : offset;
@@ -209,6 +296,42 @@ export function completionRange({ source, tokens, commands }: SourceScan, offset
     return tail ? { start, end, opcodeEnd, tail } : { start, end };
   }
   return { start: offset, end: offset };
+}
+
+export interface CompletionEdit extends TextOffsets {
+  readonly instruction: Instruction;
+  readonly text: string;
+  readonly snippet: boolean;
+  readonly alternative?: boolean;
+}
+
+export function completionEdits(syntax: SourceScan, offset: number): CompletionEdit[] {
+  const range = completionRange(syntax, offset);
+  if (!range) return [];
+  const { start, end, tail, opcodeEnd } = range;
+  const prefix = syntax.source.slice(start, offset);
+  const edits: CompletionEdit[] = [];
+  for (const instruction of instructions) {
+    const [opcode, , , operand] = instruction;
+    if (!opcode.startsWith(prefix)) continue;
+    const snippet = { instruction, start, end, text: instructionSnippet(instruction), snippet: true };
+    // Restoring 010 must never change a complete length-prefixed literal.
+    // If that literal also parses as a successor, expose both interpretations.
+    if (opcode === '010' && end >= start + 5 && syntax.source.startsWith('01200', start)) {
+      const literal = stringEnd(syntax.source, start + 5);
+      if (literal.complete) {
+        edits.push({ instruction, start, end: start + 2, text: opcode, snippet: false });
+        if (end < literal.end) edits.push({ ...snippet, alternative: true });
+        continue;
+      }
+    }
+    if (tail && tail.operand === operand) {
+      edits.push({ instruction, start, end: opcodeEnd, text: tail.needsSeparator ? opcode + '200' : opcode, snippet: false });
+    } else {
+      edits.push(snippet);
+    }
+  }
+  return edits;
 }
 
 export function instructionSnippet([opcode, , , operand]: Instruction): string {

@@ -74,3 +74,30 @@ test('UTF-8 の NUL を CLI に渡し、実際の構文エラーを返す', asyn
   });
   assert.equal(diagnosis?.raw, '30010007');
 });
+
+test('BOM 付き UTF-8 と Shift_JIS の NUL はデコーダのバイナリ判定に隠されない', async () => {
+  for (const [encoding, source, expected] of [
+    [utf8bom, '020200\0', '300100010'],
+    [shiftjis, '900200 あ\0\n020200', '300100010'],
+  ] as const) {
+    const textOnly = {
+      ...encoding,
+      decode: (bytes: Uint8Array) => {
+        if (bytes.includes(0)) throw new Error('Stream is binary but only text is accepted for decoding');
+        return encoding.decode(bytes);
+      },
+    };
+    const diagnosis = await checkSource(cli, source, signal(), textOnly);
+    assert.equal(diagnosis?.raw, expected);
+    assert(diagnosis);
+    const nul = source.indexOf('\0');
+    assert.deepEqual(await encodedDiagnosticOffsets(source, diagnosis, textOnly, signal()), { start: nul, end: nul + 1 });
+    await assert.rejects(checkSource(cli, source, signal(), {
+      ...textOnly, savedBytes: textOnly.encode(source.replace(/\0/g, '0')),
+    }), SourceEncodingError);
+    if (encoding.name === 'shiftjis') {
+      await assert.rejects(checkSource(cli, '900200 🐈\0\n020200', signal(), textOnly), /損失なく保存/);
+      assert.equal((await checkSource(cli, '900200 あ\0\0\n020200', signal(), textOnly))?.raw, expected);
+    }
+  }
+});

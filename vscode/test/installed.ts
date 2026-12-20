@@ -157,7 +157,6 @@ export async function run(): Promise<void> {
     ['012005002009901200', 1, '020', 5, '0202005002009901200'],
     ['012005002009901200', 2, '010', 5, '0102002972982005002009901200'],
     ['01200210200', 1, '020', 5, '020200210200'],
-    ['01200210200', 2, '010', 5, '010200297298200210200'],
     ['01200297210200', 1, '020', 8, '020200210200'],
     ['012003210200', 1, '020', 6, '020200210200'],
   ] as const) {
@@ -166,6 +165,45 @@ export async function run(): Promise<void> {
     assert(item?.range instanceof vscode.Range);
     assert(item.range.isEqual(new vscode.Range(0, 0, 0, replaceEnd)));
     assert(item.insertText instanceof vscode.SnippetString);
+    assert(await editor.insertSnippet(item.insertText, item.range));
+    assert.equal(document.getText(), expected);
+  }
+  // Exercise the real provider and apply each completion to the editor.
+  for (const [text, column, restored] of [
+    ['0120040001200', 2, '01020040001200'],
+    ['012003210200', 2, '0102003210200'],
+    ['01200210200', 2, '010200210200'],
+  ] as const) {
+    const items = (await complete(text, column)).items.filter((item) => completionLabel(item) === '010');
+    const primary = items.find((item) => item.sortText === '0100');
+    assert(primary?.range instanceof vscode.Range);
+    assert.equal(primary.insertText, '010');
+    assert(primary.range.isEqual(new vscode.Range(0, 0, 0, 2)));
+    assert(await editor.edit((edit) => edit.replace(primary.range as vscode.Range, '010')));
+    assert.equal(document.getText(), restored);
+    if (text === '0120040001200') {
+      assert.equal(items.length, 1);
+    } else {
+      assert.equal(items.length, 2);
+      const alternatives = (await complete(text, column)).items;
+      const alternative = alternatives.find((item) => item.sortText === '0101');
+      assert(alternative && typeof alternative.label !== 'string');
+      assert(alternative.label.detail?.includes('後続命令を保持'));
+      assert(alternative.range instanceof vscode.Range && alternative.insertText instanceof vscode.SnippetString);
+      assert(await editor.insertSnippet(alternative.insertText, alternative.range));
+      assert.equal(document.getText(), '010200297298200210200');
+    }
+  }
+  for (const [text, column, opcode, expected] of [
+    ['5210200', 1, '500', '5002009901200210200'],
+    ['5020200', 1, '500', '5002009901200020200'],
+    ['2000200', 1, '210', '210200000200'],
+    ['50210200', 2, '500', '5002009901200210200'],
+    ['0202005210200', 7, '500', '0202005002009901200210200'],
+  ] as const) {
+    const item = (await complete(text, column)).items.find((candidate) => completionLabel(candidate) === opcode);
+    assert(item?.range instanceof vscode.Range && item.insertText instanceof vscode.SnippetString);
+    assert.equal(item.range.end.character, column);
     assert(await editor.insertSnippet(item.insertText, item.range));
     assert.equal(document.getText(), expected);
   }
@@ -233,6 +271,15 @@ export async function run(): Promise<void> {
   assert(bomDiagnostic.range.isEqual(new vscode.Range(0, 0, 0, 1)));
   assert.deepEqual(await readFile(bomUri.fsPath), bomBytes);
 
+  const bomEditor = await vscode.window.showTextDocument(bomDocument);
+  assert(await bomEditor.edit((edit) => edit.insert(new vscode.Position(0, 6), '\0')));
+  const bomNul = await waitForDiagnostic(bomDocument, '300100010');
+  assert(bomNul.range.isEqual(new vscode.Range(0, 6, 0, 7)));
+  assert.equal(bomDocument.isDirty, true);
+  assert.deepEqual(await readFile(bomUri.fsPath), bomBytes);
+  assert(await bomEditor.edit((edit) => edit.delete(new vscode.Range(0, 6, 0, 7))));
+  await waitForDiagnostic(bomDocument, '30010001');
+
   const shiftUri = vscode.Uri.joinPath(folder.uri, 'shiftjis.63');
   const shiftPrefix = Buffer.concat([Buffer.from('900200 '), Buffer.from([0x82, 0xa0]), Buffer.from('\n')]);
   const shiftBytes = Buffer.concat([shiftPrefix, Buffer.from('70020099011200')]);
@@ -248,7 +295,12 @@ export async function run(): Promise<void> {
       new vscode.Range(0, 0, shiftDocument.lineCount - 1,
         shiftDocument.lineAt(shiftDocument.lineCount - 1).text.length), text)));
   }
-  await replaceShift('900200 🐈\n70020099010200');
+  await replaceShift('900200 あ\0\n020200');
+  const shiftNul = await waitForDiagnostic(shiftDocument, '300100010');
+  assert(shiftNul.range.isEqual(new vscode.Range(0, 8, 0, 9)));
+  assert.equal(shiftDocument.isDirty, true);
+  assert.deepEqual(await readFile(shiftUri.fsPath), shiftBytes);
+  await replaceShift('900200 🐈\0\n70020099010200');
   const warning = await waitForDiagnostic(shiftDocument, 'encoding');
   assert.equal(warning.severity, vscode.DiagnosticSeverity.Warning);
   await replaceShift('900200 あ\n70020099010200');
