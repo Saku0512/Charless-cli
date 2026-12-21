@@ -25,9 +25,10 @@
   "scripts": {
     "wasm": "sh wasm.sh",
     "dev": "npm run wasm && vite dev",
-    "build": "npm run wasm && npm run check && vite build && node notices.ts",
+    "build": "npm run wasm && npm run check && vite build",
     "preview": "vite preview",
     "test": "playwright test",
+    "test:notices": "node tests/notices.mjs",
     "icons": "tauri icon static/mark.svg --output src-tauri/icons",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings"
   }

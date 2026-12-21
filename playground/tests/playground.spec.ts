@@ -123,6 +123,58 @@ test('editing, shortcut, input pause and resume preserve VM state', async ({ pag
   await expect(page.getByRole('alert')).toContainText('61011017');
 });
 
+test('stdout clipboard contains only the displayed output, even when execution subsequently fails', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await edit(page, '010200265200020200');
+  await run(page);
+  await expect(status(page)).toHaveAttribute('data-status', 'error');
+  expect(await output(page).textContent()).toBe('A');
+  await expect(page.getByRole('alert')).toContainText('500202013');
+  await page.getByTitle('出力をコピー', { exact: true }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('A');
+  await page.getByRole('button', { name: '診断をコピー', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('500202013');
+  // Both actions remain available and independent.
+  await page.getByTitle('出力をコピー', { exact: true }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('A');
+});
+
+test('error-only results have no stdout to copy and expose a separate numeric diagnosis', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await edit(page, '020200');
+  await run(page);
+  await expect(status(page)).toHaveAttribute('data-status', 'error');
+  await expect(output(page)).toBeEmpty();
+  await expect(page.getByTitle('出力をコピー', { exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: '診断をコピー', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('50020201');
+});
+
+test('copying scrolled output preserves every displayed byte of ASCII text', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.setViewportSize({ width: 420, height: 700 });
+  const expected = 'A'.repeat(4096);
+  const program = '010200' + '265'.repeat(expected.length) + '200';
+  await open(page, program + '020200');
+  await run(page);
+  await expect(status(page)).toHaveAttribute('data-status', 'error');
+  const consoleView = page.locator('.console');
+  expect(await consoleView.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+  await page.getByTitle('出力をコピー', { exact: true }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(expected);
+  await page.getByRole('button', { name: '診断をコピー', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('5002020' + (program.length + 1));
+});
+
+test('normal stdout copy preserves its trailing newline and source copy stays independent', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await expect(page.getByRole('button', { name: '診断をコピー', exact: true })).toHaveCount(0);
+  await page.getByTitle('出力をコピー', { exact: true }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Hello, World!\n');
+  await page.getByTitle('コードをコピー', { exact: true }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(await sampleSource('001.63'));
+});
+
 test('stopping a loop resets variables, output and heap', async ({ page }) => {
   await edit(page, '5002009901200510200990020001020026520070020099038200');
   await run(page);
@@ -143,7 +195,7 @@ test('UTF-8 and original line endings survive import, edits, diagnostics and sav
   await run(page);
   await expect(page.getByRole('alert')).toContainText('5002020' + (Buffer.byteLength(prefix) + 1));
   await expect(page.locator('.fault-line')).toHaveText('020200');
-  await page.locator('.error button').click();
+  await page.getByRole('button', { name: /バイト目/ }).click();
   await page.keyboard.insertText('5002009901200');
   await run(page);
   await expect(output(page)).toHaveText('1');

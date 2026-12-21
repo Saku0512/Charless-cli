@@ -54,6 +54,7 @@ jobs:
           echo "$RUNNER_TEMP/compiler/ziglang" >> "$GITHUB_PATH"
       - run: npm ci
       - run: npm run build
+      - run: npm run test:notices
       - run: node --test tests/runtime-wasm.mjs
       - run: npx playwright install --with-deps --only-shell chromium
       - run: npm test

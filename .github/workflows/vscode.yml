@@ -8,6 +8,7 @@ on:
       - 'runtime/**'
       - 'Makefile'
       - 'docs/errors.md'
+      - 'command-set.md'
       - '.github/workflows/vscode.yml'
   push:
     branches: [main]
@@ -17,6 +18,7 @@ on:
       - 'runtime/**'
       - 'Makefile'
       - 'docs/errors.md'
+      - 'command-set.md'
       - '.github/workflows/vscode.yml'
   workflow_dispatch:
 
