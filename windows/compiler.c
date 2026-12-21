@@ -500,7 +500,30 @@ int wmain(int argc, wchar_t **argv) {
         if (!derived) assembly_command_error(source_args, ERR_MEMORY);
         output = derived;
     }
-    int output_ok = full_path(output ? output : L"63.out.exe", dst);
+    const wchar_t *output_name = output ? output : L"63.out.exe";
+    // Explicit device/extended paths can denote literal trailing dots or
+    // spaces. Do not rely on full-path or publication APIs preserving this
+    // distinction: reject the ambiguous spelling before normalizing it.
+    size_t output_length = wcslen(output_name);
+    if (output_length > 4 &&
+        (!wcsncmp(output_name, L"\\\\?\\", 4) || !wcsncmp(output_name, L"\\\\.\\", 4)) &&
+        (output_name[output_length - 1] == L'.' || output_name[output_length - 1] == L' ')) {
+        // Also avoid a diagnostic write to the ordinary neighboring name
+        // if it is the inherited stderr destination.
+        wchar_t adjacent[MAX_PATH];
+        if (output_length >= MAX_PATH) suppress_diagnostic_output();
+        else {
+            wcscpy(adjacent, output_name);
+            while (output_length > 4 &&
+                   (adjacent[output_length - 1] == L'.' || adjacent[output_length - 1] == L' '))
+                adjacent[--output_length] = 0;
+            wchar_t *adjacent_paths[] = {adjacent, NULL};
+            guard_diagnostic_paths(adjacent_paths);
+        }
+        free(derived);
+        argument_error(source_args, assembly_requested, source_only, ERR_OPEN_OUTPUT);
+    }
+    int output_ok = full_path(output_name, dst);
     free(derived);
     if (!output_ok) argument_error(source_args, assembly_requested, source_only, ERR_OPEN_OUTPUT);
     wchar_t *paths[] = {src, dst, NULL};

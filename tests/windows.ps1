@@ -76,23 +76,44 @@ try {
         throw 'Compiler intermediate directory or source inherited untrusted permissions'
     }
     if (Get-ChildItem -LiteralPath $probeDir -Force -Filter '.63-*') { throw 'Compiler staging probe left a directory behind' }
-    # Extended-path syntax denotes literal trailing dots rather than the
-    # trimmed ordinary DOS spelling; never replace the neighboring file.
+    # Explicit extended names may denote literal trailing dots/spaces. Fail
+    # closed rather than replace a normalized neighbor. Ordinary DOS spelling
+    # must still normalize. Establish both sentinel files if the runner's
+    # .NET filesystem APIs can create/address them distinctly.
     $plainAssembly = "$probeDir\literal.s"
-    $literalAssembly = '\\?\' + "$probeDir\literal.s."
-    [IO.File]::WriteAllText($plainAssembly, 'ordinary name sentinel')
-    & "$probeDir\63.exe" 61 "$probeDir\probe.63" -o $literalAssembly
-    if ($LASTEXITCODE -or ![IO.File]::Exists($literalAssembly) -or
-        [IO.File]::ReadAllText($plainAssembly) -cne 'ordinary name sentinel') {
-        throw 'Extended output path was normalized onto a different file'
+    foreach ($suffix in '.', ' ') {
+        $literalAssembly = '\\?\' + $plainAssembly + $suffix
+        $ordinarySentinel = 'ordinary name sentinel'
+        $extendedSentinel = 'extended name sentinel'
+        [IO.File]::WriteAllText($plainAssembly, $ordinarySentinel)
+        $literalDistinct = $false
+        try {
+            [IO.File]::WriteAllText($literalAssembly, $extendedSentinel)
+            $literalDistinct = [IO.File]::Exists($literalAssembly) -and
+                [IO.File]::ReadAllText($literalAssembly) -ceq $extendedSentinel -and
+                [IO.File]::ReadAllText($plainAssembly) -ceq $ordinarySentinel
+        } catch {
+            Write-Host "Runner could not create literal extended name ($suffix): $_"
+        }
+        if (!$literalDistinct) {
+            Write-Host "Runner did not expose distinct literal extended name ($suffix); checking rejection and ordinary sentinel"
+            [IO.File]::WriteAllText($plainAssembly, $ordinarySentinel)
+        }
+        $diagnostic = (& "$probeDir\63.exe" 61 "$probeDir\probe.63" -o $literalAssembly 2>&1 | Out-String).Trim()
+        $status = $LASTEXITCODE
+        if ($status -ne 1 -or $diagnostic -cne '20020000' -or
+            [IO.File]::ReadAllText($plainAssembly) -cne $ordinarySentinel -or
+            ($literalDistinct -and [IO.File]::ReadAllText($literalAssembly) -cne $extendedSentinel)) {
+            throw "Extended output ($suffix) not safely rejected: exit=$status diagnostic=[$diagnostic] distinct=$literalDistinct"
+        }
+        $diagnostic = (& "$probeDir\63.exe" 61 "$probeDir\probe.63" -o ($plainAssembly + $suffix) 2>&1 | Out-String).Trim()
+        $status = $LASTEXITCODE
+        if ($status -or [IO.File]::ReadAllText($plainAssembly) -ceq $ordinarySentinel -or
+            ($literalDistinct -and [IO.File]::ReadAllText($literalAssembly) -cne $extendedSentinel)) {
+            throw "Ordinary output ($suffix) did not normalize safely: exit=$status diagnostic=[$diagnostic] distinct=$literalDistinct"
+        }
+        if ($literalDistinct) { [IO.File]::Delete($literalAssembly) }
     }
-    [IO.File]::WriteAllText($literalAssembly, 'extended name sentinel')
-    & "$probeDir\63.exe" 61 "$probeDir\probe.63" -o "$plainAssembly."
-    if ($LASTEXITCODE -or [IO.File]::ReadAllText($plainAssembly) -ceq 'ordinary name sentinel' -or
-        [IO.File]::ReadAllText($literalAssembly) -cne 'extended name sentinel') {
-        throw 'Ordinary output path did not preserve DOS normalization'
-    }
-    [IO.File]::Delete($literalAssembly)
     # Redirect the user's destination path after the parent and staged source
     # have been validated, while the assembler waits at a deterministic gate.
     $first = Join-Path $probeDir 'first'
