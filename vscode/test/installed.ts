@@ -91,10 +91,10 @@ export async function run(): Promise<void> {
   assert.equal(vscode.languages.getDiagnostics(uri).length, 0);
 
   await config.update('cli.path', join(uri.fsPath, 'missing'), vscode.ConfigurationTarget.Global);
-  async function complete(text: string, column = text.length): Promise<vscode.CompletionList> {
+  async function complete(text: string, offset = text.length): Promise<vscode.CompletionList> {
     await replace(text);
     const list = await vscode.commands.executeCommand<vscode.CompletionList>(
-      'vscode.executeCompletionItemProvider', uri, new vscode.Position(0, column));
+      'vscode.executeCompletionItemProvider', uri, document.positionAt(offset));
     return list ?? new vscode.CompletionList();
   }
   const suggestions = await complete('02020050');
@@ -184,7 +184,10 @@ export async function run(): Promise<void> {
     if (text === '0120040001200') {
       assert.equal(items.length, 1);
     } else {
-      assert.equal(items.length, 2);
+      // With only a single separator, a valid empty literal is a third
+      // explicit interpretation, in addition to restoring the inferred
+      // literal and inserting a template before the intact successor.
+      assert.equal(items.length, text === '01200210200' ? 3 : 2);
       const alternatives = (await complete(text, column)).items;
       const alternative = alternatives.find((item) => item.sortText === '0101');
       assert(alternative && typeof alternative.label !== 'string');
@@ -192,6 +195,17 @@ export async function run(): Promise<void> {
       assert(alternative.range instanceof vscode.Range && alternative.insertText instanceof vscode.SnippetString);
       assert(await editor.insertSnippet(alternative.insertText, alternative.range));
       assert.equal(document.getText(), '010200297298200210200');
+      if (text === '01200210200') {
+        const empty = (await complete(text, column)).items.find((item) => item.sortText === '0102');
+        assert(empty && typeof empty.label !== 'string');
+        assert(empty.label.detail?.includes('既存引数を保持して区切りを補う'));
+        assert(!empty.label.detail?.includes('構文未検証'));
+        assert(empty.range instanceof vscode.Range && typeof empty.insertText === 'string');
+        assert(empty.range.isEqual(new vscode.Range(0, 0, 0, 2)));
+        const range = empty.range, insertion = empty.insertText;
+        assert(await editor.edit((edit) => edit.replace(range, insertion)));
+        assert.equal(document.getText(), '010200200210200');
+      }
     }
   }
   for (const [text, column, opcode, expected] of [
@@ -213,6 +227,7 @@ export async function run(): Promise<void> {
     ['0200200', 1, '010', '010200200'],
     ['0120010200020200', 1, '020', '020200020200'],
     ['0002000200', 4, '210', '000210200000200'],
+    ['0002000000', 4, '210', '000210200000000'],
   ] as const) {
     const list = await complete(text, column);
     const item = list.items.find((candidate) => candidate.sortText === opcode + '0');
@@ -235,6 +250,7 @@ export async function run(): Promise<void> {
     ['012009510200990256200', 1, '020', '020200'],
     ['012009511200990256200', 1, '020', '020200'],
     ['012009700200990256200', 1, '020', '020200'],
+    ['0120060102003999200020200', 1, '020', '020200020200'],
     ['010297298200020200', 3, '010', '010200297298200020200'],
     ['01297298200', 2, '010', '010200297298200'],
     ['0297298200', 1, '010', '010200297298200'],
@@ -333,6 +349,88 @@ export async function run(): Promise<void> {
   assert(preservation.range instanceof vscode.Range && preservation.insertText instanceof vscode.SnippetString);
   assert(await editor.insertSnippet(preservation.insertText, preservation.range));
   assert.equal(document.getText(), '0202005002009901200999200');
+
+  // Concrete jump validation must use the edited UTF-8 command stream,
+  // not the malformed greedy opcode or a different template length.
+  const jumpSuffix = '8032009012009012007002009906200';
+  const jumpItems = await complete('0' + jumpSuffix, 1);
+  const verifiedJump = jumpItems.items.find((item) => item.sortText === '0200');
+  assert(verifiedJump && typeof verifiedJump.label !== 'string');
+  assert(verifiedJump.label.detail?.includes('後続命令を保持'));
+  assert(!verifiedJump.label.detail?.includes('構文未検証'));
+  assert(verifiedJump.range instanceof vscode.Range && verifiedJump.insertText instanceof vscode.SnippetString);
+  assert(verifiedJump.range.isEqual(new vscode.Range(0, 0, 0, 1)));
+  assert(await editor.insertSnippet(verifiedJump.insertText, verifiedJump.range));
+  assert.equal(document.getText(), '020200' + jumpSuffix);
+  const longTemplate = (await complete('0' + jumpSuffix, 1)).items.find((item) =>
+    completionLabel(item) === '010' && item.insertText instanceof vscode.SnippetString &&
+    item.range instanceof vscode.Range && item.range.end.character === 1);
+  assert(longTemplate && typeof longTemplate.label !== 'string');
+  assert(longTemplate.label.detail?.includes('後続入力を保持・構文未検証'));
+  assert(longTemplate.range instanceof vscode.Range && longTemplate.insertText instanceof vscode.SnippetString);
+  assert(await editor.insertSnippet(longTemplate.insertText, longTemplate.range));
+  assert.equal(document.getText(), '010200297298200' + jumpSuffix);
+
+  // A separate earlier error prevents concrete validation, not the user's
+  // ability to choose the candidate which preserves all successor bytes.
+  const earlierError = '999200\n';
+  const errorSuffix = '8032009012009012007002009907200';
+  const errorItems = await complete(earlierError + '0' + errorSuffix, earlierError.length + 1);
+  const inferredReplacement = errorItems.items.find((item) => item.sortText === '0200');
+  assert(inferredReplacement && typeof inferredReplacement.label !== 'string');
+  assert(inferredReplacement.label.detail?.includes('既存引数を置換'));
+  const unverifiedJump = errorItems.items.find((item) => item.sortText === '0201');
+  assert(unverifiedJump && typeof unverifiedJump.label !== 'string');
+  assert(unverifiedJump.label.detail?.includes('後続入力を保持・構文未検証'));
+  assert(unverifiedJump.range instanceof vscode.Range && unverifiedJump.insertText instanceof vscode.SnippetString);
+  assert(unverifiedJump.range.isEqual(new vscode.Range(1, 0, 1, 1)));
+  assert(await editor.insertSnippet(unverifiedJump.insertText, unverifiedJump.range));
+  assert.equal(document.getText(), earlierError + '020200' + errorSuffix);
+
+  // A separate later error also cannot erase the locally grounded raw
+  // interpretation, including a comparison opcode followed by a comment.
+  for (const prefix of ['0', '0200']) {
+    for (const suffix of [jumpSuffix, '804200901200 900200 x 000901200']) {
+      const trailingError = '\n999200';
+      const laterErrorItems = await complete(prefix + suffix + trailingError, 1);
+      const destructive = laterErrorItems.items.find((item) => item.sortText === '0200');
+      assert(destructive && typeof destructive.label !== 'string');
+      assert(destructive.label.detail?.includes('既存引数を置換'));
+      const preserving = laterErrorItems.items.find((item) => item.sortText === '0201');
+      assert(preserving && typeof preserving.label !== 'string');
+      assert(preserving.label.detail?.includes('後続入力を保持・構文未検証'));
+      assert(preserving.range instanceof vscode.Range && preserving.insertText instanceof vscode.SnippetString);
+      assert(preserving.range.isEqual(new vscode.Range(0, 0, 0, prefix.length)));
+      assert(await editor.insertSnippet(preserving.insertText, preserving.range));
+      assert.equal(document.getText(), '020200' + suffix + trailingError);
+    }
+  }
+  const localEmpty = (await complete('02002102007002009909200\n999200', 1)).items.find((item) =>
+    completionLabel(item) === '010' && item.insertText === '010200' &&
+    item.range instanceof vscode.Range && item.range.end.character === 1);
+  assert(localEmpty && typeof localEmpty.label !== 'string');
+  assert(localEmpty.label.detail?.includes('後続入力を保持・構文未検証'));
+  for (const [stem, caret, suffix, value] of [
+    ['502009901', 2, '600200', '1'],
+    ['59900', 1, '000', '0'],
+  ] as const) {
+    const text = stem + suffix + '\n999200';
+    const numeric = await complete(text, caret);
+    const keep = numeric.items.find((candidate) => candidate.sortText === '5010');
+    assert(keep && typeof keep.label !== 'string' && keep.label.detail?.includes('後続入力を保持・構文未検証'));
+    assert(keep.range instanceof vscode.Range && keep.range.end.character === stem.length);
+    assert(keep.insertText instanceof vscode.SnippetString);
+    const discard = numeric.items.find((candidate) => candidate.sortText === '5011');
+    assert(discard && typeof discard.label !== 'string' && discard.label.detail?.includes('既存引数を置換'));
+    assert(!discard.label.detail?.includes('後続入力を保持'));
+    assert(await editor.insertSnippet(keep.insertText, keep.range));
+    assert.equal(document.getText(), '501200' + suffix + '\n999200');
+    const repair = (await complete(text, caret)).items.find((candidate) => candidate.sortText === '5001');
+    assert(repair && typeof repair.label !== 'string' && repair.label.detail?.includes('後続入力を保持・構文未検証'));
+    assert(repair.range instanceof vscode.Range && typeof repair.insertText === 'string');
+    assert(await editor.edit((edit) => edit.replace(repair.range as vscode.Range, repair.insertText as string)));
+    assert.equal(document.getText(), '500200990' + value + '200' + suffix + '\n999200');
+  }
   for (const [text, column] of [['200', 1], ['990', 2], ['500200990200', 9]] as const) {
     assert.deepEqual((await complete(text, column)).items, []);
   }
@@ -440,6 +538,47 @@ export async function run(): Promise<void> {
   assert.deepEqual(await readFile(shiftUri.fsPath), shiftBytes);
   assert(await shiftDocument.save());
   assert.deepEqual(await readFile(shiftUri.fsPath), Buffer.concat([shiftPrefix, Buffer.from('70020099010200')]));
+
+  // The provider must read the actual document encoding. Even for ASCII
+  // contents, non-UTF-8 validation is conservative and the non-destructive
+  // candidate must be available with its explicit unverified label.
+  const encodedSuffix = '8032009012009012007002009900200';
+  for (const encoding of ['shiftjis', 'windows1252']) {
+    const encodedUri = vscode.Uri.joinPath(folder.uri, `completion-${encoding}.63`);
+    const encodedSource = '0' + encodedSuffix;
+    await writeFile(encodedUri.fsPath, encodedSource, 'ascii');
+    const encodedDocument = await vscode.workspace.openTextDocument(encodedUri, { encoding });
+    const encodedEditor = await vscode.window.showTextDocument(encodedDocument);
+    assert.equal(encodedDocument.encoding, encoding);
+    assert.equal(encodedDocument.getText(), encodedSource);
+    const encodedItems = await vscode.commands.executeCommand<vscode.CompletionList>(
+      'vscode.executeCompletionItemProvider', encodedUri, new vscode.Position(0, 1));
+    assert(encodedItems);
+    const replacement = encodedItems.items.find((item) => item.sortText === '0200');
+    assert(replacement && typeof replacement.label !== 'string');
+    assert(replacement.label.detail?.includes('既存引数を置換'));
+    const preserved = encodedItems.items.find((item) => item.sortText === '0201');
+    assert(preserved && typeof preserved.label !== 'string');
+    assert(preserved.label.detail?.includes('後続入力を保持・構文未検証'));
+    assert(preserved.range instanceof vscode.Range && preserved.insertText instanceof vscode.SnippetString);
+    assert(preserved.range.isEqual(new vscode.Range(0, 0, 0, 1)));
+    assert(await encodedEditor.insertSnippet(preserved.insertText, preserved.range));
+    assert.equal(encodedDocument.getText(), '020200' + encodedSuffix);
+
+    const emptySuffix = '2102007002009909200';
+    assert(await encodedEditor.edit((edit) => edit.replace(
+      new vscode.Range(0, 0, 0, encodedDocument.getText().length), '0200' + emptySuffix)));
+    const emptyItems = await vscode.commands.executeCommand<vscode.CompletionList>(
+      'vscode.executeCompletionItemProvider', encodedUri, new vscode.Position(0, 1));
+    const empty = emptyItems?.items.find((item) => completionLabel(item) === '010' &&
+      item.insertText === '010200' && typeof item.label !== 'string' &&
+      item.label.detail?.includes('後続入力を保持・構文未検証'));
+    assert(empty?.range instanceof vscode.Range && typeof empty.insertText === 'string');
+    assert(empty.range.isEqual(new vscode.Range(0, 0, 0, 1)));
+    const emptyRange = empty.range, emptyText = empty.insertText;
+    assert(await encodedEditor.edit((edit) => edit.replace(emptyRange, emptyText)));
+    assert.equal(encodedDocument.getText(), '010200200' + emptySuffix);
+  }
   const closing = await vscode.workspace.openTextDocument({ language: 'charless', content: '999200' });
   await vscode.window.showTextDocument(closing);
   await waitForDiagnostic(closing, '40009991');

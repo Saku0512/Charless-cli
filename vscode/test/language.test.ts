@@ -1036,3 +1036,263 @@ test('固定seedの数値区切り欠落と後続命令をネイティブCLIで�
   assert(checked > 5000, 'Insufficient malformed numeric coverage');
   assert.equal(await checkSource(cli, results.join('\n'), new AbortController().signal), undefined);
 });
+
+test('範囲外文字コードを含む代替命令列で確定済みの引数境界を狭めない', async () => {
+  const partial = '0120060102003999200020200';
+  const restored = completedSource(partial, 1, '010');
+  assert.equal(restored, '01020060102003999200020200');
+  assert.equal((await checkSource(cli, restored, new AbortController().signal))?.code, '3064');
+  const converted = completedSource(partial, 1, '020');
+  assert.equal(converted, '020200020200');
+  assert.equal(await checkSource(cli, converted, new AbortController().signal), undefined);
+});
+
+test('裸のHALTの直後で区切りと重なる命令の接頭辞を補完する', async () => {
+  const completed = completedSource('0002000000', 4, '210');
+  assert.equal(completed, '000210200000000');
+  assert.equal(await checkSource(cli, completed, new AbortController().signal), undefined);
+  assert.equal(completionRange(scan('000200000'), 4), undefined, 'A valid HALT separator is not a prefix');
+});
+
+test('範囲外の文字列候補が独立した命令とコメントの境界を横切る場合は後続入力を保持する', async () => {
+  const suffix = '804200901200 900200 x 000901200';
+  for (const [prefix, opcode, expected] of [
+    ['0', '020', '020200' + suffix],
+    ['0', '010', '010200297298200' + suffix],
+    ['01', '010', '010200297298200' + suffix],
+  ] as const) {
+    const source = prefix + suffix;
+    assert.equal(completedSource(source, prefix.length, opcode), expected);
+    assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined);
+  }
+});
+
+test('区切り欠落の空文字列はテンプレートとは別の補完として復元できる', async () => {
+  for (const prefix of ['0', '01']) {
+    for (const suffix of ['', '020200', '900200 コメント\n020200', '804200901200 900200 x 000901200']) {
+      const source = prefix + '200' + suffix;
+      const expected = '010200200' + suffix;
+      const edits = completionEdits(scan(source), prefix.length);
+      assert(edits.some((edit) => edit.instruction[0] === '010' && edit.alternative && !edit.snippet &&
+        source.slice(0, edit.start) + edit.text + source.slice(edit.end) === expected), source);
+      assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined);
+    }
+  }
+});
+
+test('区切りのある部分文字列でも無効な推定引数は後続命令とコメントを隠さない', async () => {
+  const suffix = '804200901200 900200 x 000901200';
+  const source = '0200' + suffix;
+  const converted = completedSource(source, 1, '020');
+  assert.equal(converted, '020200' + suffix);
+  assert.equal(await checkSource(cli, converted, new AbortController().signal), undefined);
+});
+
+test('補完後の命令境界でジャンプ先を検証し、範囲外の文字列候補に後続命令を消させない', async () => {
+  for (const [previous, address] of [
+    ['', '0'], ['', '6'], ['', '24'], ['', '38'],
+    ['900200 あ🐈\n', '15'], ['900200 あ🐈\n', '21'], ['900200 あ🐈\n', '39'],
+    ['020200', '6'], ['020200', '12'],
+  ] as const) {
+    const suffix = '803200901200901200700200990' + address + '200';
+    const source = previous + '0' + suffix;
+    const expected = previous + '020200' + suffix;
+    const converted = completedSource(source, previous.length + 1, '020');
+    assert.equal(converted, expected, source);
+    assert.equal(await checkSource(cli, converted, new AbortController().signal), undefined, source);
+  }
+});
+
+test('ジャンプ先が補完候補の実際の長さと一致する場合にだけ後続命令を検証済みとする', async () => {
+  const suffix = '8032009012009012007002009906200';
+  const source = '0' + suffix;
+  const edits = completionEdits(scan(source), 1);
+  assert(edits.some((edit) => edit.instruction[0] === '020' && edit.end === 1 && !edit.unverified));
+  const template = edits.find((edit) => edit.instruction[0] === '010' && edit.end === 1 && edit.snippet && !edit.unverified);
+  assert.equal(template, undefined, 'The longer string template would move the target inside its argument');
+  assert.equal((await checkSource(cli, '010200297298200' + suffix, new AbortController().signal))?.code, '4700');
+
+  const emptySuffix = '8032009012009012007002009909200';
+  const emptySource = '0200' + emptySuffix;
+  const emptyEdit = completionEdits(scan(emptySource), 1).find((edit) =>
+    edit.instruction[0] === '010' && !edit.snippet && emptySource.slice(0, edit.start) +
+      edit.text + emptySource.slice(edit.end) === '010200200' + emptySuffix);
+  assert(emptyEdit, 'The empty string is shorter than the default string template');
+  assert.equal(await checkSource(cli, '010200200' + emptySuffix, new AbortController().signal), undefined);
+});
+
+test('空文字列の区切りを補う場合もジャンプ先を復元後の実際の位置で検証する', async () => {
+  for (const suffix of ['0202007002009909200', '2102007002009909200']) {
+    const source = '0200' + suffix;
+    const edits = completionEdits(scan(source), 1);
+    const restored = edits.find((edit) => edit.instruction[0] === '010' && edit.alternative && !edit.snippet &&
+      source.slice(0, edit.start) + edit.text + source.slice(edit.end) === '010200200' + suffix);
+    assert(restored, source);
+    assert.equal(await checkSource(cli, '010200200' + suffix, new AbortController().signal), undefined);
+  }
+  // A target inside the restored literal is not independently safe.
+  const invalid = '02000202007002009907200';
+  const edits = completionEdits(scan(invalid), 1);
+  assert(!edits.some((edit) => edit.instruction[0] === '010' && edit.alternative && !edit.snippet && !edit.unverified));
+  assert(edits.some((edit) => edit.instruction[0] === '010' && edit.alternative && !edit.snippet && edit.unverified));
+});
+
+test('文字コードのためジャンプ先を検証できない場合は後続を保持する未検証の候補を返す', async () => {
+  const suffix = '8032009012009012007002009900200';
+  for (const encoding of ['shiftjis', 'windows1252']) {
+    const source = '0' + suffix;
+    const edits = completionEdits(scan(source), 1, encoding).filter((edit) => edit.instruction[0] === '020');
+    const conservative = edits.find((edit) => !edit.alternative);
+    assert(conservative?.replacesInferredOperand, encoding + ': inferred operand replacement must be identified');
+    const preserving = edits.find((edit) => edit.end === 1 && edit.alternative && edit.unverified && edit.preservesSuccessor);
+    assert(preserving, encoding + ': an unverified but non-destructive alternative is required');
+    const restored = source.slice(0, preserving.start) + preserving.text + source.slice(preserving.end);
+    assert.equal(restored, '020200' + suffix);
+    assert.equal(await checkSource(cli, restored, new AbortController().signal), undefined);
+  }
+});
+
+test('前方の無関係な構文エラーがあっても後続入力を保持する未検証の候補を返す', async () => {
+  const previous = '999200\n';
+  const suffix = '8032009012009012007002009907200';
+  const source = previous + '0' + suffix;
+  const edits = completionEdits(scan(source), previous.length + 1).filter((edit) => edit.instruction[0] === '020');
+  const conservative = edits.find((edit) => !edit.alternative);
+  assert(conservative?.replacesInferredOperand);
+  const preserving = edits.find((edit) => edit.end === previous.length + 1 && edit.alternative && edit.unverified && edit.preservesSuccessor);
+  assert(preserving);
+  const restored = source.slice(0, preserving.start) + preserving.text + source.slice(preserving.end);
+  assert.equal(restored, previous + '020200' + suffix);
+  assert.equal((await checkSource(cli, restored, new AbortController().signal))?.raw, '40009991');
+});
+
+test('空文字列の代替候補はジャンプ先を検証できない場合も保持して未検証と明示する', () => {
+  const suffix = '2102007002009909200';
+  const source = '0200' + suffix;
+  const edits = completionEdits(scan(source), 1, 'shiftjis');
+  const preserving = edits.find((edit) => edit.instruction[0] === '010' && edit.alternative && edit.unverified &&
+    !edit.snippet && edit.preservesSuccessor && source.slice(0, edit.start) + edit.text + source.slice(edit.end) === '010200200' + suffix);
+  assert(preserving);
+});
+
+test('範囲外の文字列候補が後続命令を横切り、その後に別のエラーがあっても保持する選択肢を失わない', async () => {
+  for (const [suffix, validOpcode] of [
+    ['8032009012009012007002009906200', '020'],
+    ['804200901200 900200 x 000901200', '020'],
+    ['80320090120090120070020099015200', '010'],
+  ] as const) {
+    for (const prefix of ['0', '0200', '01', '01200']) {
+      if (prefix.startsWith('01') && validOpcode !== '010') continue;
+      const offset = prefix.startsWith('01') ? 2 : 1;
+      const template = instructionSnippet(instructions.find(([opcode]) => opcode === validOpcode)!).replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '');
+      const expected = template + suffix;
+      assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined, expected);
+      for (const trailing of ['\n999200', '\n500', '\n?']) {
+        const source = prefix + suffix + trailing;
+        for (const encoding of ['utf8', 'utf8bom', 'shiftjis']) {
+          const edits = completionEdits(scan(source), offset, encoding).filter((edit) => edit.instruction[0] === validOpcode);
+          const preserving = edits.find((edit) => edit.end === prefix.length && edit.snippet &&
+            edit.unverified && edit.preservesSuccessor);
+          assert(preserving?.alternative, source + ' / ' + encoding);
+          assert.equal(source.slice(0, preserving.start) + template + source.slice(preserving.end), expected + trailing);
+          for (const destructive of edits.filter((edit) => edit.end > prefix.length)) {
+            assert(destructive.replacesInferredOperand && !destructive.preservesSuccessor, source + ' / ' + encoding);
+          }
+        }
+        const diagnosis = await checkSource(cli, expected + trailing, new AbortController().signal);
+        assert(diagnosis && diagnosis.position > expected.length, diagnosis?.raw);
+      }
+    }
+  }
+});
+
+test('後続の構文が完結しない場合、空文字列を保持する候補も検証済みとしない', () => {
+  for (const suffix of ['8032009012009012007002009909200', '2102007002009909200', '5002009901200']) {
+    const source = '0200' + suffix + '\n999200';
+    const candidate = completionEdits(scan(source), 1).find((edit) =>
+      edit.instruction[0] === '010' && !edit.snippet && source.slice(0, edit.start) +
+      edit.text + source.slice(edit.end) === '010200200' + suffix + '\n999200');
+    assert(candidate?.unverified && candidate.preservesSuccessor, source);
+  }
+});
+
+test('局所的に一致する文字列の終端でも後続全体が未完なら保持候補を検証済みとしない', () => {
+  for (const prefix of ['0', '01', '0200', '01200']) {
+    for (const suffix of ['2102007002009909200', '210200', '5002009901200999200']) {
+      const source = prefix + suffix + '\n999200';
+      const offset = prefix.startsWith('01') ? 2 : 1;
+      for (const opcode of offset === 2 ? ['010'] : ['010', '020']) {
+        const candidate = completionEdits(scan(source), offset).find((edit) =>
+          edit.instruction[0] === opcode && edit.snippet && edit.end === prefix.length);
+        assert(candidate?.unverified && candidate.preservesSuccessor, source + ' / ' + opcode);
+      }
+    }
+  }
+});
+
+test('裸HALTが重なる接頭辞の補完は後方の別エラーでも正常な後続の桁を消さない', async () => {
+  for (const [previous, prefix, suffix, opcode] of [
+    ['', '0', '000000210200', '020'],
+    ['', '0', '000000200600200', '040'],
+    ['000', '2', '000000', '210'],
+    ['000', '2', '000200', '210'],
+  ] as const) {
+    const trailing = '\n999200';
+    const source = previous + prefix + suffix + trailing;
+    const expected = previous + opcode + '200' + suffix + trailing;
+    const preserving = completedSource(source, previous.length + prefix.length, opcode);
+    assert.equal(preserving, expected, source);
+    const diagnosis = await checkSource(cli, preserving, new AbortController().signal);
+    assert.equal(diagnosis?.raw, '4000999' + (expected.length - trailing.length + 2));
+  }
+  // A greedy valid HALT separator still owns its digits when both parses
+  // reach the same later error.
+  assert.deepEqual(completionEdits(scan('000200000\n999200'), 4), []);
+});
+
+test('数値の終端と後続命令が重なる場合、別の構文エラーでも保持する候補を失わない', async () => {
+  for (const [stem, caret, value, suffix] of [
+    ['502009901', 2, '1', '600200'],
+    ['509901', 2, '1', '805200'],
+    ['59900', 1, '0', '000'],
+    ['5200990', 1, '1', '800200'], // Missing value: use the template default.
+  ] as const) {
+    for (const previous of ['', '020200\n']) {
+      for (const trailing of ['\n999200', '\n500', '\n?']) {
+        const source = previous + stem + suffix + trailing;
+        const boundary = previous.length + stem.length;
+        const candidates = completionEdits(scan(source), previous.length + caret);
+        for (const opcode of ['500', '501']) {
+          const edits = candidates.filter((edit) => edit.instruction[0] === opcode);
+          const preserving = edits.find((edit) => edit.end === boundary && edit.preservesSuccessor);
+          assert(preserving?.unverified, source + ' / ' + opcode);
+          const replacement = preserving.text.replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '');
+          const expected = previous + opcode + '200' + (opcode === '500' ? '990' + value + '200' : '') + suffix;
+          assert.equal(source.slice(0, preserving.start) + replacement + source.slice(preserving.end),
+            expected + trailing, source);
+          assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined);
+          const diagnosis = await checkSource(cli, expected + trailing, new AbortController().signal);
+          assert(diagnosis && diagnosis.position > expected.length, diagnosis?.raw);
+          if (opcode === '501') {
+            assert.equal(edits[0], preserving, 'Prefer preserving the successor when removing the operand');
+            assert(edits.some((edit) => edit.end > boundary && edit.replacesInferredOperand && !edit.preservesSuccessor),
+              'Separately identify the destructive interpretation');
+          }
+        }
+      }
+    }
+  }
+  // A recognized command with both real separators is still authoritative;
+  // another line's error is not evidence that its number was meant as code.
+  for (const trailing of ['', '\n999200', '\n?', '020200\n999200', '901200x901200\n999200']) {
+    const source = '5002009901600200' + trailing;
+    const candidates = completionEdits(scan(source), 2);
+    const push = candidates.filter((edit) => edit.instruction[0] === '500');
+    const pop = candidates.filter((edit) => edit.instruction[0] === '501');
+    assert.equal(push.length, 1, source);
+    assert.equal(pop.length, 1, source);
+    assert.equal(push[0]?.end, 3);
+    assert.equal(pop[0]?.end, 16);
+    assert(!pop[0]?.preservesSuccessor, source);
+  }
+});

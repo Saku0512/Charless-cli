@@ -226,6 +226,25 @@ class Formatter(unittest.TestCase):
                 self.assertEqual(self.invoke("72", path.name), before)
                 self.assertEqual(self.invoke("66", path.name), staged)
 
+    def test_write_back_failure_does_not_append_to_source_alias(self):
+        for raw, args, hardlink in ((b"5009901200", ("66", "77", self.source), False),
+                                   (b"000", ("66", "77", self.source, "other.63"), True)):
+            with self.subTest(args=args):
+                self.source.write_bytes(raw)
+                alias = self.cwd / "redirect" if hardlink else self.source
+                if hardlink:
+                    os.link(self.source, alias)
+                try:
+                    with alias.open("ab") as sink:
+                        result = subprocess.run([str(CLI), *map(str, args)], cwd=self.cwd,
+                                                stdout=subprocess.PIPE, stderr=sink, timeout=10)
+                    self.assertEqual((result.returncode, result.stdout), (1, b""))
+                    self.assertEqual(self.source.read_bytes(), raw)
+                    self.assertTrue(alias.samefile(self.source))
+                finally:
+                    if hardlink:
+                        alias.unlink()
+
     def test_write_arguments(self):
         name = self.source.name
         self.source.write_bytes(b"000")
@@ -463,6 +482,20 @@ class Formatter(unittest.TestCase):
         finally:
             subprocess.run(["/bin/chmod", "-N", self.cwd], check=True, timeout=10)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS parent ACL protection")
+    def test_parent_acl_that_grants_child_deletion_is_unsafe(self):
+        self.source.write_bytes(b"210200000")
+        original = self.source.stat()
+        subprocess.run(["/bin/chmod", "+a", "everyone allow delete_child", self.cwd],
+                       check=True, timeout=10)
+        try:
+            self.invoke("66", "77", self.source.name, error=b"20070000")
+            self.assertEqual(self.source.stat().st_ino, original.st_ino)
+            self.assertEqual(self.source.read_bytes(), b"210200000")
+            self.assertEqual(list(self.cwd.iterdir()), [self.source])
+        finally:
+            subprocess.run(["/bin/chmod", "-N", self.cwd], check=True, timeout=10)
+
     @unittest.skipUnless(sys.platform == "linux", "Linux directory permissions")
     def test_searchable_parent(self):
         self.source.write_bytes(b"210200000")
@@ -470,6 +503,27 @@ class Formatter(unittest.TestCase):
         try:
             if os.access(self.cwd, os.R_OK):
                 self.skipTest("privileged user can still list the directory")
+            self.invoke("66", "77", str(self.source))
+            self.assertEqual(self.source.read_bytes(), b"210200\n000\n")
+        finally:
+            self.cwd.chmod(0o700)
+        self.assertEqual(list(self.cwd.iterdir()), [self.source])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX parent protection")
+    def test_unsafe_shared_parent_rejects_changes_but_not_noop(self):
+        self.source.write_bytes(b"210200000")
+        original = self.source.stat()
+        self.cwd.chmod(0o777)
+        try:
+            self.invoke("66", "77", str(self.source), error=b"20070000")
+            self.assertEqual(self.source.stat().st_ino, original.st_ino)
+            self.assertEqual(self.source.read_bytes(), b"210200000")
+            self.assertEqual(list(self.cwd.iterdir()), [self.source])
+            self.source.write_bytes(b"210200\n000\n")
+            self.invoke("66", "77", str(self.source))
+            self.assertEqual(self.source.stat().st_ino, original.st_ino)
+            self.source.write_bytes(b"210200000")
+            self.cwd.chmod(0o1777)
             self.invoke("66", "77", str(self.source))
             self.assertEqual(self.source.read_bytes(), b"210200\n000\n")
         finally:

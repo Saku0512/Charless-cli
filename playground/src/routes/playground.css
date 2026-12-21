@@ -80,10 +80,11 @@ summary {
   transition: background 0.15s;
 }
 button:not(:disabled):not([aria-disabled='true']):hover,
-summary:hover {
+summary:not([aria-disabled='true']):hover {
   background: var(--hover);
 }
 button:disabled,
+summary[aria-disabled='true'],
 .debug-bar button[aria-disabled='true'] {
   opacity: 0.45;
   cursor: default;
@@ -162,6 +163,7 @@ main {
   flex-direction: column;
 }
 .toolbar {
+  flex-wrap: wrap;
   padding: 26px 0 20px;
   gap: 17px;
 }
@@ -586,6 +588,8 @@ footer span:last-child {
   bottom: 30px;
   left: 50%;
   transform: translateX(-50%);
+  max-width: calc(100% - 20px);
+  overflow-wrap: anywhere;
   color: white;
   background: #292c3e;
   padding: 12px 18px;

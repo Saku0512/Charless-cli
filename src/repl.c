@@ -17,17 +17,17 @@
 #endif
 #include "run.h"
 #include "utils.h"
+#include "output_guard.h"
 #include "vm.h"
+#ifdef __linux__
+#include "../runtime/linux_input.h"
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <signal.h>
 #include <string.h>
 
 #define STEP_LIMIT 1000000
-
-// Linux N_TTY keeps 4095 bytes plus the delimiter in canonical mode.
-// At 4095 we cannot distinguish a complete line from a truncated prefix.
-#define CANONICAL_BOUNDARY 4095
 
 // Only the CLI owns stdin. Never let a VM read through a line boundary,
 // including when the operand is malformed or the decoder skips whitespace.
@@ -146,8 +146,9 @@ typedef struct {
     int input_tty, prompt, discard;
 #ifdef __linux__
     tcflag_t terminal_flags;
+    int bad_record;
 #endif
-    unsigned char bytes[4096];
+    unsigned char bytes[LINUX_CANONICAL_RECORD_LIMIT + 1];
     size_t next, end;
     int eof;
 } Line;
@@ -183,7 +184,21 @@ static int read_byte(Line *line, int *c) {
         }
         line->next = 0;
         line->end = (size_t)n;
+#ifdef __linux__
+        line->bad_record = linux_canonical_record_ambiguous(line->terminal_flags, line->end);
+#endif
     }
+#ifdef __linux__
+    // Validate the whole kernel record, including one preserved by
+    // cancellation, before a quoted LF can split it into apparent lines.
+    if (line->bad_record) {
+        if (interrupt_pending()) return ERR_INTERRUPTED;
+        line->bad_record = 0;
+        line->next = line->end;
+        line->discard = 0;
+        return ERR_TERMINAL_LINE;
+    }
+#endif
     *c = line->bytes[line->next++];
     return interrupt_pending() ? ERR_INTERRUPTED : 0;
 }
@@ -227,12 +242,26 @@ static int cancel_canonical_input(Line *line, int keep_complete_source) {
             line->eof = 1;
             return ERR_INTERRUPTED;
         }
-        if (line->bytes[n - 1] == '\n') {
+        int bad_record = linux_canonical_record_ambiguous(line->terminal_flags, (size_t)n);
+        if (bad_record) {
             if (keep_complete_source) {
-                // Keep this complete command for the next source prompt.
+                // Never expose even a suffix of an ambiguous kernel record.
+                // The next source read rejects the whole retained record.
                 line->next = 0;
                 line->end = (size_t)n;
+                line->bad_record = 1;
             }
+            return ERR_INTERRUPTED;
+        }
+
+        // A quoted LF is a REPL delimiter even though N_TTY can return
+        // further logical lines in the same read. Apply the same first-LF
+        // cancellation rule as for bytes already in the read-ahead buffer.
+        unsigned char *lf = memchr(line->bytes, '\n', (size_t)n);
+        if (lf) {
+            line->next = keep_complete_source ? 0 : (size_t)(lf - line->bytes) + 1;
+            line->end = (size_t)n;
+            line->bad_record = 0;
             return ERR_INTERRUPTED;
         }
         // As in read_line, VEOF after text splits a read, not a line.
@@ -244,6 +273,16 @@ static int cancel_canonical_input(Line *line, int keep_complete_source) {
 #endif
 
 static int discard_cancelled_input(Line *line, int c, int prompt) {
+#ifdef __linux__
+    if (line->bad_record) {
+        // This record was already read in full. Don't consume another
+        // record trying to find its newline after cancellation.
+        line->bad_record = 0;
+        line->next = line->end;
+        line->discard = 0;
+        return ERR_INTERRUPTED;
+    }
+#endif
     if (c == '\n') {
         line->discard = 0;
         return ERR_INTERRUPTED;
@@ -335,7 +374,7 @@ static int read_line(Line *line, int prompt) {
         if (c == EOF || c == '\n') {
 #ifdef __linux__
             // Check the raw line before stripping CR, trimming or executing 63.
-            if ((line->terminal_flags & ICANON) && line->size >= CANONICAL_BOUNDARY)
+            if ((line->terminal_flags & ICANON) && line->size >= LINUX_CANONICAL_RECORD_LIMIT)
                 return ERR_TERMINAL_LINE;
 #endif
             if (c == '\n' && line->size && line->data[line->size - 1] == '\r')
@@ -482,29 +521,38 @@ static Diagnostic execute_line(VM *vm, Line *line) {
 // program output, a diagnostic must survive an interrupt without replaying
 // any bytes already written. A broken sink is still fatal.
 static int report_diagnostic(Diagnostic d) {
-#ifdef _WIN32
-    return fprintf(stderr, CHARLESS_DIAGNOSTIC_FORMAT,
-                   d.code, d.opcode, d.position) < 0 || fflush(stderr);
-#else
     char message[64];
     int len = snprintf(message, sizeof message, CHARLESS_DIAGNOSTIC_FORMAT,
                        d.code, d.opcode, d.position);
     if (len < 0 || (size_t)len >= sizeof message) return -1;
+#ifndef _WIN32
+    // The SIGINT handler closes a cancellable I/O duplicate. Release it
+    // before locking stderr, in case stdout and stderr share a regular inode.
+    release_io();
+#endif
+    int regular;
+    if (!begin_guarded_record(stderr, (uintmax_t)len, &regular)) return -1;
+    int ok = 1;
+#ifdef _WIN32
+    // Preserve the native diagnostic line endings.
+    ok = fputs(message, stderr) >= 0 && !fflush(stderr);
+#else
     size_t sent = 0;
     const int pending_interrupt = interrupt_pending();
     while (sent < (size_t)len) {
         ssize_t n = write(STDERR_FILENO, message + sent, (size_t)len - sent);
         if (n > 0) sent += (size_t)n;
-        else if (n == 0 || errno != EINTR) return -1;
+        else if (n == 0 || errno != EINTR) { ok = 0; break; }
         // Consume interrupts during a write retry. An interrupt already
         // pending on entry still belongs to the next source read.
         if (sent < (size_t)len && !pending_interrupt) clear_interrupt();
     }
-    return 0;
 #endif
+    return !finish_guarded_record(stderr, regular, ok);
 }
 
 int run_interactive(int argc) {
+    if (!control_streams_safe()) return EXIT_FAILURE;
     if (argc != 2) fail(ERR_RUN_MODE);
     Line line = {0};
 #ifdef _WIN32
@@ -538,7 +586,7 @@ int run_interactive(int argc) {
         if (status == EOF) break;
         if (status) {
             d.code = status;
-            if (status == ERR_TERMINAL_LINE) d.position = CANONICAL_BOUNDARY;
+            if (status == ERR_TERMINAL_LINE) d.position = LINUX_CANONICAL_RECORD_LIMIT;
         } else {
             char *token;
             char *nul = memchr(line.data, 0, line.size);

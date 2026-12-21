@@ -7,6 +7,14 @@ static char output[32];
 static size_t used;
 static int reject_write;
 static int flush_calls;
+static int read_failure;
+static int read_calls_after_failure;
+
+static int read_until_failure(void) {
+    if (*input) return (unsigned char)*input++;
+    if (read_calls_after_failure++) return EOF;
+    return read_failure;
+}
 
 static int read_byte(void) { return *input ? (unsigned char)*input++ : EOF; }
 static int write_byte(int c) {
@@ -99,6 +107,31 @@ int main(void) {
     assert(used == 3 && !memcmp(output, "42\n", 3));
     vm_destroy(a);
     free_program(&next);
+    // A failed read, even after a complete-looking token, must not push
+    // anything, create a string block, or advance the instruction.
+    for (int op = 100; op <= 102; ++op) {
+        char source[32];
+        snprintf(source, sizeof source, "50020099042200%d200", op);
+        assert(!parse_program(&p, source).code);
+        for (size_t i = 0; i < 2; ++i) {
+            input = op == 101 ? "123" : "297";
+            read_failure = i ? VM_READ_TERMINAL_LINE : VM_READ_ERROR;
+            read_calls_after_failure = 0;
+            a = vm_create(&p, read_until_failure, write_byte);
+            assert(a && vm_step(a) == VM_RUNNING);
+            assert(vm_step(a) == VM_ERROR && vm_step(a) == VM_ERROR);
+            Diagnostic err = vm_location(a);
+            assert(err.code == (i ? ERR_TERMINAL_LINE : ERR_INPUT) &&
+                   err.opcode == op && err.position == 15);
+            assert(vm_depth(a) == 1 && vm_stack(a, 0, buffer, sizeof buffer) &&
+                   !strcmp(buffer, "42"));
+            assert(!vm_block(a, 0, &count));
+            assert(read_calls_after_failure == 1);
+            vm_destroy(a);
+        }
+        free_program(&p);
+    }
+
     // Output failure must not release the operand or advance the instruction.
     const char *programs[] = {
         "50020099042200020200", "50020099065200040200", "102200030200",

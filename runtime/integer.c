@@ -4,6 +4,12 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "../src/diagnostic.h"
+#include "../src/input.h"
+
+#if !defined(CHARLESS_PORTABLE) && !defined(CHARLESS_PE64)
+#define CHARLESS_LINUX_NATIVE_INPUT
+#include "linux_input.h"
+#endif
 
 #if defined(CHARLESS_PE64) && !defined(CHARLESS_PORTABLE)
 #define CRT __attribute__((ms_abi))
@@ -17,7 +23,25 @@ typedef struct {
     int (CRT *read_char)(void);
     int (CRT *write_char)(int);
     int (CRT *flush)(void *); // optional; native passes fflush(NULL)
+#ifdef CHARLESS_LINUX_NATIVE_INPUT
+    LinuxInput *input;
+    ssize_t (*read_fd)(int, void *, size_t);
+    int (*attributes)(int, struct termios *);
+#endif
 } Services;
+
+static int read_input(const Services *io) {
+#ifdef CHARLESS_LINUX_NATIVE_INPUT
+    // The ELF runtime owns the same canonical-record adapter as 63 72.
+    return read_linux_input(io->input, io->read_fd, io->attributes);
+#else
+    return io->read_char();
+#endif
+}
+
+static int input_error(int c) {
+    return c == VM_READ_TERMINAL_LINE ? ERR_TERMINAL_LINE : ERR_INPUT;
+}
 
 // Each stack slot and initialized variable owns its value. Decimal digits
 // are stored least significant first. Zero has no digits and no sign.
@@ -102,10 +126,10 @@ static bool space(int c) {
 
 static int read_integer(const Services *io, uintptr_t *slot) {
     int c;
-    do { c = io->read_char(); } while (space(c));
+    do { c = read_input(io); } while (space(c));
     bool negative = c == '-';
-    if (negative || c == '+') c = io->read_char();
-    if (c < '0' || c > '9') return ERR_INPUT;
+    if (negative || c == '+') c = read_input(io);
+    if (c < '0' || c > '9') return input_error(c);
 
     size_t capacity = 32;
     Integer *n = create(io, capacity);
@@ -124,11 +148,11 @@ static int read_integer(const Services *io, uintptr_t *slot) {
             n = larger;
         }
         n->digit[n->len++] = c - '0';
-        c = io->read_char();
+        c = read_input(io);
     } while (c >= '0' && c <= '9');
     if (c != EOF && !space(c)) {
         io->release(n);
-        return ERR_INPUT;
+        return input_error(c);
     }
     for (size_t i = 0; i < n->len / 2; ++i) {
         unsigned char temp = n->digit[i];
@@ -309,13 +333,14 @@ static int read_bytes(const Services *io, int op, uintptr_t *arg) {
     size_t n = 0;
     bool overflow = false;
     int c;
-    do { c = io->read_char(); } while (space(c));
-    if (c == EOF) return ERR_INPUT;
-    while (c != EOF && !space(c)) {
+    do { c = read_input(io); } while (space(c));
+    if (c < 0) return input_error(c);
+    while (c >= 0 && !space(c)) {
         if (n < sizeof token) token[n++] = (unsigned char)c;
         else overflow = true;
-        c = io->read_char();
+        c = read_input(io);
     }
+    if (c < 0 && c != EOF) return input_error(c);
     if (overflow) return ERR_INPUT;
 
     size_t pos = 0, used = 0;

@@ -10,6 +10,15 @@ install_charless() (
         command -v "$tool" >/dev/null || { echo "Missing command: $tool" >&2; exit 1; }
     done
     bin=$CHARLESS_PREFIX/bin
+    license=$CHARLESS_PREFIX/share/licenses/Charless/LICENSE
+    # Both leaf names denote files, not directories or indirections. Check
+    # them before changing either destination (including on an upgrade).
+    for file in "$bin/63" "$license"; do
+        if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
+            echo "Cannot install Charless: $file is not a regular file." >&2
+            exit 1
+        fi
+    done
     tmp=$(mktemp -d)
     staged=
     trap 'rm -rf "$tmp"; if [ -n "$staged" ]; then rm -f "$staged"; fi' EXIT
@@ -37,7 +46,7 @@ install_charless() (
     mkdir -p "$bin"
     staged=$(mktemp "$bin/.63-XXXXXX")
     install -m 755 "$tmp/63" "$staged"
-    install -Dm 644 "$tmp/LICENSE" "$CHARLESS_PREFIX/share/licenses/Charless/LICENSE"
+    install -DTm 644 "$tmp/LICENSE" "$license"
     mv -fT "$staged" "$bin/63"
     staged=
     echo "Installed $bin/63"

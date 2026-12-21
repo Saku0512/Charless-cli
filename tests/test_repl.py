@@ -33,6 +33,7 @@ class Repl(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.cwd = Path(tmp.name)
+        self.terminal_slaves = {}
 
     def session(self, lines, out=b"", err=b"", *, ending=b"\n", final=True):
         data = ending.join(lines) + (ending if final else b"")
@@ -107,6 +108,79 @@ class Repl(unittest.TestCase):
     def test_loop_budget_recovers_in_pipes(self):
         self.session([ONE, LOOP, PRINT, LOOP, VALUE + PRINT], b"1\n42\n",
                      b"61027001\n61027001\n")
+
+    def test_malformed_arguments_do_not_append_to_candidate(self):
+        source = self.cwd / "candidate.63"
+        source.write_bytes(b"000")
+        with source.open("ab") as sink:
+            p = subprocess.run([CLI, "69", str(source)], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=sink, timeout=5)
+        self.assertEqual((p.returncode, p.stdout), (1, b""))
+        self.assertEqual(source.read_bytes(), b"000")
+
+    def test_control_file_cannot_alias_output(self):
+        original = b"210200\n"
+        control = self.cwd / "control"
+        alias = self.cwd / "alias"
+        for stream in ("stdout", "stderr"):
+            for hardlink in (True, False):
+                with self.subTest(stream=stream, hardlink=hardlink):
+                    control.write_bytes(original)
+                    if hardlink:
+                        os.link(control, alias)
+                    try:
+                        # The output instruction would append another line to
+                        # the very file supplying source code and runtime data.
+                        if stream == "stderr":
+                            control.write_bytes(b"bad\n")
+                        before = control.read_bytes()
+                        with control.open("rb") as inp, (alias if hardlink else control).open("ab") as out:
+                            options = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, stream: out}
+                            # Bound an unfixed self-feeding diagnostic loop on POSIX.
+                            if os.name == "posix":
+                                import resource
+                                def limit():
+                                    resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+                                options["preexec_fn"] = limit
+                            p = subprocess.run([CLI, "69"], stdin=inp, timeout=3, **options)
+                        self.assertEqual(p.returncode, 1)
+                        self.assertEqual(control.read_bytes(), before)
+                    finally:
+                        if hardlink:
+                            alias.unlink()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX diagnostic byte budget")
+    def test_diagnostic_size_limit_never_partially_appends(self):
+        import resource
+        sink = self.cwd / "diagnostic"
+        sink.write_bytes(b"old")
+        def limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+        with sink.open("ab") as err:
+            p = subprocess.run([CLI, "69"], input=b"bad\n", stdout=subprocess.PIPE,
+                               stderr=err, timeout=5, preexec_fn=limit)
+        self.assertEqual((p.returncode, p.stdout), (1, b""))
+        self.assertEqual(sink.read_bytes(), b"old")
+
+    def test_diagnostic_respects_independent_lock(self):
+        sink = self.cwd / "diagnostic"
+        sink.write_bytes(b"old")
+        with sink.open("r+b") as holder, sink.open("ab") as err:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+                unlock = lambda: msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.lockf(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                unlock = lambda: fcntl.lockf(holder, fcntl.LOCK_UN)
+            try:
+                p = subprocess.run([CLI, "69"], input=b"bad\n", stdout=subprocess.PIPE,
+                                   stderr=err, timeout=5)
+                self.assertEqual((p.returncode, p.stdout), (1, b""))
+            finally:
+                unlock()
+        self.assertEqual(sink.read_bytes(), b"old")
 
     def pipe_process(self, command=None, stderr=subprocess.PIPE, **options):
         p = subprocess.Popen(command or [CLI, "69"], cwd=self.cwd, stderr=stderr,
@@ -433,6 +507,7 @@ class Repl(unittest.TestCase):
 
         p = subprocess.Popen([CLI, "69"], stdin=slave, stdout=slave, stderr=slave,
                              cwd=self.cwd, preexec_fn=take_terminal if controlling else None)
+        self.terminal_slaves[p.pid] = slave
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
 
@@ -488,12 +563,47 @@ class Repl(unittest.TestCase):
         os.write(master, b"\x04")
         self.assertEqual(p.wait(timeout=5), 0)
 
-    def queue_vintr(self, p, master, pending, following=b""):
-        # Do not let the REPL read the VEOF record before SIGINT is pending.
+    def wait_terminal_batch(self, p, data, *, vintr):
+        import array
+        import fcntl
+        import termios
+        import time
+
+        # These fixtures enqueue only complete canonical records, with VEOF
+        # and VLNEXT (which quotes LF). Neither control byte is returned.
+        # The PTY master's write may return before the asynchronous Linux
+        # line discipline has received all bytes or generated SIGINT.
+        expected = len(data.replace(b"\x04", b"").replace(b"\x16", b""))
+        deadline = time.monotonic() + 10
+        sigint = 1 << (signal.SIGINT - 1)
+        while True:
+            queued = array.array("i", [0])
+            fcntl.ioctl(self.terminal_slaves[p.pid], termios.FIONREAD, queued, True)
+            pending_signals = 0
+            if vintr:
+                for line in Path(f"/proc/{p.pid}/status").read_text().splitlines():
+                    if line.startswith(("SigPnd:", "ShdPnd:")):
+                        pending_signals |= int(line.split()[1], 16)
+            if queued[0] == expected and (not vintr or pending_signals & sigint):
+                return
+            self.assertLess(time.monotonic(), deadline,
+                            (queued[0], expected, pending_signals))
+            time.sleep(0.001)
+
+    def queue_vintr(self, p, master, pending, following=b"", *, terminal=True):
+        # Stop the REPL and don't resume until both complete records and the
+        # interrupt really exist in the kernel. Merely completing os.write()
+        # does not establish that ordering on a busy Linux system.
         p.send_signal(signal.SIGSTOP)
         self.assertTrue(os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1]))
         try:
-            os.write(master, pending + b"\x03" + following)
+            if terminal:
+                os.write(master, pending + b"\x03" + following)
+                self.wait_terminal_batch(p, pending + following, vintr=True)
+            else:
+                os.write(master, pending + following)
+                self.wait_terminal_batch(p, pending + following, vintr=False)
+                p.send_signal(signal.SIGINT)
         finally:
             p.send_signal(signal.SIGCONT)
 
@@ -584,6 +694,63 @@ class Repl(unittest.TestCase):
                     expect(diag + b"\n69> 1\n69> 40009991\n69> ")
                     os.write(master, b"\x04")
                     self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_cancel_quoted_lf_preserves_following_logical_lines(self):
+        # A quoted LF and the subsequent real LF are in the same kernel
+        # record, but they delimit separate REPL lines. A VEOF can also
+        # divide the remaining source command across two kernel reads.
+        for noflush in (False, True):
+            for op in (b"", b"100", b"101", b"102"):
+                for tail in (PRINT + b"\n", PRINT[:2] + b"\x04" + PRINT[2:] + b"\n"):
+                    with self.subTest(noflush=noflush, op=op, tail=tail):
+                        p, master, expect, send = self.terminal(controlling=True, noflush=noflush)
+                        send(ONE)
+                        if op:
+                            os.write(master, op + b"200\n")
+                            expect(op + b"> ")
+                        # For source cancellation, queue an unfinished VEOF
+                        # fragment first so the subsequent LF ends that line.
+                        prefix = b"6\x043" if not op else RESET
+                        pending = prefix + b"\x16\n" + tail + b"999\n"
+                        self.queue_vintr(p, master, pending, terminal=noflush)
+                        diag = b"6102" + (op + b"1" if op else b"0000")
+                        expect(diag + b"\n69> 1\n69> 40009991\n69> ")
+                        os.write(master, b"\x04")
+                        self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_fresh_source_keeps_complete_quoted_lf_before_veof(self):
+        p, master, expect, send = self.terminal(controlling=True, noflush=True)
+        send(ONE)
+        # The kernel record ends at VEOF, but already contains a complete
+        # logical source line and the next line's prefix.
+        self.queue_vintr(p, master, PRINT + b"\x16\n9\x0499\n")
+        expect(b"61020000\n69> 1\n69> 40009991\n69> ")
+        os.write(master, b"\x04")
+        self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(PROBE and sys.platform.startswith("linux"), "Linux interrupt runner")
+    def test_quoted_lf_interrupt_at_read_boundaries(self):
+        import pty
+
+        for mode in ("pending", "veof-read", "veof-consumed", "veof-retry"):
+            for split in (b"", b"\x04"):
+                with self.subTest(mode=mode, split=split):
+                    master, slave = pty.openpty()
+                    self.addCleanup(os.close, master)
+                    self.addCleanup(os.close, slave)
+                    p = self.pipe_process([PROBE, mode], stdin=slave, stdout=subprocess.PIPE)
+                    # veof-consumed interrupts the fourth read, so arrange
+                    # for a separate prefix before the record with quoted LF.
+                    prefix = b"6\x043" if mode == "veof-consumed" else RESET
+                    os.write(master, ONE + b"\n101200\n" + prefix + b"\x16\n" +
+                             PRINT[:2] + split + PRINT[2:] + b"\x16\n999\n\x04")
+                    # The printable command is followed by malformed source
+                    # within the same record, then by an empty-line EOF.
+                    out, err = p.communicate(timeout=5)
+                    self.assertEqual((p.returncode, out, err),
+                                     (0, b"1\n", b"61021011\n40009991\n"))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
     def test_cancel_veof_preserves_empty_line_eof(self):
@@ -678,8 +845,8 @@ class Repl(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical line limit")
     def test_canonical_source_limit_precedes_execution_and_reset(self):
         p, master, expect, send = self.terminal()
-        send(ONE.ljust(4094))
-        for line in (RESET.ljust(4095), ONE.ljust(4095) + b"999", PRINT.ljust(5000)):
+        send(ONE.ljust(4093))
+        for line in (RESET.ljust(4094), RESET.ljust(4095), ONE.ljust(4095) + b"999", PRINT.ljust(5000)):
             send(line, b"61030004095\n")
         send(PRINT, b"1\n")
         send(PRINT, b"50020201\n")
@@ -691,8 +858,8 @@ class Repl(unittest.TestCase):
         p, master, expect, send = self.terminal()
         os.write(master, b"101200020200\n")
         expect(b"101> ")
-        send(b"9" * 4094, b"9" * 4094 + b"\n")
-        for op, value in [(b"100", b"265".ljust(4095)), (b"101", b"9" * 5000),
+        send(b"9" * 4093, b"9" * 4093 + b"\n")
+        for op, value in [(b"100", b"265".ljust(4094)), (b"100", b"265".ljust(4095)), (b"101", b"9" * 5000),
                           (b"102", b"265".ljust(5000))]:
             os.write(master, ONE + op + b"200" + PRINT + b"\n")
             expect(op + b"> ")
@@ -700,6 +867,46 @@ class Repl(unittest.TestCase):
             send(PRINT, b"1\n")
         os.write(master, b"\x04")
         self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_quoted_lf_cannot_split_a_truncated_canonical_record(self):
+        p, master, expect, send = self.terminal()
+        send(ONE)
+        # A quoted LF is data, so this is a SINGLE kernel record. No
+        # apparent command before the quoted LF may execute.
+        os.write(master, b"101200020200\x16\n" + b"1" * 5000 + b"\n" + PRINT + b"\n")
+        expect(b"61030004095\n69> 1\n69> ")
+        send(ONE)
+        os.write(master, b"101200020200\n")
+        expect(b"101> ")
+        # Also exercise VEOF on a record with a quoted LF at the very
+        # end of the retained prefix, followed by a queued real command.
+        os.write(master, b"2" * 4094 + b"\x16\n" + b"3" * 100 + b"\x04" + PRINT + b"\n")
+        expect(b"61031011\n69> 1\n69> ")
+        os.write(master, b"\x04")
+        self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(PROBE and sys.platform.startswith("linux"), "Linux interrupt runner")
+    def test_cancelled_or_retained_ambiguous_record_keeps_next_command(self):
+        import pty
+        import termios
+
+        for mode, prefix, bad, diagnostic in (
+                ("veof-read", ONE + b"\n101200020200\n",
+                 b"2\x16\n" + b"3" * 5000, b"61021011\n"),
+                ("pending", ONE + b"\n" + ONE + b"\n",
+                 PRINT + b"\x16\n" + b"3" * 5000, b"61020000\n61030004095\n")):
+            with self.subTest(mode=mode):
+                master, slave = pty.openpty()
+                self.addCleanup(os.close, master)
+                self.addCleanup(os.close, slave)
+                attrs = termios.tcgetattr(slave)
+                attrs[3] &= ~termios.ECHO
+                termios.tcsetattr(slave, termios.TCSANOW, attrs)
+                p = self.pipe_process([PROBE, mode], stdin=slave, stdout=subprocess.PIPE)
+                os.write(master, prefix + bad + b"\n" + PRINT + b"\n\x04")
+                out, err = p.communicate(timeout=5)
+                self.assertEqual((p.returncode, out, err), (0, b"1\n", diagnostic))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux noncanonical terminal")
     def test_noncanonical_long_lines_are_complete(self):

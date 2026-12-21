@@ -31,35 +31,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
       - name: Determine Windows version
         id: metadata
-        run: |
-          if [[ $GITHUB_REF_TYPE == tag ]]; then
-            if [[ $GITHUB_REF_NAME == *-rc.* ]]; then
-              echo "rc=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
-            else
-              echo "stable=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
-            fi
-          elif [[ $GITHUB_EVENT_NAME != workflow_dispatch ]]; then
-            tag=$(bash scripts/release-tag.sh)
-            if [[ $tag == *-rc.* ]]; then
-              export CHARLESS_RC="$tag"
-              echo "rc=$tag" >> "$GITHUB_OUTPUT"
-              echo "CHARLESS_RC=$tag" >> "$GITHUB_ENV"
-            elif [[ -n $tag ]]; then
-              export CHARLESS_STABLE="$tag"
-              echo "CHARLESS_STABLE=$tag" >> "$GITHUB_ENV"
-              if [[ $(git log -1 --format=%s) == "release: $tag" ]]; then
-                echo "stable=$tag" >> "$GITHUB_OUTPUT"
-              fi
-            fi
-          fi
-          echo "build_tag=${CHARLESS_STABLE:-}" >> "$GITHUB_OUTPUT"
-          version=$(bash windows/version.sh)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          package=$(bash scripts/version.sh)
-          echo "package=$package" >> "$GITHUB_OUTPUT"
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/build-version.sh
 
   desktop:
     needs: version
@@ -118,7 +97,20 @@ jobs:
           CHARLESS_STABLE: ${{ needs.version.outputs.build_tag }}
           CHARLESS_RC: ${{ needs.version.outputs.rc }}
           CHARLESS_GUI: '1'
-        run: make windows-setup
+        run: |
+          make windows-setup
+          before=$(sha256sum dist/Charless-Setup.exe{,.sha256})
+          CHARLESS_GUI=0 make windows-setup
+          # Building the CLI-only edition must not overwrite the release asset.
+          test "$before" = "$(sha256sum dist/Charless-Setup.exe{,.sha256})"
+          (cd dist && sha256sum -c Charless-Setup.exe.sha256 Charless-CLI-Setup.exe.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-cli-only-fixture
+          path: |
+            dist/Charless-CLI-Setup.exe
+            dist/Charless-CLI-Setup.exe.sha256
+          if-no-files-found: error
       - name: Build stable and RC Windows CLI test fixtures
         run: bash tests/test_windows_cli_versions.sh "$RUNNER_TEMP/cli-version-fixtures"
       - uses: actions/upload-artifact@v4
@@ -128,8 +120,11 @@ jobs:
           if-no-files-found: error
       - name: Rehearse the release offline
         run: |
+          bash tests/test_release_range.sh
           bash tests/test_release.sh
+          bash tests/test_release_latest.sh
           bash tests/test_rc.sh
+          bash tests/test_pages.sh
       - uses: actions/upload-artifact@v4
         id: unsigned
         with:
@@ -156,6 +151,10 @@ jobs:
           path: dist
       - uses: actions/download-artifact@v4
         with:
+          name: windows-cli-only-fixture
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
           name: cli-version-fixtures
           path: version-fixtures
       - name: Verify stable and RC embedded Windows versions
@@ -167,6 +166,9 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - run: ./tests/windows.ps1
         shell: pwsh
+      - name: Exercise installer edition transitions and locked files
+        run: ./tests/windows-installer.ps1
+        shell: pwsh
 
   release:
     if: >-
@@ -174,6 +176,12 @@ jobs:
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [build, windows, vm]
     runs-on: ubuntu-latest
+    concurrency:
+      # All publishers share release history and the stable Latest pointer.
+      # Keep pending publishes rather than silently replacing one.
+      group: release-publication
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
       actions: read
@@ -203,6 +211,12 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build.outputs.rc != ''
     needs: [build, windows, vm]
     runs-on: ubuntu-latest
+    concurrency:
+      # Serialize even RC writes: publication can change the paginated
+      # release history a stable publisher is using to choose Latest.
+      group: release-publication
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
       actions: read

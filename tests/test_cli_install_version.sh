@@ -47,3 +47,49 @@ if CHARLESS_REF=refs/tags/v0.0.0-dev CHARLESS_PREFIX="$work/invalid" sh "$root/i
     echo 'Malformed release tag accepted' >&2; exit 1
 fi
 test ! -e "$work/invalid/bin/63"
+# A directory at the exact license destination is not a valid installation.
+# GNU install without -T treats it as a destination directory and can silently
+# create LICENSE/LICENSE. It must leave the existing CLI and directory intact.
+export EXPECTED_URL="https://codeload.github.com/Saku0512/Charless-cli/tar.gz/refs/tags/v1.2.3"
+prefix="$work/install"
+license="$prefix/share/licenses/Charless/LICENSE"
+cp "$prefix/bin/63" "$work/prior-cli"
+rm "$license"
+mkdir "$license"
+printf 'unrelated content\n' > "$license/keep.txt"
+if CHARLESS_REF=v1.2.3 CHARLESS_PREFIX="$prefix" sh "$root/install.sh"; then
+    echo 'Installer accepted a directory instead of the LICENSE file' >&2; exit 1
+fi
+cmp "$prefix/bin/63" "$work/prior-cli"
+test "$(cat "$license/keep.txt")" = 'unrelated content'
+test ! -e "$license/LICENSE"
+test -z "$(find "$prefix/bin" -maxdepth 1 -name '.63-*' -print)"
+rm "$license/keep.txt"
+rmdir "$license"
+# Fixing the obstruction and running the same installer completes the upgrade.
+CHARLESS_REF=v1.2.3 CHARLESS_PREFIX="$prefix" sh "$root/install.sh"
+[[ $("$prefix/bin/63" 76) == 'Charless 1.2.3' ]]
+cmp "$license" "$root/LICENSE"
+# A non-file CLI destination must likewise prevent a license replacement.
+printf 'existing license\n' > "$license"
+rm "$prefix/bin/63"
+mkdir "$prefix/bin/63"
+printf 'existing CLI directory\n' > "$prefix/bin/63/keep.txt"
+if CHARLESS_REF=v1.2.3 CHARLESS_PREFIX="$prefix" sh "$root/install.sh"; then
+    echo 'Installer accepted a directory instead of the CLI file' >&2; exit 1
+fi
+test "$(cat "$license")" = 'existing license'
+test "$(cat "$prefix/bin/63/keep.txt")" = 'existing CLI directory'
+test ! -e "$prefix/bin/63/63"
+rm "$prefix/bin/63/keep.txt"
+rmdir "$prefix/bin/63"
+# Do not treat a symlink to some other file as an installed license.
+rm "$license"
+printf 'unrelated license\n' > "$work/other-license"
+ln -s "$work/other-license" "$license"
+if CHARLESS_REF=v1.2.3 CHARLESS_PREFIX="$prefix" sh "$root/install.sh"; then
+    echo 'Installer accepted a symbolic link instead of the LICENSE file' >&2; exit 1
+fi
+test -L "$license"
+test "$(cat "$work/other-license")" = 'unrelated license'
+test ! -e "$prefix/bin/63"

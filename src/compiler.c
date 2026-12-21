@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,31 +14,23 @@
 #include "run.h"
 
 // Only remove temporary files created by us, including on parse failure.
-static char *temporary;
+static CompileStage temporary = COMPILE_STAGE_INIT;
+static CompileDestination destination = COMPILE_DESTINATION_INIT;
 
 static void cleanup(void) {
-    if (temporary) unlink(temporary);
-    free(temporary);
+    remove_compile_stage(&temporary, "input.s");
+    close_compile_destination(&destination);
 }
 
-static FILE *open_assembly(const char *dest) {
-    // Stage assembly beside its destination so publication is a single rename.
-    char *path;
-    const char *slash = dest ? strrchr(dest, '/') : NULL;
-    if (dest) {
-        int len = slash ? (int)(slash - dest + 1) : 0;
-        if (asprintf(&path, "%.*s.63-XXXXXX.s", len, dest) < 0) fail(ERR_MEMORY);
-    } else {
-        const char *dir = getenv("TMPDIR");
-        if (asprintf(&path, "%s/63-XXXXXX.s", dir && *dir ? dir : "/tmp") < 0)
-            fail(ERR_MEMORY);
-    }
-    int fd = mkstemps(path, 2);
-    if (fd == -1) {
-        free(path);
-        fail(dest ? ERR_RENAME : ERR_OPEN_OUTPUT);
-    }
-    temporary = path;
+static FILE *open_assembly(int emit) {
+    // Stage assembly inside an owner-protected, held directory, beside an
+    // assembly destination when publishing or in TMPDIR for native linking.
+    const char *dir = getenv("TMPDIR");
+    int error = emit ? create_output_stage(&temporary, &destination)
+                     : create_compile_stage(&temporary, dir && *dir ? dir : "/tmp");
+    if (error) fail(emit && error == ERR_OPEN_OUTPUT ? ERR_RENAME : error);
+    int fd = openat(temporary.fd, "input.s", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) fail(ERR_OPEN_OUTPUT);
     FILE *stream = fdopen(fd, "w");
     if (!stream) {
         close(fd);
@@ -46,18 +39,14 @@ static FILE *open_assembly(const char *dest) {
     return stream;
 }
 
-static void check_output(FILE *input, const char *output) {
-    struct stat src, dst;
-    if (fstat(fileno(input), &src) != 0) fail(ERR_OPEN_INPUT);
-    if (stat(output, &dst) == 0) {
-        if (src.st_dev == dst.st_dev && src.st_ino == dst.st_ino) fail(ERR_SAME_FILE);
-        if (!S_ISREG(dst.st_mode)) fail(ERR_OPEN_OUTPUT);
-    } else if (errno != ENOENT && errno != ENOTDIR) {
-        fail(ERR_OPEN_OUTPUT);
-    }
+static _Noreturn void argument_error(char *const *args, int assembly, int code) {
+    if (assembly) assembly_command_error(args, code);
+    compile_command_error(args, code);
 }
 
 int main(int argc, char *argv[]) {
+    // Install signal handling before argument parsing or staging any output.
+    if (!prepare_source_output(stderr)) fail(ERR_WRITE);
     if (info_command(argc, argv) == 0) return 0;
     char *input_filename = NULL;
     char *output_filename = NULL;
@@ -72,8 +61,8 @@ int main(int argc, char *argv[]) {
                      !strcmp(argv[1], CHARLESS_TRACE_COMMAND) ||
                      !strcmp(argv[1], CHARLESS_FORMAT_COMMAND)))
         return source_command(argc, argv);
-    char **assembly_args = (numeric_asm || legacy_assembly_requested(argv + 1))
-                          ? argv + 1 + numeric_asm : NULL;
+    int assembly_requested = numeric_asm || legacy_assembly_requested(argv + 1);
+    char **source_args = argv + 1 + numeric_asm;
     if (numeric_asm) {
         AssemblyArguments args = assembly_arguments(argv + 2);
         input_filename = args.input;
@@ -84,65 +73,71 @@ int main(int argc, char *argv[]) {
                 output_filename = argv[i + 1];
                 i++; // Skip the next argument
             } else {
-                assembly_command_error(assembly_args, ERR_MISSING_OUTPUT);
+                argument_error(source_args, assembly_requested, ERR_MISSING_OUTPUT);
             }
         } else if (strcmp(argv[i], "-s") == 0) {
             output_asm = 1;
         } else {
             if (input_filename != NULL) {
-                assembly_command_error(assembly_args, ERR_MULTIPLE_INPUTS);
+                argument_error(source_args, assembly_requested, ERR_MULTIPLE_INPUTS);
             }
             input_filename = argv[i];
         }
     }
 
     if (input_filename == NULL) {
-        assembly_command_error(assembly_args, ERR_NO_INPUT);
+        argument_error(source_args, assembly_requested, ERR_NO_INPUT);
     }
 
     int assembly_input = ends_with(input_filename, ".s");
     if (!assembly_input && !ends_with(input_filename, ".63"))
-        assembly_command_error(assembly_args, ERR_EXTENSION);
-    if (assembly_input && output_asm) assembly_command_error(assembly_args, ERR_ASM_MODE);
+        argument_error(source_args, assembly_requested, ERR_EXTENSION);
+    if (assembly_input && output_asm) argument_error(source_args, assembly_requested, ERR_ASM_MODE);
 
     char *derived = NULL;
     if (!output_filename && output_asm) {
         derived = assembly_default_output(input_filename);
-        if (!derived) assembly_command_error(assembly_args, ERR_MEMORY);
+        if (!derived) argument_error(source_args, assembly_requested, ERR_MEMORY);
         output_filename = derived;
     }
     if (!output_filename) output_filename = "63.out";
     char *paths[] = {input_filename, output_filename, NULL};
     if (output_asm) guard_assembly_streams(paths);
-    FILE *input = open_regular_input(input_filename, output_asm ? paths : NULL);
-    check_output(input, output_filename);
+    else {
+        guard_diagnostic_paths(paths);
+        guard_status_stream(paths);
+    }
+    FILE *input = open_regular_input(input_filename, paths);
+    guard_input_streams(input, 1);
     if (atexit(cleanup) != 0) fail(ERR_OPEN_OUTPUT);
+    int error = prepare_compile_destination(&destination, fileno(input), output_filename, output_asm);
+    if (error) fail(error);
     if (assembly_input) {
         // Stage handwritten assembly from the validated handle rather than
         // letting the external assembler reopen a path that might be a FIFO.
-        FILE *out = open_assembly(NULL);
+        FILE *out = open_assembly(0);
         int error = copy_assembly(input, out);
         if (error) fail(error);
-        link_assembly(temporary, output_filename);
+        link_assembly(&temporary, &destination);
         free(derived);
         return 0;
     }
 
     char *code = read_source(input);
-    FILE *out_file = open_assembly(output_asm ? output_filename : NULL);
+    FILE *out_file = open_assembly(output_asm);
     generate_code(out_file, code);
     free(code);
     int failed = ferror(out_file);
     if (fclose(out_file) != 0 || failed) fail(ERR_WRITE);
 
     if (output_asm) {
-        if (rename(temporary, output_filename) != 0) fail(ERR_RENAME);
-        free(temporary);
-        temporary = NULL;
+        int error = publish_compile_stage(&temporary, "input.s", &destination);
+        if (error) fail(error);
+        remove_compile_stage(&temporary, NULL);
         if (!numeric_asm)
-            printf("Compilation successful. Assembly code written to %s\n", output_filename);
+            report_compile_status("Compilation successful. Assembly code written to ", output_filename);
     } else {
-        link_assembly(temporary, output_filename);
+        link_assembly(&temporary, &destination);
     }
     free(derived);
     return 0;

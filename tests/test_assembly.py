@@ -271,6 +271,494 @@ class Assembly(unittest.TestCase):
                 self.assertEqual(self.source.read_bytes(), PROGRAM)
                 self.assertEqual(self.output.read_bytes(), OLD)
 
+    @unittest.skipIf(NATIVE, "requires VM-only compiler")
+    def test_vm_legacy_assembly_rejection_preserves_aliases(self):
+        self.output.write_bytes(OLD)
+        for args in (("-s", self.source), (self.source, "-s"),
+                     ("-s", self.source, "-o")):
+            for target in (self.source, self.output):
+                with self.subTest(args=args, target=target):
+                    self.source.write_bytes(PROGRAM)
+                    self.output.write_bytes(OLD)
+                    alias = self.cwd / "redirect"
+                    os.link(target, alias)
+                    try:
+                        with alias.open("ab") as sink:
+                            p = self.cli(*args, stdout=subprocess.PIPE, stderr=sink)
+                        self.assertEqual((p.returncode, p.stdout), (1, b""))
+                        self.assertEqual(self.source.read_bytes(), PROGRAM)
+                        self.assertEqual(self.output.read_bytes(), OLD)
+                    finally:
+                        alias.unlink()
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_compile_diagnostic_preserves_source_and_executable_aliases(self):
+        self.source.write_bytes(b"5009901200")
+        output = self.cwd / ("63.out.exe" if os.name == "nt" else "63.out")
+        output.write_bytes(OLD)
+        for args in ((self.source,), (self.source, "-o", output),
+                     (self.source, "-o", output, "-o")):
+            for target in (self.source, output):
+                with self.subTest(args=args, target=target):
+                    self.source.write_bytes(b"5009901200")
+                    output.write_bytes(OLD)
+                    alias = self.cwd / "redirect"
+                    os.link(target, alias)
+                    try:
+                        with alias.open("ab") as sink:
+                            p = self.cli(*args, stdout=subprocess.PIPE, stderr=sink, no_tools=False)
+                        self.assertEqual((p.returncode, p.stdout), (1, b""))
+                        self.assertEqual(self.source.read_bytes(), b"5009901200")
+                        self.assertEqual(output.read_bytes(), OLD)
+                    finally:
+                        alias.unlink()
+
+    @unittest.skipUnless(NATIVE and os.name == "posix", "native linker status")
+    def test_compile_status_does_not_write_to_source_or_executable_alias(self):
+        self.output.write_bytes(OLD)
+        for target in (self.source, self.output):
+            with self.subTest(target=target):
+                self.source.write_bytes(PROGRAM)
+                self.output.write_bytes(OLD)
+                with target.open("ab") as sink:
+                    p = self.cli(self.source, "-o", self.output, stdout=sink,
+                                 stderr=subprocess.PIPE, no_tools=False)
+                self.assertEqual((p.returncode, p.stderr), (1, b"20060000\n"))
+                self.assertEqual(self.source.read_bytes(), PROGRAM)
+                self.assertEqual(self.output.read_bytes(), OLD)
+
+    @unittest.skipUnless(NATIVE and os.name == "posix", "POSIX native status messages")
+    def test_success_skips_locked_status_stream(self):
+        import fcntl
+        sink_path = self.cwd / "status"
+        sink_path.write_bytes(OLD)
+        with sink_path.open("r+b") as holder, sink_path.open("ab") as sink:
+            fcntl.lockf(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                for args in (("-s", self.source, "-o", self.output),
+                             (self.source, "-o", self.output)):
+                    with self.subTest(args=args):
+                        p = self.cli(*args, stdout=sink, stderr=subprocess.PIPE, no_tools=False)
+                        self.assertEqual((p.returncode, p.stderr), (0, b""))
+                        self.assertTrue(self.output.exists())
+            finally:
+                fcntl.lockf(holder, fcntl.LOCK_UN)
+        self.assertEqual(sink_path.read_bytes(), OLD)
+
+    @unittest.skipUnless(NATIVE and os.name == "posix", "POSIX native status messages")
+    def test_success_skips_status_larger_than_remaining_file_budget(self):
+        import resource
+        sink_path = self.cwd / "status"
+        # Leave only four bytes for status output, while permitting the actual
+        # assembly and executable staging writes in their own files.
+        size = 1024 * 1024
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))
+
+        for args in (("-s", self.source, "-o", self.output),
+                     (self.source, "-o", self.output)):
+            with self.subTest(args=args):
+                with sink_path.open("wb") as out:
+                    out.truncate(size - 4)
+                with sink_path.open("ab") as sink:
+                    p = self.cli(*args, stdout=sink, stderr=subprocess.PIPE,
+                                 no_tools=False, preexec_fn=limit)
+                self.assertEqual((p.returncode, p.stderr), (0, b""))
+                self.assertTrue(self.output.exists())
+                self.assertEqual(sink_path.stat().st_size, size - 4)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux linker")
+    def test_link_failure_preserves_existing_executable(self):
+        # Assembly succeeds, but the final executable has an undefined symbol.
+        assembly = self.cwd / "broken.s"
+        assembly.write_bytes(b".globl main\nmain:\ncall missing_symbol\nret\n"
+                             b'.section .note.GNU-stack,"",@progbits\n')
+        self.output.write_bytes(OLD)
+        before = self.files()
+        p = self.cli(assembly, "-o", self.output, capture_output=True, no_tools=False)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (1, b"", b"70010000\n"))
+        self.assertTrue(self.output.exists(), "failed linker deleted existing executable")
+        self.assertEqual(self.output.read_bytes(), OLD)
+        self.assertEqual(self.files(), before)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_linker_cannot_reopen_substituted_shared_tmpdir_input(self):
+        self.check_linker_substitution(0o777)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_renamed_private_stage_is_never_used_or_removed_by_name(self):
+        self.check_linker_substitution(0o700)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_renamed_linker_output_stage_is_never_published_or_removed_by_name(self):
+        self.check_linker_substitution(0o700, output_stage=True)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_destination_parent_cannot_redirect_publication_onto_source_before_link(self):
+        # Stop the compiler at its first mkdtemp boundary (input staging).
+        # Source/output validation has completed, but the linker output stage
+        # has not yet been made. Retargeting the output's parent used to make
+        # that stage publish an executable over its own source file.
+        library = self.cwd / "gate.so"
+        shim = self.cwd / "gate.c"
+        shim.write_text(r'''
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+char *mkdtemp(char *name) {
+    char *(*real)(char *) = dlsym(RTLD_NEXT, "mkdtemp");
+    char *result = real(name);
+    const char *ready = getenv("GATE_READY"), *release = getenv("GATE_RELEASE");
+    if (result && ready && release && access(ready, F_OK)) {
+        int fd = open(ready, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) _exit(99);
+        close(fd);
+        while (access(release, F_OK)) usleep(1000);
+    }
+    return result;
+}
+''')
+        gcc = shutil.which("gcc")
+        self.assertIsNotNone(gcc)
+        subprocess.run([gcc, "-shared", "-fPIC", str(shim), "-o", str(library), "-ldl"],
+                       check=True, capture_output=True, timeout=10)
+        for command in ((), ("61",), ("-s",)):
+            with self.subTest(command=command):
+                self.check_destination_change("parent", {"LD_PRELOAD": str(library)},
+                                              before_link=True, command=command)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_destination_parent_and_leaf_changes_during_link_are_not_published(self):
+        tools = self.cwd / "tools"
+        tools.mkdir()
+        gcc = shutil.which("gcc")
+        self.assertIsNotNone(gcc)
+        wrapper = tools / "gcc"
+        wrapper.write_text('#!/bin/sh\ntouch "$GATE_READY"\n'
+                           'while [ ! -e "$GATE_RELEASE" ]; do sleep 0.01; done\n'
+                           'exec "$REAL_GCC" "$@"\n')
+        wrapper.chmod(0o700)
+        env = {"PATH": str(tools) + os.pathsep + os.environ["PATH"], "REAL_GCC": gcc}
+        for change in ("parent", "leaf", "hardlink", "symlink-target", "create"):
+            with self.subTest(change=change):
+                self.check_destination_change(change, env)
+
+    def check_destination_change(self, change, extra_env, *, before_link=False, command=()):
+        import time
+        work = self.cwd / (change + ("-before" if before_link else "-during") + "".join(command))
+        work.mkdir()
+        original, alternate, tmp = [work / name for name in ("original", "alternate", "tmp")]
+        for directory in (original, alternate, tmp):
+            directory.mkdir(mode=0o700)
+        parent = work / "parent"
+        parent.symlink_to(original, target_is_directory=True)
+        source = alternate / "program.63"
+        source.write_bytes(PROGRAM)
+        output = parent / source.name
+        if change == "symlink-target":
+            target = work / "previous"
+            target.write_bytes(OLD)
+            output.symlink_to(target)
+        elif change != "create":
+            output.write_bytes(OLD)
+        ready, release = work / "ready", work / "release"
+        env = dict(os.environ, TMPDIR=str(tmp), GATE_READY=str(ready),
+                   GATE_RELEASE=str(release), **extra_env)
+        p = subprocess.Popen([str(CLI), *command, str(source), "-o", str(output)], cwd=work,
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and p.poll() is None:
+                self.assertLess(time.monotonic(), deadline, "compiler never reached gate")
+                time.sleep(0.005)
+            self.assertTrue(ready.exists(), "compiler exited before gate")
+            if change == "parent":
+                parent.unlink()
+                parent.symlink_to(alternate, target_is_directory=True)
+            elif change == "leaf":
+                replacement = work / "replacement"
+                replacement.write_bytes(b"another writer's output")
+                os.replace(replacement, output)
+            elif change == "hardlink":
+                output.unlink()
+                os.link(source, output)
+            elif change == "symlink-target":
+                replacement = work / "replacement"
+                replacement.write_bytes(b"another writer's target")
+                os.replace(replacement, target)
+            else:
+                output.write_bytes(b"newly created output")
+            release.touch()
+            out, err = p.communicate(timeout=10)
+            self.assertEqual((p.returncode, out, err), (1, b"", b"20030000\n"))
+            self.assertEqual(source.read_bytes(), PROGRAM)
+            if change == "parent":
+                self.assertEqual((original / source.name).read_bytes(), OLD)
+            elif change == "leaf":
+                self.assertEqual(output.read_bytes(), b"another writer's output")
+            elif change == "hardlink":
+                self.assertTrue(os.path.samefile(source, output))
+            elif change == "symlink-target":
+                self.assertTrue(output.is_symlink())
+                self.assertEqual(output.read_bytes(), b"another writer's target")
+            else:
+                self.assertEqual(output.read_bytes(), b"newly created output")
+            self.assertEqual(list(tmp.iterdir()), [])
+            self.assertEqual(list(original.iterdir()), [original / source.name])
+        finally:
+            release.touch()
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_unchanged_output_symlink_is_replaced_not_followed(self):
+        parent = self.cwd / "parent"
+        parent.mkdir()
+        alias = self.cwd / "alias"
+        alias.symlink_to(parent, target_is_directory=True)
+        unchanged = self.cwd / "unchanged"
+        unchanged.write_bytes(OLD)
+        output = alias / "output"
+        for command in ((), ("61",), ("-s",)):
+            with self.subTest(command=command):
+                for target in (unchanged, self.cwd / "missing"):
+                    output.symlink_to(target)
+                    p = self.cli(*command, self.source, "-o", output, no_tools=False,
+                                 capture_output=True)
+                    self.assertEqual((p.returncode, p.stderr), (0, b""))
+                    self.assertFalse(output.is_symlink())
+                    self.assertEqual(unchanged.read_bytes(), OLD)
+                    self.assertFalse((self.cwd / "missing").exists())
+                    if command:
+                        self.assertIn(b".Lop0:", output.read_bytes())
+                    else:
+                        self.assertEqual(subprocess.check_output([str(output)]), b"42\n")
+                    output.unlink()
+
+    def check_linker_substitution(self, mode, *, output_stage=False):
+        # Pause the real linker at its argv boundary, then model another
+        # directory writer replacing the stage path before GCC opens it.
+        # Neither the source nor the private destination is changed.
+        import time
+        gcc = shutil.which("gcc")
+        self.assertIsNotNone(gcc)
+        tools = self.cwd / "tools"
+        tools.mkdir()
+        shared = self.cwd / "shared"
+        shared.mkdir(mode=mode)
+        shared.chmod(mode)
+        ready = self.cwd / "ready"
+        release = self.cwd / "release"
+        wrapper = tools / "gcc"
+        wrapper.write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$GATE_READY"\n'
+                           'while [ ! -e "$GATE_RELEASE" ]; do sleep 0.01; done\n'
+                           'exec "$REAL_GCC" "$@"\n')
+        wrapper.chmod(0o700)
+        assembly = self.cwd / "source.s"
+        assembly.write_bytes(b'.text\n.globl main\nmain: xor %eax,%eax; ret\n'
+                             b'.section .note.GNU-stack,"",@progbits\n')
+        self.output.write_bytes(OLD)
+        env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
+                   TMPDIR=str(shared), GATE_READY=str(ready), GATE_RELEASE=str(release),
+                   REAL_GCC=gcc)
+        p = subprocess.Popen([str(CLI), str(assembly), "-o", str(self.output)],
+                             cwd=self.cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        substitute = None
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and p.poll() is None:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.005)
+            if mode == 0o700:
+                self.assertTrue(ready.exists(), "linker never entered")
+            if ready.exists():
+                # In the old implementation this is a standalone temporary
+                # file directly in the non-sticky directory. An implementation
+                # using a private subdirectory must not allow its pathname to
+                # be substituted either.
+                directory = self.cwd if output_stage else shared
+                entries = list(directory.glob(".63-*") if output_stage else directory.iterdir())
+                self.assertEqual(len(entries), 1, entries)
+                stage = entries[0]
+                replacement = (b'.text\n.globl main\nmain: mov $42,%eax; ret\n'
+                               b'.section .note.GNU-stack,"",@progbits\n')
+                if stage.is_dir():
+                    stage.rename(directory / "moved")
+                    stage.mkdir()
+                    substitute = stage / ("output" if output_stage else "input.s")
+                else:
+                    stage.unlink()
+                    substitute = stage
+                substitute.write_bytes(replacement)
+            release.touch()
+            out, err = p.communicate(timeout=10)
+            if p.returncode == 0:
+                self.assertEqual(subprocess.run([str(self.output)], timeout=5).returncode, 0,
+                                 "published substituted assembly")
+            else:
+                self.assertEqual(p.returncode, 1, (out, err))
+                self.assertEqual(self.output.read_bytes(), OLD)
+            if substitute is not None:
+                self.assertTrue(substitute.exists(), "cleanup removed a foreign file")
+                self.assertEqual(substitute.read_bytes(), replacement,
+                                 "cleanup removed a foreign file")
+                # If an original private directory was moved, cleanup must
+                # still remove our own staged content via the held descriptor.
+                moved = directory / "moved"
+                if moved.exists():
+                    self.assertEqual(list(moved.iterdir()), [])
+            else:
+                self.assertEqual(list(shared.iterdir()), [])
+        finally:
+            release.touch()
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_sticky_shared_parent_is_accepted_but_unprotected_parent_is_rejected(self):
+        shared = self.cwd / "shared"
+        shared.mkdir()
+        output = shared / "out"
+        output.write_bytes(OLD)
+        for mode in (0o777, 0o1777):
+            shared.chmod(mode)
+            for command in ((), ("61",), ("-s",)):
+                with self.subTest(mode=oct(mode), command=command):
+                    output.write_bytes(OLD)
+                    p = subprocess.run([str(CLI), *command, str(self.source), "-o", str(output)],
+                                       cwd=self.cwd, capture_output=True, timeout=10,
+                                       env=dict(os.environ, TMPDIR=str(shared)))
+                    if mode == 0o777:
+                        self.assertEqual(p.returncode, 1, p)
+                        self.assertEqual(output.read_bytes(), OLD)
+                    else:
+                        self.assertEqual(p.returncode, 0, p.stderr)
+                        if command:
+                            self.assertIn(b".Lop0:", output.read_bytes())
+                        else:
+                            self.assertEqual(subprocess.check_output([str(output)]), b"42\n")
+                    self.assertEqual(list(shared.iterdir()), [output])
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "POSIX file-size limit")
+    def test_native_compile_size_limit_removes_stage(self):
+        import resource
+        tmp = self.cwd / "tmp"
+        tmp.mkdir()
+        self.output.write_bytes(OLD)
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+
+        p = subprocess.run([str(CLI), str(self.source), "-o", str(self.output)], cwd=self.cwd,
+                           capture_output=True, preexec_fn=limit, timeout=10,
+                           env=dict(os.environ, TMPDIR=str(tmp)))
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (1, b"", b"20050000\n"))
+        self.assertEqual(self.output.read_bytes(), OLD)
+        self.assertEqual(list(tmp.iterdir()), [])
+        self.assertEqual(self.files(), {self.source.name, self.output.name, tmp.name})
+
+    def test_run_diagnostic_does_not_modify_source(self):
+        for raw, args in ((b"5009901200", ("72", self.source)),
+                          (b"800200", ("72", self.source)),
+                          (PROGRAM, ("72", self.source, "other.63"))):
+            for hardlink in (False, True):
+                with self.subTest(args=args, raw=raw, hardlink=hardlink):
+                    self.source.write_bytes(raw)
+                    target = self.cwd / "redirect" if hardlink else self.source
+                    if hardlink:
+                        os.link(self.source, target)
+                    try:
+                        with target.open("ab") as sink:
+                            p = self.cli(*args, stderr=sink, stdout=subprocess.PIPE)
+                        self.assertEqual((p.returncode, p.stdout), (1, b""))
+                        self.assertEqual(self.source.read_bytes(), raw)
+                    finally:
+                        if hardlink:
+                            target.unlink()
+
+    def test_run_output_does_not_modify_source(self):
+        for hardlink in (False, True):
+            with self.subTest(hardlink=hardlink):
+                self.source.write_bytes(PROGRAM)
+                target = self.cwd / "redirect" if hardlink else self.source
+                if hardlink:
+                    os.link(self.source, target)
+                try:
+                    with target.open("ab") as sink:
+                        p = self.cli("72", self.source, stdout=sink, stderr=subprocess.PIPE)
+                    self.assertEqual((p.returncode, p.stderr), (1, b"20060000" + NL))
+                    self.assertEqual(self.source.read_bytes(), PROGRAM)
+                finally:
+                    if hardlink:
+                        target.unlink()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX pipe signals")
+    def test_closed_diagnostic_pipe_exits_normally(self):
+        self.source.write_bytes(b"5009901200")
+        args_list = [("72", self.source), ("72",), ("66", "77", self.source)]
+        if NATIVE:
+            args_list.extend([(self.source,), (self.source, "-o"), ("61", self.source)])
+        for args in args_list:
+            with self.subTest(args=args):
+                reader, writer = os.pipe()
+                os.close(reader)
+                with os.fdopen(writer, "wb") as sink:
+                    p = self.cli(*args, stdout=subprocess.PIPE, stderr=sink, no_tools=False)
+                self.assertEqual((p.returncode, p.stdout), (1, b""))
+                self.assertEqual(self.source.read_bytes(), b"5009901200")
+
+    def test_dispatched_diagnostic_respects_independent_lock(self):
+        self.source.write_bytes(b"5009901200")
+        sink_path = self.cwd / "diagnostic"
+        sink_path.write_bytes(OLD)
+        with sink_path.open("r+b") as holder, sink_path.open("ab") as sink:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+                unlock = lambda: msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.lockf(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                unlock = lambda: fcntl.lockf(holder, fcntl.LOCK_UN)
+            try:
+                commands = [("72", self.source), ("66", "77", self.source)]
+                if NATIVE:
+                    commands.extend([("61", self.source), ("-s", self.source), (self.source,)])
+                for args in commands:
+                    with self.subTest(args=args):
+                        p = self.cli(*args, stderr=sink, stdout=subprocess.PIPE, no_tools=False)
+                        self.assertEqual((p.returncode, p.stdout), (1, b""))
+            finally:
+                unlock()
+        self.assertEqual(sink_path.read_bytes(), OLD)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX diagnostic byte budget")
+    def test_dispatched_diagnostic_never_partially_appends(self):
+        import resource
+        self.source.write_bytes(b"5009901200")
+        sink_path = self.cwd / "diagnostic"
+        sink_path.write_bytes(b"old")
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+
+        commands = [("72", self.source), ("66", "77", self.source)]
+        if NATIVE:
+            commands.extend([("61", self.source), ("-s", self.source), (self.source,)])
+        for args in commands:
+            with self.subTest(args=args):
+                sink_path.write_bytes(b"old")
+                with sink_path.open("ab") as sink:
+                    p = self.cli(*args, stderr=sink, stdout=subprocess.PIPE, preexec_fn=limit,
+                                 no_tools=False)
+                self.assertEqual((p.returncode, p.stdout), (1, b""))
+                self.assertEqual(sink_path.read_bytes(), b"old")
+
     @unittest.skipUnless(NATIVE, "requires native compiler")
     def test_emission_works_without_a_sibling_assembler(self):
         standalone = self.cwd / "standalone"

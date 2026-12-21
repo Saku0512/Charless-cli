@@ -10,20 +10,24 @@ on:
       - 'runtime/**'
       - 'src/**'
       - '.github/workflows/playground.yml'
+      - 'scripts/pages-current.sh'
   push:
     branches: [main]
-    paths:
-      - 'playground/**'
-      - 'tests/*.63'
-      - 'README.md'
-      - 'docs/usage.md'
-      - 'runtime/**'
-      - 'src/**'
-      - '.github/workflows/playground.yml'
+    # Build every main push: otherwise an unrelated push can invalidate a
+    # still-running Pages build without scheduling a replacement.
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# Serialize build + deploy on main, including first-attempt manual dispatches.
+# Keep an active deployment running to completion; do not overlap two deploys.
+# Reruns can test, but cannot replace a pending deployment or publish an
+# older workflow/artifact. Dispatch main again to retry a deployment.
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && github.run_attempt == 1 && 'github-pages' || format('playground-{0}-{1}', github.ref, github.run_id) }}
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   playground:
@@ -51,23 +55,31 @@ jobs:
       - run: npx playwright install --with-deps --only-shell chromium
       - run: npm test
       - uses: actions/upload-pages-artifact@v4
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         with:
           path: playground/build
 
   deploy:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: playground
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       pages: write
       id-token: write
-    concurrency:
-      group: github-pages
-      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.pages.outputs.page_url }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Confirm this build is still the main tip
+        id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/pages-current.sh
       - uses: actions/deploy-pages@v4
+        if: steps.current.outputs.deploy == 'true'
         id: pages

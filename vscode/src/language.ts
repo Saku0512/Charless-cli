@@ -163,6 +163,55 @@ function localSuccessorEnd(source: string, start: number): number | undefined {
   return cursor;
 }
 
+// Speculative alternate boundaries normally use the conservative index
+// below. When a locally plausible direct chain crosses a range-invalid
+// string and contains a jump, the exact replacement determines which
+// byte positions exist. Validate that *actual* UTF-8 command stream, not the malformed
+// input or a different instruction template. Walk each field once.
+function validUtf8CommandStream(source: string): boolean {
+  if (source.includes('\0')) return false;
+  const positions = new Set<number>();
+  const jumps: number[] = [];
+  let cursor = 0, bytes = 0;
+  while (cursor < source.length) {
+    if (whitespace(source.charAt(cursor))) {
+      cursor++;
+      bytes++;
+      continue;
+    }
+    const end = localSuccessorEnd(source, cursor);
+    if (end === undefined) return false;
+    if (!commentAt(source, cursor)) {
+      const instruction = opcodeAt(source, cursor);
+      if (!instruction) return false;
+      positions.add(bytes);
+      const [opcode, , , operand] = instruction;
+      if (operand === 'string') {
+        for (let field = cursor + 6; field < end - 3;) {
+          const next = field + 1 + Number(source.charAt(field));
+          if (Number(source.slice(field + 1, next)) > 255) return false;
+          field = next;
+        }
+      } else if (operand === 'number' && opcode !== '500') {
+        const start = cursor + 9;
+        if (end - 3 - start > 63) return false;
+        const value = Number(source.slice(start, end - 3));
+        if (!Number.isSafeInteger(value)) return false;
+        if (opcode === '510' || opcode === '511') {
+          if (value > 255) return false;
+        } else {
+          jumps.push(value);
+        }
+      }
+    }
+    bytes += Buffer.byteLength(source.slice(cursor, end), 'utf8');
+    cursor = end;
+  }
+  // The CLI includes EOF in its jump-target table.
+  positions.add(bytes);
+  return jumps.every((target) => positions.has(target));
+}
+
 // Each strict command has at most one successor (the CLI's HALT separator
 // is greedy). Compute field ends and the first invalid command/EOF backwards,
 // once per source version. Every edge advances, including comments/whitespace.
@@ -170,6 +219,7 @@ function localSuccessorEnd(source: string, start: number): number | undefined {
 interface SyntaxIndex {
   readonly stringEnds: Uint32Array;
   readonly stringComplete: Uint8Array;
+  readonly stringSafe: Uint8Array;
   readonly successorEnds: Uint32Array;
   readonly terminals: Uint32Array;
   readonly safeEdges: Uint32Array;
@@ -190,6 +240,9 @@ class Lookahead {
     const n = source.length;
     const stringEnds = new Uint32Array(n + 1);
     const stringComplete = new Uint8Array(n + 1);
+    // Lexical completeness is useful for highlighting erroneous operands,
+    // but only byte-range-valid strings can verify a speculative boundary.
+    const stringSafe = new Uint8Array(n + 1);
     const numberStops = new Uint32Array(n + 1);
     const successorEnds = new Uint32Array(n + 1);
     const terminals = new Uint32Array(n + 1);
@@ -209,7 +262,7 @@ class Lookahead {
       // A marker inside a length-prefixed field is just part of its digits.
       if (separator) {
         stringEnds[i] = i + 3;
-        stringComplete[i] = 1;
+        stringSafe[i] = stringComplete[i] = 1;
       } else if (!isDigit || char === '0') {
         stringEnds[i] = i;
       } else {
@@ -219,6 +272,7 @@ class Lookahead {
         } else {
           stringEnds[i] = stringEnds[next]!;
           stringComplete[i] = stringComplete[next]!;
+          stringSafe[i] = stringSafe[next] && Number(source.slice(i + 1, next)) <= 255 ? 1 : 0;
         }
       }
       if (!isDigit) nextNonDigit = i;
@@ -243,6 +297,7 @@ class Lookahead {
           } else if (hasSeparator) {
             if (instruction[3] === 'string') {
               if (stringComplete[cursor]) end = stringEnds[cursor]!;
+              safe = Boolean(stringSafe[cursor]);
             } else if (instruction[3] === 'number') {
               if (source.startsWith('990', cursor)) {
                 const start = cursor + 3;
@@ -267,7 +322,7 @@ class Lookahead {
       safeEdges[i] = safe ? edge : 0;
       safeTerminals[i] = safe && edge ? safeTerminals[edge]! : i;
     }
-    return this.cached = { stringEnds, stringComplete, successorEnds, terminals, safeEdges, safeTerminals };
+    return this.cached = { stringEnds, stringComplete, stringSafe, successorEnds, terminals, safeEdges, safeTerminals };
   }
 
   stringEnd(start: number): { end: number; complete: boolean } {
@@ -284,6 +339,56 @@ class Lookahead {
     return this.index().terminals[start]!;
   }
 
+  safeTerminal(start: number): number {
+    return this.index().safeTerminals[start]!;
+  }
+
+  isSafeString(start: number): boolean {
+    return Boolean(this.index().stringSafe[start]);
+  }
+
+  crossesInvalidString(start: number): boolean {
+    // Crossing the inferred string boundary is local evidence for an
+    // alternative; completeness through EOF is checked on the actual edit,
+    // not required merely to offer the non-destructive candidate.
+    const literal = this.stringEnd(start);
+    if (!literal.complete || this.isSafeString(start) || commentAt(this.source, start) ||
+        this.successorEnd(start) === undefined || this.safeTerminal(start) === this.source.length) return false;
+    return (this.lexicalChainBoundary(start, literal.end) ?? 0) > literal.end;
+  }
+
+  reachesExactBoundary(start: number, limit: number): boolean {
+    return this.lexicalChainBoundary(start, limit) === limit;
+  }
+
+  private lexicalChainBoundary(start: number, limit: number): number | undefined {
+    const { successorEnds } = this.index();
+    let cursor = start;
+    while (cursor < limit) {
+      const next = successorEnds[cursor] || (whitespace(this.source.charAt(cursor)) ? cursor + 1 : 0);
+      if (!next) return undefined;
+      cursor = next;
+    }
+    return cursor;
+  }
+
+  private standaloneCommandsCrossComment(start: number, literalEnd: number): boolean {
+    // A leading comment can itself be a range-invalid length-prefixed
+    // field. Do not use that ambiguity as proof of a standalone command.
+    if (commentAt(this.source, start) || this.isSafeString(start) ||
+        this.safeTerminal(start) !== this.source.length) return false;
+    const { safeEdges, successorEnds } = this.index();
+    if (!successorEnds[start]) return false;
+    let cursor = start;
+    while (cursor < literalEnd) {
+      const next = safeEdges[cursor]!;
+      if (!next) return false;
+      if (next > literalEnd) return commentAt(this.source, cursor) === '901200';
+      cursor = next;
+    }
+    return false;
+  }
+
   // The numeric scanner stops at the first 200. On malformed input, that
   // marker can actually belong to a successor. Prefer the interpretation
   // preserving the longest independently parsable suffix. If the original
@@ -298,8 +403,10 @@ class Lookahead {
     if (!possible) return undefined;
     const originalTerminal = this.terminal(end);
     if (originalTerminal === this.source.length && complete && !allowAlternative) return undefined;
-    if (originalTerminal === this.source.length || this.hasEstablishedContinuation(end)) {
-      const boundary = this.exactBoundary(start, end);
+    const established = originalTerminal === this.source.length || this.hasEstablishedContinuation(end);
+    const allowExactAlternative = allowAlternative || !complete;
+    if (established) {
+      const boundary = allowExactAlternative ? this.exactBoundary(start, end) : undefined;
       if (boundary !== undefined && boundary < end) {
         // If the greedy continuation works, both interpretations are valid.
         // An incomplete numeric value can still have an overlapping bare HALT.
@@ -321,7 +428,15 @@ class Lookahead {
         bestSafe = safe;
       }
     }
-    if (boundary === undefined) return undefined;
+    if (boundary === undefined) {
+      // A locally intact command can end exactly where the greedy number
+      // ends, leaving both interpretations at the same later syntax error.
+      // Preserve that separate interpretation even though neither suffix
+      // reaches EOF. A complete recognized number with real separators,
+      // however, must not be reinterpreted merely because a later line fails.
+      const exact = !established && allowExactAlternative ? this.exactBoundary(start, end) : undefined;
+      return exact === undefined ? undefined : { boundary: exact, alternative: true, unverified: true };
+    }
     return { boundary, alternative: false, unverified: !bestSafe };
   }
 
@@ -435,7 +550,9 @@ class Lookahead {
   // here, and it must not cross the known literal end. Present the raw
   // preservation choice separately, rather than treating it as valid.
   unverifiedSuccessor(start: number, literal: { end: number; complete: boolean }): boolean {
-    if (!literal.complete || this.terminal(literal.end) !== this.source.length) return false;
+    // The inferred operand and the direct successor are local evidence;
+    // an unrelated error after either interpretation cannot negate them.
+    if (!literal.complete) return false;
     const end = this.successorEnd(start);
     if (end === undefined || end > literal.end || this.index().safeTerminals[start] === this.source.length) return false;
     // Even a raw/unverified choice must not consume an established successor.
@@ -469,6 +586,11 @@ class Lookahead {
     // A complete established continuation must remain byte-for-byte intact.
     // A speculative chain must reach the literal end itself, not merely EOF.
     if (this.hasEstablishedContinuation(literal.end)) {
+      // A range-invalid field may consume a real opcode and the opening
+      // delimiter of a block comment, leaving an accidental second comment
+      // opener as its apparent continuation. Prefer the independently safe
+      // command chain in this narrow case.
+      if (this.standaloneCommandsCrossComment(start, literal.end)) return start;
       return this.exactBoundary(start, literal.end);
     }
     // The inferred literal ends inside another command or malformed input.
@@ -615,10 +737,10 @@ function insertedPrefix({ source, strict, tokens, commands, lookahead }: SourceS
     if (cursor < successor) return { start, end: offset };
     // Bare HALTs admit overlapping three-zero interpretations. The greedy
     // parse may cover the first intact successor, yet leave stray digits at
-    // a later boundary. Only prefer the insertion if its entire suffix is
-    // lexically complete and the original greedy suffix is not.
-    if (!strict && source.startsWith('000', start) && !source.startsWith('200', start + 3) &&
-        lookahead.terminal(offset) === source.length && lookahead.terminal(start) !== source.length) {
+    // a later boundary. Prefer the insertion if it accounts for more of
+    // the local suffix than the greedy parse, even with a later error.
+    if (!strict && (halt || (source.startsWith('000', start) && !source.startsWith('200', start + 3))) &&
+        lookahead.terminal(offset) > lookahead.terminal(halt?.start ?? start)) {
       return { start, end: offset };
     }
   }
@@ -729,6 +851,12 @@ function missingStringRecoveries(syntax: SourceScan, range: CompletionRange,
         if (next === undefined) break;
         cursor = next;
       }
+      // An invalid inferred byte value is not evidence for taking an intact
+      // command and the opening delimiter of its following comment. Unlike
+      // a speculative leading comment, an independent safe command chain
+      // here proves the actual insertion before that command.
+      if (cursor > literal.end && !commentAt(source, offset) &&
+          lookahead.safeTerminal(offset) === source.length && !lookahead.isSafeString(operandStart)) continue;
       if (cursor !== literal.end || unverified) {
         if (!lookahead.hasEstablishedContinuation(literal.end)) continue;
         preserveInsertion = false;
@@ -802,7 +930,7 @@ function repairedNumberEdit(instruction: Instruction, start: number, recovery: N
   return { ...base, text: opcode + '200990' + value + '200', snippet: false, restoresMissingSeparator: true };
 }
 
-export function completionEdits(syntax: SourceScan, offset: number): CompletionEdit[] {
+export function completionEdits(syntax: SourceScan, offset: number, encoding = 'utf8'): CompletionEdit[] {
   const range = completionRange(syntax, offset);
   if (!range) return [];
   const { start, end, tail, opcodeEnd } = range;
@@ -810,6 +938,20 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
   const edits: CompletionEdit[] = [];
   const command = syntax.commands.find((candidate) => candidate.start === start &&
     candidate.opcodeEnd >= offset && end >= candidate.opcodeEnd);
+  // The inferred string and an intact direct chain can overlap across a
+  // real command boundary. A jump in the direct chain cannot be judged
+  // using the original malformed opcode or the edited string's length.
+  // Keep this special recovery local to an already identified partial
+  // opcode boundary. The plausible lexical chain is independent of the
+  // document encoding; only concrete address verification needs UTF-8.
+  const insertion = prefix && prefix.length < 3 &&
+    '010'.startsWith(prefix) && insertedPrefix(syntax, offset) !== undefined;
+  const partialString = command?.inferredStringEnd !== undefined &&
+    command.hasSeparator && command.opcodeEnd - start < 3;
+  const directStart = insertion ? offset : partialString ? command.opcodeEnd + 3 : undefined;
+  const plausibleDirect = directStart !== undefined && syntax.lookahead.crossesInvalidString(directStart);
+  const uncertainDirect = directStart !== undefined && syntax.lookahead.unverifiedSuccessor(
+    directStart, syntax.lookahead.stringEnd(directStart));
   const recoveries = missingStringRecoveries(syntax, range, command, offset);
   const primaryRecovery = recoveries.find((recovery) => !recovery.alternative);
   const numerics = numberRecoveries(syntax, command);
@@ -817,15 +959,48 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
   const numericAlternative = numerics.find((recovery) => recovery.alternative);
   // Distinct interpretations can result in the very same conversion. Expose
   // the edit once, with the default candidate taking priority.
+  function sameEdit(previous: CompletionEdit, edit: CompletionEdit): boolean {
+    return previous.instruction[0] === edit.instruction[0] && previous.start === edit.start &&
+      previous.end === edit.end && previous.text === edit.text && previous.snippet === edit.snippet;
+  }
   function add(edit: CompletionEdit): void {
-    if (!edits.some((previous) => previous.instruction[0] === edit.instruction[0] &&
-        previous.start === edit.start && previous.end === edit.end && previous.text === edit.text &&
-        previous.snippet === edit.snippet)) edits.push(edit);
+    if (!edits.some((previous) => sameEdit(previous, edit))) edits.push(edit);
+  }
+  function addUnverified(edit: CompletionEdit): void {
+    const index = edits.findIndex((previous) => sameEdit(previous, edit));
+    if (index >= 0) {
+      // A fallback can already offer the same textual edit. Its old label
+      // must not imply stronger verification than the concrete check.
+      edits[index] = { ...edits[index]!, preservesSuccessor: true, unverified: true };
+    } else {
+      add({ ...edit, alternative: true, preservesSuccessor: true, unverified: true });
+    }
   }
   for (const instruction of instructions) {
     const [opcode, , , operand] = instruction;
     if (!opcode.startsWith(prefix)) continue;
     const snippet = { instruction, start, end, text: instructionSnippet(instruction), snippet: true };
+    const firstEdit = edits.length;
+    let unverifiedDirect: CompletionEdit[] = [];
+    if (plausibleDirect && directStart !== undefined) {
+      const candidates: CompletionEdit[] = [{ ...snippet, end: directStart, preservesSuccessor: true }];
+      if (opcode === '010' && partialString && command) {
+        // A single separator may instead terminate an empty literal.
+        candidates.push({ instruction, start, end: command.opcodeEnd, text: opcode + '200',
+          snippet: false, restoresMissingSeparator: true, preservesSuccessor: true });
+      }
+      const verified = candidates.filter((edit) => {
+        if (encoding !== 'utf8') return false;
+        const text = edit.snippet ? edit.text.replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '') : edit.text;
+        return validUtf8CommandStream(syntax.source.slice(0, edit.start) + text + syntax.source.slice(edit.end));
+      });
+      unverifiedDirect = candidates.filter((edit) => !verified.includes(edit));
+      if (verified.length) {
+        for (const [i, edit] of verified.entries()) add(i === 0 ? edit : { ...edit, alternative: true });
+        for (const edit of unverifiedDirect) addUnverified(edit);
+        continue;
+      }
+    }
     const unverified = command?.unverifiedSuccessorStart;
     // Use the inferred argument of this exact command, rather than matching
     // a particular textual prefix. Both 0 and 01 can restore PRINT_STRING.
@@ -855,7 +1030,7 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
           ...(primaryRecovery.unverifiedSuccessorStart !== undefined ? { replacesInferredOperand: true } : {}) });
       }
       if (primaryRecovery.unverifiedSuccessorStart !== undefined) {
-        add({ ...snippet, end: primaryRecovery.unverifiedSuccessorStart, alternative: true, unverified: true });
+        addUnverified({ ...snippet, end: primaryRecovery.unverifiedSuccessorStart });
       }
     } else if (opcode === '010' && command?.inferredStringEnd !== undefined) {
       const separator = syntax.source.startsWith('200', command.opcodeEnd) ? '' : '200';
@@ -889,7 +1064,43 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
       }
     }
     if (unverified !== undefined) {
-      add({ ...snippet, end: unverified, alternative: true, unverified: true });
+      addUnverified({ ...snippet, end: unverified });
+    }
+    // A single 200 after a partial 010 can also be the terminator of an
+    // empty string with its opening separator missing. Keep the ordinary
+    // template first and offer this non-destructive interpretation separately.
+    if (opcode === '010' && command && command.hasSeparator && command.opcodeEnd - command.start < 3) {
+      const operandStart = command.opcodeEnd + 3;
+      const text = '010200';
+      const incomplete = !command.complete && command.end === operandStart;
+      const exact = command.inferredStringEnd !== undefined &&
+        syntax.lookahead.reachesExactBoundary(operandStart, command.inferredStringEnd);
+      const empty = { instruction, start, end: command.opcodeEnd, text, snippet: false,
+        alternative: true, restoresMissingSeparator: true };
+      if (incomplete && syntax.lookahead.safeTerminal(operandStart) === syntax.source.length) {
+        add(empty);
+      } else if ((incomplete || exact) && syntax.lookahead.hasEstablishedContinuation(operandStart)) {
+        if (encoding === 'utf8' &&
+            validUtf8CommandStream(syntax.source.slice(0, start) + text + syntax.source.slice(command.opcodeEnd))) add(empty);
+        else addUnverified(empty);
+      }
+    }
+    if (uncertainDirect && directStart !== undefined) {
+      // Some recoveries intentionally reject the inferred literal if its
+      // continuation is broken. Keep the direct edit, but do not give that
+      // locally plausible interpretation a verified-syntax label.
+      addUnverified({ ...snippet, end: directStart });
+    }
+    if (unverifiedDirect.length && directStart !== undefined) {
+      // Keep the conservative literal replacement separate and identified.
+      // The raw command chain can still be preserved for manual validation
+      // when its actual addresses cannot be proven (encoding or other errors).
+      for (let i = firstEdit; i < edits.length; i++) {
+        const edit = edits[i]!;
+        if (edit.end > directStart) edits[i] = { ...edit, replacesInferredOperand: true,
+          preservesSuccessor: false, unverified: false };
+      }
+      for (const edit of unverifiedDirect) addUnverified(edit);
     }
   }
   return edits;

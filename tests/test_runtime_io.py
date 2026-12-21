@@ -46,6 +46,125 @@ class RuntimeIO(unittest.TestCase):
             self.assertEqual((p.returncode, p.stdout, p.stderr),
                              (0, output, diagnostic + NL if diagnostic else b""))
 
+    @unittest.skipIf(os.name == "nt", "requires a POSIX nonblocking pipe")
+    def test_read_error_is_not_token_eof(self):
+        for source, token, op, output in [
+                (b"101200020200", b"123", b"101", b"123\n"),
+                (b"100200040200", b"297", b"100", b"a"),
+                (b"102200030200", b"297", b"102", b"a\n")]:
+            for command in self.commands(source):
+                for terminated in (False, True):
+                    with self.subTest(command=command, op=op, terminated=terminated):
+                        read_fd, write_fd = os.pipe()
+                        try:
+                            os.set_blocking(read_fd, False)
+                            # Keep the write end open, so exhausting the available
+                            # bytes gives a real EAGAIN, NOT end of file.
+                            os.write(write_fd, token + (b" " if terminated else b""))
+                            p = subprocess.run(command, stdin=read_fd, capture_output=True,
+                                               cwd=self.cwd, timeout=10)
+                            expected = ((0, output, b"") if terminated else
+                                        (1, b"", b"6101" + op + b"1\n"))
+                            self.assertEqual((p.returncode, p.stdout, p.stderr), expected)
+                        finally:
+                            os.close(write_fd)
+                            os.close(read_fd)
+
+    def terminal_input(self, command, data, canonical=True, eol=None):
+        import pty
+        import termios
+        import tty
+
+        master, slave = pty.openpty()
+        try:
+            if not canonical:
+                tty.setraw(slave)
+            settings = termios.tcgetattr(slave)
+            settings[3] &= ~termios.ECHO
+            if eol is not None:
+                settings[6][termios.VEOL] = eol
+            termios.tcsetattr(slave, termios.TCSANOW, settings)
+            with subprocess.Popen(command, stdin=slave, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, cwd=self.cwd) as p:
+                try:
+                    while data:
+                        data = data[os.write(master, data):]
+                    out, err = p.communicate(timeout=10)
+                    return p.returncode, out, err
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_canonical_terminal_rejects_ambiguous_records(self):
+        for source, token, op, output in [
+                (b"101200020200", b"9" * 4093, b"101", b"9" * 4093 + b"\n"),
+                (b"100200040200", b"297".ljust(4093), b"100", b"a"),
+                (b"102200030200", b"297".ljust(4093), b"102", b"a\n")]:
+            for command in self.commands(source):
+                for length in (4093, 4094, 4095, 5000):
+                    data = token + token[-1:] * (length - len(token))
+                    with self.subTest(command=command, op=op, length=length):
+                        rc, out, err = self.terminal_input(command, data + b"\n")
+                        if length == 4093:
+                            self.assertEqual((rc, err), (0, b""))
+                            self.assertEqual(out, output)
+                        else:
+                            self.assertEqual((rc, err), (1, b"6103" + op + b"1\n"))
+                            self.assertEqual(out, b"")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_canonical_terminal_multiple_tokens_and_veof(self):
+        for command in self.commands(b"101200020200101200020200"):
+            self.assertEqual(self.terminal_input(command, b"12 34\n"),
+                             (0, b"12\n34\n", b""))
+            self.assertEqual(self.terminal_input(command, b"12\n34\x04\x04"),
+                             (0, b"12\n34\n", b""))
+        for command in self.commands(b"101200020200"):
+            # A VEOF record does not include the delimiter. A full edit
+            # buffer still cannot be trusted.
+            rc, out, err = self.terminal_input(command, b"9" * 5000 + b"\x04\x04")
+            self.assertEqual((rc, err), (1, b"61031011\n"))
+            self.assertEqual(out, b"")
+            # The alternative canonical delimiter is also a whitespace
+            # delimiter in Charless, with the same safe 4093-byte boundary.
+            self.assertEqual(self.terminal_input(command, b"9" * 4093 + b"\t", eol=b"\t"),
+                             (0, b"9" * 4093 + b"\n", b""))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_literal_next_cannot_mask_a_truncated_numeric_token(self):
+        # VEOL may be any byte; a literal-next quoted instance is ordinary
+        # data, not the canonical delimiter. The driver hides that distinction.
+        data = b"1" * 4094 + b"\x169" + b"2" * 100 + b"\x04\x04"
+        for command in self.commands(b"101200020200"):
+            rc, out, err = self.terminal_input(command, data, eol=b"9")
+            self.assertEqual((rc, err), (1, b"61031011\n"))
+            self.assertEqual(out, b"")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_quoted_lf_and_veof_cannot_mask_a_truncated_record(self):
+        # VLNEXT quotes LF, making it data rather than the record delimiter.
+        # VEOF then publishes the silently truncated record, ending in LF.
+        data = b"1" * 4094 + b"\x16\n" + b"2" * 100 + b"\x04\x04"
+        for command in self.commands(b"101200020200"):
+            with self.subTest(command=command):
+                rc, out, err = self.terminal_input(command, data)
+                self.assertEqual((rc, err), (1, b"61031011\n"))
+                self.assertEqual(out, b"")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux noncanonical terminal")
+    def test_long_noncanonical_terminal_and_pipe_input_is_complete(self):
+        data = b"9" * 5000 + b"\n"
+        for command in self.commands(b"101200020200"):
+            self.assertEqual(self.terminal_input(command, data, canonical=False),
+                             (0, data, b""))
+            p = subprocess.run(command, input=data, capture_output=True,
+                               cwd=self.cwd, timeout=10)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, data, b""))
+
     def test_encoded_character(self):
         source = b"100200040200"
         for token, output in [(b"297", b"a"), (b"10", b"\0"), (b"3255", b"\xff"),

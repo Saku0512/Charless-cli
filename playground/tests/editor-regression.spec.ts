@@ -7,6 +7,7 @@ const debug = (page: Page) =>
 const status = (page: Page) => page.locator('.status');
 
 async function open(page: Page, source: string) {
+  await page.addInitScript(() => Object.defineProperty(window, 'showSaveFilePicker', { value: undefined }));
   await page.goto('./');
   await expect(status(page)).toHaveAttribute('data-status', 'done');
   await page.locator('input[type=file]').setInputFiles({

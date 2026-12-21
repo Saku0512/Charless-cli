@@ -53,10 +53,9 @@ enum ErrorCode {
 // Four digits, three digits, then a one-based byte position. Zero means unavailable.
 #define CHARLESS_DIAGNOSTIC_FORMAT "%04d%03d%zu\n"
 
-static inline _Noreturn void fail_at(enum ErrorCode code, int opcode, size_t position) {
-    fprintf(stderr, CHARLESS_DIAGNOSTIC_FORMAT, (int)code, opcode, position);
-    exit(EXIT_FAILURE);
-}
+// Implemented by the CLI's shared output guard. The VM/runtime also use the
+// public numeric codes, but do not call this process-exiting function.
+_Noreturn void fail_at(enum ErrorCode code, int opcode, size_t position);
 
 static inline _Noreturn void fail(enum ErrorCode code) {
     fail_at(code, 0, 0);
