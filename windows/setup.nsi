@@ -73,10 +73,13 @@ FunctionEnd
   IfErrors files_error
   File /oname=$PLUGINSDIR\path.exe "..\dist\path.exe"
   IfErrors files_error
-  ExecWait '"$PLUGINSDIR\path.exe" check "$INSTDIR\63.exe" "$INSTDIR\fasm.exe" "$INSTDIR\Charless.exe"' $0
+  ExecWait '"$PLUGINSDIR\path.exe" check "$INSTDIR\63.exe" "$INSTDIR\fasm.exe"' $0
   IfErrors files_error
   StrCmp $0 0 0 files_error
-  ExecWait '"$PLUGINSDIR\path.exe" check "$INSTDIR\LICENSE.txt" "$INSTDIR\FASM-LICENSE.txt" "$INSTDIR\Uninstall.exe"' $0
+  ExecWait '"$PLUGINSDIR\path.exe" check "$INSTDIR\Charless.exe" "$INSTDIR\Uninstall.exe"' $0
+  IfErrors files_error
+  StrCmp $0 0 0 files_error
+  ExecWait '"$PLUGINSDIR\path.exe" check "$INSTDIR\LICENSE.txt" "$INSTDIR\FASM-LICENSE.txt"' $0
   IfErrors files_error
   StrCmp $0 0 0 files_error
   ExecWait '"$PLUGINSDIR\path.exe" check "$SMPROGRAMS\Charless.lnk"' $0

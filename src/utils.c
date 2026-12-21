@@ -13,6 +13,7 @@
 
 #include "utils.h"
 #include "output_guard.h"
+#include "file_identity.h"
 
 // Function to check if a filename ends with a specific extension
 int ends_with(const char *str, const char *suffix) {
@@ -73,4 +74,18 @@ void report_compile_status(const char *message, const char *path) {
     fprintf(stdout, "%s%s\n", message, path);
     fflush(stdout);
     if (regular) source_output_lock(stdout, 0);
+}
+
+int control_streams_safe(void) {
+    SourceFile input = {0}, output = {0}, debug = {0};
+    int input_ok = inspect_file(stdin, &input);
+    // Closed/nonregular control streams are handled by the CLI's existing
+    // input path. Terminals and pipes may deliberately share a connection.
+    if (!input.regular) return 1;
+    if (!input_ok) return 0;
+    inspect_file(stdout, &output);
+    inspect_file(stderr, &debug);
+    // Reject before *any* protocol or diagnostic can become new input.
+    // same_file also rejects a regular stream with unverifiable identity.
+    return !same_file(&input, &output) && !same_file(&input, &debug);
 }

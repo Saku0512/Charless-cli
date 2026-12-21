@@ -75,17 +75,28 @@ static inline int output_stream_regular(FILE *stream, int *regular) {
     return 1;
 }
 
+// Preflight and lock one complete output record. A successful caller must
+// hold the lock until the record has been written and flushed.
+static inline int begin_guarded_record(FILE *stream, uintmax_t length, int *regular) {
+    if (!prepare_source_output(stream) || !output_stream_regular(stream, regular)) return 0;
+    if (!*regular) return 1;
+    if (!source_output_lock(stream, 1)) return 0;
+    uintmax_t budget;
+    if (output_budget(stream, &budget) && length <= budget) return 1;
+    source_output_lock(stream, 0);
+    return 0;
+}
+
+static inline int finish_guarded_record(FILE *stream, int regular, int ok) {
+    if (regular && !source_output_lock(stream, 0)) ok = 0;
+    return ok;
+}
+
 // Hold a regular diagnostic stream's whole-file lock until the process exits.
-// Preflight known file-size limits before writing even one diagnostic byte.
 static inline int prepare_diagnostic_stream(enum ErrorCode code, int opcode, size_t position) {
     int regular;
-    if (!prepare_source_output(stderr) || !output_stream_regular(stderr, &regular)) return 0;
-    if (!regular) return 1;
-    uintmax_t budget;
-    if (!source_output_lock(stderr, 1) || !output_budget(stderr, &budget)) return 0;
-    if (budget == UINTMAX_MAX) return 1;
     int length = snprintf(NULL, 0, CHARLESS_DIAGNOSTIC_FORMAT, (int)code, opcode, position);
-    return length >= 0 && (uintmax_t)length <= budget;
+    return length >= 0 && begin_guarded_record(stderr, (uintmax_t)length, &regular);
 }
 
 #endif

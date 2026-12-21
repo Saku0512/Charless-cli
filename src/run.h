@@ -64,6 +64,7 @@ int run_source(FILE *file);
 int trace_source(FILE *file);
 int trace_program(const Program *program);
 int run_interactive(int argc);
+int interactive_command(int argc, SourceChar *const *argv);
 // Consumes file. For overwrite, pass &snapshot to receive the original bytes
 // alongside the result. Both are caller-owned, or both NULL if unchanged.
 char *format_source(FILE *file, char **snapshot);

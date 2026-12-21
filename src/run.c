@@ -18,6 +18,7 @@
 #include "vm.h"
 #include "utils.h"
 #include "output_guard.h"
+#include "file_identity.h"
 #ifdef __linux__
 #include "../runtime/linux_input.h"
 #endif
@@ -88,46 +89,6 @@ static Diagnostic parse_source(FILE *file, Program *program) {
     return d;
 }
 
-// Capture identities while input is open. The parser closes its stream.
-typedef struct {
-    int regular;
-#ifdef _WIN32
-    BY_HANDLE_FILE_INFORMATION info;
-#else
-    struct stat info;
-#endif
-} SourceFile;
-
-static int inspect_file(FILE *stream, SourceFile *file) {
-#ifdef _WIN32
-    int fd = _fileno(stream);
-    if (fd < 0) return 0;
-    HANDLE handle = (HANDLE)_get_osfhandle(fd);
-    DWORD type = GetFileType(handle);
-    if (type == FILE_TYPE_UNKNOWN) return 0;
-    file->regular = type == FILE_TYPE_DISK;
-    if (!file->regular) return 1;
-    if (!GetFileInformationByHandle(handle, &file->info)) return 0;
-    file->regular = !(file->info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
-    return 1;
-#else
-    if (fstat(fileno(stream), &file->info)) return 0;
-    file->regular = S_ISREG(file->info.st_mode);
-    return 1;
-#endif
-}
-
-static int same_file(const SourceFile *a, const SourceFile *b) {
-    if (!a->regular || !b->regular) return 0;
-#ifdef _WIN32
-    return a->info.dwVolumeSerialNumber == b->info.dwVolumeSerialNumber &&
-           a->info.nFileIndexHigh == b->info.nFileIndexHigh &&
-           a->info.nFileIndexLow == b->info.nFileIndexLow;
-#else
-    return a->info.st_dev == b->info.st_dev && a->info.st_ino == b->info.st_ino;
-#endif
-}
-
 #ifdef _WIN32
 // Direct device paths can make CreateFile talk to a driver or a named pipe.
 // Use ordinary drive, volume or UNC file paths for source files instead.
@@ -194,6 +155,7 @@ static int separate_from_candidates(const SourceFile *dest, SourceChar *const *a
         }
         candidate.regular = S_ISREG(candidate.info.st_mode);
 #endif
+        candidate.identified = 1;
         if (same_file(&candidate, dest)) return 0;
     }
     return 1;
@@ -412,8 +374,8 @@ _Noreturn void compile_command_error(SourceChar *const *args, int code) {
 
 static int diagnostic_paths_safe(SourceChar *const *paths) {
     SourceFile dest = {0};
-    return !inspect_file(stderr, &dest) || !dest.regular ||
-           separate_from_candidates(&dest, paths);
+    int valid = inspect_file(stderr, &dest);
+    return !dest.regular || (valid && separate_from_candidates(&dest, paths));
 }
 
 void guard_diagnostic_paths(SourceChar *const *paths) {
@@ -425,16 +387,19 @@ void guard_diagnostic_paths(SourceChar *const *paths) {
 void guard_input_streams(FILE *file, int status) {
     SourceFile input = {0}, dest = {0};
     int input_ok = inspect_file(file, &input);
-    if (inspect_file(stderr, &dest) && dest.regular &&
-        (!input_ok || same_file(&input, &dest))) suppress_diagnostic_output();
-    if (status && inspect_file(stdout, &dest) && dest.regular &&
-        (!input_ok || same_file(&input, &dest))) fail(ERR_SAME_FILE);
+    int valid = inspect_file(stderr, &dest);
+    if (dest.regular && (!valid || !input_ok || same_file(&input, &dest)))
+        suppress_diagnostic_output();
+    if (status) {
+        valid = inspect_file(stdout, &dest);
+        if (dest.regular && (!valid || !input_ok || same_file(&input, &dest))) fail(ERR_SAME_FILE);
+    }
 }
 
 void guard_status_stream(SourceChar *const *paths) {
     SourceFile dest = {0};
-    if (inspect_file(stdout, &dest) && dest.regular &&
-        !separate_from_candidates(&dest, paths))
+    int valid = inspect_file(stdout, &dest);
+    if (dest.regular && (!valid || !separate_from_candidates(&dest, paths)))
         source_command_error(paths, ERR_SAME_FILE);
 }
 
@@ -637,6 +602,7 @@ static int flush_runtime_output(void *unused) {
 }
 
 int trace_source(FILE *file) {
+    if (!control_streams_safe()) { fclose(file); return EXIT_FAILURE; }
     SourceFile input = {0}, output = {0}, debug = {0};
     if (!capture_input(file, &input)) {
         fclose(file);
@@ -648,9 +614,11 @@ int trace_source(FILE *file) {
         fclose(file);
         return EXIT_FAILURE;
     }
-    if (capture_output(file, &output) && same_file(&input, &output)) {
+    int output_ok = capture_output(file, &output);
+    if (output.regular && (!output_ok || same_file(&input, &output))) {
         fclose(file);
-        protected_source_error((Diagnostic){ERR_SAME_FILE, 0, 0}, &input, NULL, NULL);
+        protected_source_error((Diagnostic){ERR_SAME_FILE, 0, 0}, &input,
+                               output_ok ? NULL : &output, NULL);
     }
     // Reject explicitly merged regular output files: the two streams have
     // distinct protocols. Terminals may display both naturally.
@@ -673,7 +641,7 @@ int run_source(FILE *file) {
     Program program;
     Diagnostic parsed = parse_source(file, &program);
     if (parsed.code) fail_at(parsed.code, parsed.opcode, parsed.position);
-    if (!input_ok || (output_ok && same_file(&input, &output))) {
+    if (!input_ok || (output.regular && (!output_ok || same_file(&input, &output)))) {
         free_program(&program);
         fail(input_ok ? ERR_SAME_FILE : ERR_READ);
     }
@@ -763,14 +731,21 @@ FILE *open_regular_input(const SourceChar *path, SourceChar *const *source_args)
     return file;
 }
 
+int interactive_command(int argc, SourceChar *const *argv) {
+    if (!control_streams_safe()) return EXIT_FAILURE;
+    if (argc != 2) source_command_error(argv + 2, ERR_RUN_MODE);
+    return run_interactive(argc);
+}
+
 #ifndef _WIN32
 int source_command(int argc, char **argv) {
     if (info_command(argc, argv) == 0) return 0;
     if (argc < 2) fail(ERR_NO_INPUT);
     if (!strcmp(argv[1], CHARLESS_ASSEMBLY_COMMAND))
         assembly_command_error(argv + 2, ERR_RUN_MODE);
-    if (!strcmp(argv[1], CHARLESS_INTERACTIVE_COMMAND)) return run_interactive(argc);
+    if (!strcmp(argv[1], CHARLESS_INTERACTIVE_COMMAND)) return interactive_command(argc, argv);
     int trace = !strcmp(argv[1], CHARLESS_TRACE_COMMAND);
+    if (trace && !control_streams_safe()) return EXIT_FAILURE;
     int check = !strcmp(argv[1], CHARLESS_CHECK_COMMAND);
     int disassemble = !strcmp(argv[1], CHARLESS_DISASSEMBLE_COMMAND);
     int format = !strcmp(argv[1], CHARLESS_FORMAT_COMMAND);

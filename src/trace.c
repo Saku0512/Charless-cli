@@ -12,7 +12,11 @@
 #endif
 #include "run.h"
 #include "vm.h"
+#ifdef __linux__
+#include "../runtime/linux_input.h"
+#endif
 #include "utils.h"
+#include "output_guard.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdarg.h>
@@ -31,7 +35,7 @@ typedef struct {
     char line[LINE_MAX_BYTES + 1];
     size_t length;
     int overflow, eof;
-    unsigned char chunk[4096];
+    unsigned char chunk[LINUX_CANONICAL_RECORD_LIMIT + 1];
     size_t next, end;
 #ifdef _WIN32
     HANDLE handle;
@@ -52,7 +56,7 @@ typedef struct {
 } Trace;
 
 enum { PAUSED, STEP, CONTINUE };
-enum { NO_LINE, LINE, CONTROL_EOF, CONTROL_ERROR, BAD_LINE };
+enum { NO_LINE, LINE, CONTROL_EOF, CONTROL_ERROR, BAD_LINE, BAD_TERMINAL_RECORD };
 
 // vm_create callbacks have no context pointer; only one session lives in a
 // CLI process. No worker thread executes VM instructions or reads state.
@@ -125,11 +129,19 @@ static int append_input(Input *input, const char *hex) {
 }
 
 static int emit(Trace *t, const char *format, ...) {
-    va_list args;
+    if (t->fatal == ERR_WRITE) return 0;
+    va_list args, copy;
     va_start(args, format);
-    int n = vfprintf(stderr, format, args);
+    va_copy(copy, args);
+    int length = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+    int regular, ok = 0;
+    if (length >= 0 && begin_guarded_record(stderr, (uintmax_t)length, &regular)) {
+        ok = vfprintf(stderr, format, args) == length && !fflush(stderr);
+        ok = finish_guarded_record(stderr, regular, ok);
+    }
     va_end(args);
-    if (n < 0 || fflush(stderr)) {
+    if (!ok) {
         t->fatal = ERR_WRITE;
         return 0;
     }
@@ -227,9 +239,23 @@ static int fill_control(Control *c, int wait) {
     if (ready < 0) return errno == EINTR ? NO_LINE : CONTROL_ERROR;
     if (!ready) return NO_LINE;
     if (p.revents & POLLNVAL) return CONTROL_ERROR;
+#ifdef __linux__
+    struct termios settings;
+    tcflag_t flags = tcgetattr(STDIN_FILENO, &settings) ? 0 : settings.c_lflag;
+#endif
     ssize_t n = read(STDIN_FILENO, c->chunk, sizeof c->chunk);
     if (n < 0) return errno == EINTR || errno == EAGAIN ? NO_LINE : CONTROL_ERROR;
     if (!n) return CONTROL_EOF;
+#ifdef __linux__
+    if (linux_canonical_record_ambiguous(flags, (size_t)n)) {
+        // Discard the whole kernel record, not a prefix up to a quoted LF.
+        // A previously buffered VEOF fragment cannot complete a command
+        // with any part of this rejected record.
+        c->length = 0;
+        c->overflow = 0;
+        return BAD_TERMINAL_RECORD;
+    }
+#endif
     c->next = 0; c->end = (size_t)n;
     return LINE;
 #endif
@@ -431,6 +457,7 @@ static void advance(Trace *t) {
 }
 
 int trace_program(const Program *program) {
+    if (!control_streams_safe()) return EXIT_FAILURE;
     Trace t = {.program = program};
 #ifdef _WIN32
     t.control.handle = GetStdHandle(STD_INPUT_HANDLE);
@@ -456,6 +483,8 @@ int trace_program(const Program *program) {
         int err = r == LINE ? command(&t) : r == BAD_LINE ? ERR_RUN_MODE : 0;
         if (err == ERR_MEMORY) t.fatal = err;
         else if (err) diag(&t, err, 0, 0);
+        else if (r == BAD_TERMINAL_RECORD)
+            diag(&t, ERR_TERMINAL_LINE, 0, LINUX_CANONICAL_RECORD_LIMIT);
         if (!t.quit && !t.fatal && t.mode != PAUSED) advance(&t);
     }
     if (t.fatal && t.fatal != ERR_WRITE) diag(&t, t.fatal, 0, 0);

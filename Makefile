@@ -29,7 +29,7 @@ build/cli-version.h: FORCE scripts/version.sh
 
 src/run.o tests/test_listing_limit.o: build/cli-version.h
 
-build/vm/63: build/cli-version.h $(VM_SRCS) src/tokenizer.h src/vm.h src/diagnostic.h src/utils.h src/run.h src/input.h src/output_guard.h runtime/integer.c runtime/heap.h runtime/linux_input.h
+build/vm/63: build/cli-version.h $(VM_SRCS) src/tokenizer.h src/vm.h src/diagnostic.h src/utils.h src/run.h src/input.h src/output_guard.h src/file_identity.h runtime/integer.c runtime/heap.h runtime/linux_input.h
 	mkdir -p build/vm
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Ibuild -DCHARLESS_VM_ONLY -o $@ $(VM_SRCS)
 

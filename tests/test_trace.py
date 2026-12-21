@@ -364,6 +364,32 @@ class Trace(unittest.TestCase):
         s.p.stdin.close()
         s.assert_exit(0, b"")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_quoted_lf_cannot_split_a_truncated_control_record(self):
+        import pty
+        import termios
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~termios.ECHO
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        s = self.session(b"101200020200", stdin=slave)
+        s.expect("74 stop start 1 101")
+        os.write(master, b"status".ljust(4093) + b"\n")
+        s.expect("74 status 1 101 0")
+        os.write(master, b"status".ljust(4094) + b"\n")
+        s.expect("61030004095")
+        # No prefix or truncated suffix may append program input.
+        os.write(master, b"input 31\x16\ninput " + b"32" * 2500 +
+                 b"\ninput 343220\ncontinue\n")
+        s.expect("61030004095")
+        s.expect("74 ok input")
+        s.expect("74 stop eof 13 000")
+        os.write(master, b"quit\n")
+        s.assert_exit(0, b"42\n")
+
     def test_quit_while_waiting_or_running(self):
         for src in (b"101200", b"7002009900200"):
             s = self.session(src)
@@ -453,6 +479,74 @@ class Trace(unittest.TestCase):
         s.expect("74 stop eof 14 000")
         os.write(master, b"quit\n")
         s.assert_exit(0, b"42\n")
+
+    def test_control_file_cannot_alias_output(self):
+        self.source.write_bytes(b"210200000")
+        control = self.source.parent / "control"
+        alias = self.source.parent / "alias"
+        for stream in ("stdout", "stderr"):
+            for hardlink in (True, False):
+                with self.subTest(stream=stream, hardlink=hardlink):
+                    original = b"continue\nquit\n" if stream == "stdout" else b"garbage\n"
+                    control.write_bytes(original)
+                    if hardlink:
+                        os.link(control, alias)
+                    try:
+                        with control.open("rb") as inp, (alias if hardlink else control).open("ab") as out:
+                            options = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, stream: out}
+                            if os.name == "posix":
+                                import resource
+                                def limit():
+                                    resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+                                options["preexec_fn"] = limit
+                            p = subprocess.run([str(CLI), "74", str(self.source)], stdin=inp,
+                                               timeout=3, **options)
+                        self.assertEqual(p.returncode, 1)
+                        self.assertEqual(control.read_bytes(), original)
+                        self.assertEqual(self.source.read_bytes(), b"210200000")
+                    finally:
+                        if hardlink:
+                            alias.unlink()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX debug-frame byte budget")
+    def test_never_append_partial_frame_at_file_size_limit(self):
+        import resource
+        self.source.write_bytes(b"000")
+        sink = self.source.parent / "debug"
+        initial = b"old"
+        start = b"74 stop start 1 000\n"
+        for budget in (len(initial) + 1, len(initial) + len(start) + 2):
+            with self.subTest(budget=budget):
+                sink.write_bytes(initial)
+                def limit():
+                    resource.setrlimit(resource.RLIMIT_FSIZE, (budget, budget))
+                with sink.open("ab") as err:
+                    p = subprocess.run([str(CLI), "74", str(self.source)], input=b"status\nquit\n",
+                                       stdout=subprocess.PIPE, stderr=err, timeout=5, preexec_fn=limit)
+                self.assertEqual((p.returncode, p.stdout), (1, b""))
+                expected = initial + (start if budget >= len(initial) + len(start) else b"")
+                self.assertEqual(sink.read_bytes(), expected)
+
+    def test_frames_respect_independent_lock(self):
+        self.source.write_bytes(b"000")
+        sink = self.source.parent / "debug"
+        sink.write_bytes(b"old")
+        with sink.open("r+b") as holder, sink.open("ab") as err:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+                unlock = lambda: msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.lockf(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                unlock = lambda: fcntl.lockf(holder, fcntl.LOCK_UN)
+            try:
+                p = subprocess.run([str(CLI), "74", str(self.source)], input=b"quit\n",
+                                   stdout=subprocess.PIPE, stderr=err, timeout=5)
+                self.assertEqual((p.returncode, p.stdout), (1, b""))
+            finally:
+                unlock()
+        self.assertEqual(sink.read_bytes(), b"old")
 
     def test_arguments_and_invalid_source(self):
         self.source.write_bytes(b"bad")

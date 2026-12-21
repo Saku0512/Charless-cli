@@ -108,6 +108,79 @@ class Repl(unittest.TestCase):
         self.session([ONE, LOOP, PRINT, LOOP, VALUE + PRINT], b"1\n42\n",
                      b"61027001\n61027001\n")
 
+    def test_malformed_arguments_do_not_append_to_candidate(self):
+        source = self.cwd / "candidate.63"
+        source.write_bytes(b"000")
+        with source.open("ab") as sink:
+            p = subprocess.run([CLI, "69", str(source)], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=sink, timeout=5)
+        self.assertEqual((p.returncode, p.stdout), (1, b""))
+        self.assertEqual(source.read_bytes(), b"000")
+
+    def test_control_file_cannot_alias_output(self):
+        original = b"210200\n"
+        control = self.cwd / "control"
+        alias = self.cwd / "alias"
+        for stream in ("stdout", "stderr"):
+            for hardlink in (True, False):
+                with self.subTest(stream=stream, hardlink=hardlink):
+                    control.write_bytes(original)
+                    if hardlink:
+                        os.link(control, alias)
+                    try:
+                        # The output instruction would append another line to
+                        # the very file supplying source code and runtime data.
+                        if stream == "stderr":
+                            control.write_bytes(b"bad\n")
+                        before = control.read_bytes()
+                        with control.open("rb") as inp, (alias if hardlink else control).open("ab") as out:
+                            options = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, stream: out}
+                            # Bound an unfixed self-feeding diagnostic loop on POSIX.
+                            if os.name == "posix":
+                                import resource
+                                def limit():
+                                    resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+                                options["preexec_fn"] = limit
+                            p = subprocess.run([CLI, "69"], stdin=inp, timeout=3, **options)
+                        self.assertEqual(p.returncode, 1)
+                        self.assertEqual(control.read_bytes(), before)
+                    finally:
+                        if hardlink:
+                            alias.unlink()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX diagnostic byte budget")
+    def test_diagnostic_size_limit_never_partially_appends(self):
+        import resource
+        sink = self.cwd / "diagnostic"
+        sink.write_bytes(b"old")
+        def limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+        with sink.open("ab") as err:
+            p = subprocess.run([CLI, "69"], input=b"bad\n", stdout=subprocess.PIPE,
+                               stderr=err, timeout=5, preexec_fn=limit)
+        self.assertEqual((p.returncode, p.stdout), (1, b""))
+        self.assertEqual(sink.read_bytes(), b"old")
+
+    def test_diagnostic_respects_independent_lock(self):
+        sink = self.cwd / "diagnostic"
+        sink.write_bytes(b"old")
+        with sink.open("r+b") as holder, sink.open("ab") as err:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+                unlock = lambda: msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.lockf(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                unlock = lambda: fcntl.lockf(holder, fcntl.LOCK_UN)
+            try:
+                p = subprocess.run([CLI, "69"], input=b"bad\n", stdout=subprocess.PIPE,
+                                   stderr=err, timeout=5)
+                self.assertEqual((p.returncode, p.stdout), (1, b""))
+            finally:
+                unlock()
+        self.assertEqual(sink.read_bytes(), b"old")
+
     def pipe_process(self, command=None, stderr=subprocess.PIPE, **options):
         p = subprocess.Popen(command or [CLI, "69"], cwd=self.cwd, stderr=stderr,
                              bufsize=0, **options)
@@ -678,8 +751,8 @@ class Repl(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical line limit")
     def test_canonical_source_limit_precedes_execution_and_reset(self):
         p, master, expect, send = self.terminal()
-        send(ONE.ljust(4094))
-        for line in (RESET.ljust(4095), ONE.ljust(4095) + b"999", PRINT.ljust(5000)):
+        send(ONE.ljust(4093))
+        for line in (RESET.ljust(4094), RESET.ljust(4095), ONE.ljust(4095) + b"999", PRINT.ljust(5000)):
             send(line, b"61030004095\n")
         send(PRINT, b"1\n")
         send(PRINT, b"50020201\n")
@@ -691,8 +764,8 @@ class Repl(unittest.TestCase):
         p, master, expect, send = self.terminal()
         os.write(master, b"101200020200\n")
         expect(b"101> ")
-        send(b"9" * 4094, b"9" * 4094 + b"\n")
-        for op, value in [(b"100", b"265".ljust(4095)), (b"101", b"9" * 5000),
+        send(b"9" * 4093, b"9" * 4093 + b"\n")
+        for op, value in [(b"100", b"265".ljust(4094)), (b"100", b"265".ljust(4095)), (b"101", b"9" * 5000),
                           (b"102", b"265".ljust(5000))]:
             os.write(master, ONE + op + b"200" + PRINT + b"\n")
             expect(op + b"> ")
@@ -700,6 +773,46 @@ class Repl(unittest.TestCase):
             send(PRINT, b"1\n")
         os.write(master, b"\x04")
         self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_quoted_lf_cannot_split_a_truncated_canonical_record(self):
+        p, master, expect, send = self.terminal()
+        send(ONE)
+        # A quoted LF is data, so this is a SINGLE kernel record. No
+        # apparent command before the quoted LF may execute.
+        os.write(master, b"101200020200\x16\n" + b"1" * 5000 + b"\n" + PRINT + b"\n")
+        expect(b"61030004095\n69> 1\n69> ")
+        send(ONE)
+        os.write(master, b"101200020200\n")
+        expect(b"101> ")
+        # Also exercise VEOF on a record with a quoted LF at the very
+        # end of the retained prefix, followed by a queued real command.
+        os.write(master, b"2" * 4094 + b"\x16\n" + b"3" * 100 + b"\x04" + PRINT + b"\n")
+        expect(b"61031011\n69> 1\n69> ")
+        os.write(master, b"\x04")
+        self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(PROBE and sys.platform.startswith("linux"), "Linux interrupt runner")
+    def test_cancelled_or_retained_ambiguous_record_keeps_next_command(self):
+        import pty
+        import termios
+
+        for mode, prefix, bad, diagnostic in (
+                ("veof-read", ONE + b"\n101200020200\n",
+                 b"2\x16\n" + b"3" * 5000, b"61021011\n"),
+                ("pending", ONE + b"\n" + ONE + b"\n",
+                 PRINT + b"\x16\n" + b"3" * 5000, b"61020000\n61030004095\n")):
+            with self.subTest(mode=mode):
+                master, slave = pty.openpty()
+                self.addCleanup(os.close, master)
+                self.addCleanup(os.close, slave)
+                attrs = termios.tcgetattr(slave)
+                attrs[3] &= ~termios.ECHO
+                termios.tcsetattr(slave, termios.TCSANOW, attrs)
+                p = self.pipe_process([PROBE, mode], stdin=slave, stdout=subprocess.PIPE)
+                os.write(master, prefix + bad + b"\n" + PRINT + b"\n\x04")
+                out, err = p.communicate(timeout=5)
+                self.assertEqual((p.returncode, out, err), (0, b"1\n", diagnostic))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux noncanonical terminal")
     def test_noncanonical_long_lines_are_complete(self):

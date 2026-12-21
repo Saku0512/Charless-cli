@@ -27,15 +27,74 @@ pub(super) fn open_for_save(path: &Path) -> Result<File, Error> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        // Deny deleting or renaming this path until we have checked the
+        // staged copy against it. Other writers remain subject to revalidation.
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
-    let file = options.open(path).map_err(message)?;
+    let file = options
+        .open(path)
+        .map_err(|e| format!("保存先の確認: {e}"))?;
     if !file.metadata().map_err(message)?.is_file() {
         return Err(UNSAFE_METADATA.into());
     }
     validate(&file)?;
     Ok(file)
+}
+
+// This excludes access time, which our own reads can change. A final
+// revision comparison catches writes or metadata changes during verification.
+#[cfg(unix)]
+pub(super) type Revision = (i64, i64, i64, i64, u64);
+
+#[cfg(unix)]
+pub(super) fn revision(file: &File) -> Result<Revision, Error> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata().map_err(message)?;
+    Ok((
+        m.ctime(),
+        m.ctime_nsec(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.len(),
+    ))
+}
+
+#[cfg(windows)]
+pub(super) type Revision = (i64, i64, i64, u32, u64);
+
+#[cfg(windows)]
+pub(super) fn revision(file: &File) -> Result<Revision, Error> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+    let mut info = FILE_BASIC_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(format!(
+            "ファイルの更新情報: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok((
+        info.CreationTime,
+        info.LastWriteTime,
+        info.ChangeTime,
+        info.FileAttributes,
+        file.metadata().map_err(message)?.len(),
+    ))
 }
 
 #[cfg(unix)]
@@ -44,10 +103,47 @@ fn validate(file: &File) -> Result<(), Error> {
     let meta = file.metadata().map_err(message)?;
     // Replacing a multiply linked inode would silently leave the other
     // names pointing at stale contents. Never copy set-id bits onto new data.
-    if meta.nlink() != 1 || meta.mode() & 0o6000 != 0 {
+    if meta.nlink() != 1 || meta.mode() & 0o6000 != 0 || meta.permissions().readonly() {
         return Err(UNSAFE_METADATA.into());
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn private_directory(parent: &Path) -> Result<tempfile::TempDir, Error> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::Builder::new()
+        .prefix(".charless-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .map_err(message)?;
+    let handle = File::open(dir.path()).map_err(message)?;
+    let meta = handle.metadata().map_err(message)?;
+    if meta.mode() & 0o777 != 0o700 {
+        return Err(UNSAFE_METADATA.into());
+    }
+    #[cfg(target_os = "macos")]
+    macos::verify_private_directory(&handle)?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+pub(super) fn verify(
+    original: &File,
+    staged: &File,
+    _path: &Path,
+    _staged_path: &Path,
+) -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+    validate(original)?;
+    let a = original.metadata().map_err(message)?;
+    let b = staged.metadata().map_err(message)?;
+    if a.uid() != b.uid() || a.gid() != b.gid() || a.mode() != b.mode() || b.nlink() != 1 {
+        return Err(UNSAFE_METADATA.into());
+    }
+    #[cfg(target_os = "linux")]
+    linux::verify_inode_flags(original, staged)?;
+    verify_extended(original, staged)
 }
 
 #[cfg(unix)]
@@ -58,34 +154,31 @@ pub(super) fn stage(
     source: &str,
 ) -> Result<NamedTempFile, Error> {
     if let Some(original) = original {
-        #[cfg(target_os = "linux")]
-        linux::copy_inode_flags(original, temp.as_file())?;
-        #[cfg(target_os = "macos")]
-        macos::copy_acl(original, temp.as_file())?;
-    }
-    temp.write_all(source.as_bytes()).map_err(message)?;
-    if let Some(original) = original {
         use std::os::unix::{fs::MetadataExt, io::AsRawFd};
         let meta = original.metadata().map_err(message)?;
         let staged = temp.as_file();
-        copy_extended(original, staged)?;
         let current = staged.metadata().map_err(message)?;
+        // Owner/group must be correct before an ACL grants access. A private
+        // directory additionally prevents traversal while metadata is staged.
         if meta.uid() != current.uid() || meta.gid() != current.gid() {
-            // Do not change ownership to the app owner or group by accident.
-            // fchown may legitimately be denied; never request privileges.
             if unsafe { libc::fchown(staged.as_raw_fd(), meta.uid(), meta.gid()) } != 0 {
                 return Err(message(io::Error::last_os_error()));
             }
         }
+        #[cfg(target_os = "linux")]
+        linux::copy_inode_flags(original, staged)?;
+        #[cfg(target_os = "macos")]
+        macos::copy_acl(original, staged)?;
+    }
+    temp.write_all(source.as_bytes()).map_err(message)?;
+    if let Some(original) = original {
+        let meta = original.metadata().map_err(message)?;
+        let staged = temp.as_file();
+        copy_extended(original, staged)?;
         staged
             .set_permissions(meta.permissions())
             .map_err(message)?;
-        let result = staged.metadata().map_err(message)?;
-        if meta.uid() != result.uid() || meta.gid() != result.gid() || meta.mode() != result.mode()
-        {
-            return Err(UNSAFE_METADATA.into());
-        }
-        verify_extended(original, staged)?;
+        verify(original, staged, _path, temp.path())?;
     }
     temp.as_file().sync_all().map_err(message)?;
     Ok(temp)
@@ -116,20 +209,31 @@ mod linux {
 
     // Preserve only user-settable settings that do not grant privileges.
     // Other bits describe the new inode's own filesystem representation.
-    pub fn copy_inode_flags(original: &File, staged: &File) -> Result<(), Error> {
-        const USER_FLAGS: libc::c_int = 0x40 | 0x80 | 0x08; // nodump, noatime, sync
-        fn read(file: &File) -> Result<Option<libc::c_int>, Error> {
-            let mut flags: libc::c_int = 0;
-            if unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } == 0 {
-                return Ok(Some(flags));
-            }
-            let err = io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(libc::ENOTTY | libc::EOPNOTSUPP)) {
-                return Ok(None);
-            }
-            Err(message(err))
+    const USER_FLAGS: libc::c_int = 0x40 | 0x80 | 0x08; // nodump, noatime, sync
+
+    fn read_flags(file: &File) -> Result<Option<libc::c_int>, Error> {
+        let mut flags: libc::c_int = 0;
+        if unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } == 0 {
+            return Ok(Some(flags));
         }
-        let (original_flags, current) = match (read(original)?, read(staged)?) {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ENOTTY | libc::EOPNOTSUPP)) {
+            return Ok(None);
+        }
+        Err(message(err))
+    }
+
+    pub fn verify_inode_flags(original: &File, staged: &File) -> Result<(), Error> {
+        if read_flags(original)?.map(|n| n & USER_FLAGS)
+            != read_flags(staged)?.map(|n| n & USER_FLAGS)
+        {
+            return Err(UNSAFE_METADATA.into());
+        }
+        Ok(())
+    }
+
+    pub fn copy_inode_flags(original: &File, staged: &File) -> Result<(), Error> {
+        let (original_flags, current) = match (read_flags(original)?, read_flags(staged)?) {
             (None, None) => return Ok(()),
             (Some(original), Some(current)) => (original, current),
             _ => return Err(UNSAFE_METADATA.into()),
@@ -140,7 +244,8 @@ mod linux {
         {
             return Err(message(io::Error::last_os_error()));
         }
-        if read(staged)?.map(|flags| flags & USER_FLAGS) != Some(original_flags & USER_FLAGS) {
+        if read_flags(staged)?.map(|flags| flags & USER_FLAGS) != Some(original_flags & USER_FLAGS)
+        {
             return Err(UNSAFE_METADATA.into());
         }
         Ok(())
@@ -302,17 +407,82 @@ mod macos {
         // The parent directory may have inherited ACLs even on an empty
         // temporary file. Ensure exact access before writing any bytes.
         native_copy(original, staged, libc::COPYFILE_ACL)?;
-        verify_extended(original, staged)
+        verify_acl(original, staged)
     }
 
     pub fn copy_extended(original: &File, staged: &File) -> Result<(), Error> {
         // Use the native fd-based API for xattrs, Finder information and
         // resource forks, without copying the data or old modification times.
+        // Bound metadata our verifier can read before starting the native
+        // copy. A later change still fails the final byte-for-byte comparison.
+        attributes(original)?;
         native_copy(original, staged, libc::COPYFILE_XATTR)
     }
 
-    pub fn verify_extended(original: &File, staged: &File) -> Result<(), Error> {
+    pub fn verify_private_directory(file: &File) -> Result<(), Error> {
+        // Darwin's extended ACL could override mode 0700. Refuse an inherited
+        // ACL on this private directory rather than exposing staged content.
+        if acl_bytes(file)?.is_some() {
+            return Err(UNSAFE_METADATA.into());
+        }
+        Ok(())
+    }
+
+    fn verify_acl(original: &File, staged: &File) -> Result<(), Error> {
         if acl_bytes(original)? != acl_bytes(staged)? {
+            return Err(UNSAFE_METADATA.into());
+        }
+        Ok(())
+    }
+
+    fn attributes(file: &File) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>, Error> {
+        use std::ffi::CString;
+        use std::ptr;
+        const MAX_METADATA: usize = 64 * 1024 * 1024;
+        let fd = file.as_raw_fd();
+        let mut total = 0usize;
+        fn length(n: libc::ssize_t) -> Result<usize, Error> {
+            if n < 0 {
+                Err(message(io::Error::last_os_error()))
+            } else {
+                Ok(n as usize)
+            }
+        }
+        let size = length(unsafe { libc::flistxattr(fd, ptr::null_mut(), 0, 0) })?;
+        if size > MAX_METADATA {
+            return Err(UNSAFE_METADATA.into());
+        }
+        let mut attrs = std::collections::BTreeMap::new();
+        if size == 0 {
+            return Ok(attrs);
+        }
+        let mut names = vec![0u8; size];
+        let n = length(unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), size, 0) })?;
+        names.truncate(n);
+        for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+            let key = CString::new(name).map_err(|e| e.to_string())?;
+            let size =
+                length(unsafe { libc::fgetxattr(fd, key.as_ptr(), ptr::null_mut(), 0, 0, 0) })?;
+            total = total
+                .checked_add(size)
+                .filter(|&n| n <= MAX_METADATA)
+                .ok_or(UNSAFE_METADATA)?;
+            let mut data = vec![0u8; size.max(1)];
+            let n = length(unsafe {
+                libc::fgetxattr(fd, key.as_ptr(), data.as_mut_ptr().cast(), data.len(), 0, 0)
+            })?;
+            if size != n {
+                return Err(UNSAFE_METADATA.into());
+            }
+            data.truncate(n);
+            attrs.insert(name.to_vec(), data);
+        }
+        Ok(attrs)
+    }
+
+    pub fn verify_extended(original: &File, staged: &File) -> Result<(), Error> {
+        verify_acl(original, staged)?;
+        if attributes(original)? != attributes(staged)? {
             return Err(UNSAFE_METADATA.into());
         }
         Ok(())
@@ -337,21 +507,27 @@ fn verify_extended(_original: &File, _staged: &File) -> Result<(), Error> {
 #[cfg(windows)]
 pub(super) mod win {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
     use std::fs;
+    use std::io::Read;
     use std::os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::{FileTimesExt, MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
+        io::{AsRawHandle, FromRawHandle},
     };
     use std::{ptr, slice};
     use windows_sys::Win32::{
-        Foundation::LocalFree,
+        Foundation::{
+            LocalFree, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_SHARING_VIOLATION, HANDLE,
+            INVALID_HANDLE_VALUE,
+        },
         Security::{
             Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT},
             *,
         },
         Storage::FileSystem::*,
-        System::SystemServices::FILE_PERSISTENT_ACLS,
+        System::SystemServices::{FILE_NAMED_STREAMS, FILE_PERSISTENT_ACLS},
     };
 
     fn wide(path: &Path) -> Vec<u16> {
@@ -361,7 +537,7 @@ pub(super) mod win {
     pub(super) fn validate(file: &File) -> Result<(), Error> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(message(io::Error::last_os_error()));
+            return Err(phase("ファイル識別情報の確認", io::Error::last_os_error()));
         }
         // CopyFile can use different encryption keys, and replacing a reparse
         // point would replace a link rather than save its contents.
@@ -370,7 +546,8 @@ pub(super) mod win {
                 & (FILE_ATTRIBUTE_ENCRYPTED
                     | FILE_ATTRIBUTE_REPARSE_POINT
                     | FILE_ATTRIBUTE_OFFLINE
-                    | FILE_ATTRIBUTE_TEMPORARY)
+                    | FILE_ATTRIBUTE_TEMPORARY
+                    | FILE_ATTRIBUTE_READONLY)
                 != 0
         {
             return Err(UNSAFE_METADATA.into());
@@ -378,7 +555,7 @@ pub(super) mod win {
         Ok(())
     }
 
-    fn persistent_acl(file: &File) -> Result<bool, Error> {
+    fn volume_flags(file: &File) -> Result<u32, Error> {
         let mut flags = 0;
         if unsafe {
             GetVolumeInformationByHandleW(
@@ -393,9 +570,168 @@ pub(super) mod win {
             )
         } == 0
         {
-            return Err(message(io::Error::last_os_error()));
+            return Err(phase(
+                "ファイルシステム機能の確認",
+                io::Error::last_os_error(),
+            ));
         }
-        Ok(flags & FILE_PERSISTENT_ACLS != 0)
+        Ok(flags)
+    }
+
+    fn persistent_acl(file: &File) -> Result<bool, Error> {
+        Ok(volume_flags(file)? & FILE_PERSISTENT_ACLS != 0)
+    }
+
+    fn phase(label: &str, err: io::Error) -> Error {
+        format!("{label}: {err}")
+    }
+
+    const MAX_COPY_BYTES: i64 = 64 * 1024 * 1024;
+
+    // Verify every stream, not just the unnamed source text. The native copy
+    // supports ADS and other file metadata; cap its total work and check that
+    // it is still reading the exact destination inode opened by the app.
+    fn named_streams(file: &File, path: &Path) -> Result<BTreeMap<OsString, Vec<u8>>, Error> {
+        let mut streams = BTreeMap::new();
+        if volume_flags(file)? & FILE_NAMED_STREAMS == 0 {
+            return Ok(streams);
+        }
+        let mut data = WIN32_FIND_STREAM_DATA::default();
+        let handle = unsafe {
+            FindFirstStreamW(
+                wide(path).as_ptr(),
+                FindStreamInfoStandard,
+                (&mut data as *mut WIN32_FIND_STREAM_DATA).cast(),
+                0,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+                return Ok(streams);
+            }
+            return Err(phase("代替データストリームの列挙", err));
+        }
+        struct Search(HANDLE);
+        impl Drop for Search {
+            fn drop(&mut self) {
+                unsafe {
+                    FindClose(self.0);
+                }
+            }
+        }
+        let handle = Search(handle);
+        let mut total = 0i64;
+        loop {
+            let end = data
+                .cStreamName
+                .iter()
+                .position(|&c| c == 0)
+                .ok_or(UNSAFE_METADATA)?;
+            let name = OsString::from_wide(&data.cStreamName[..end]);
+            if name != "::$DATA" {
+                let size = data.StreamSize;
+                total = total
+                    .checked_add(size)
+                    .filter(|&n| size >= 0 && n <= MAX_COPY_BYTES)
+                    .ok_or(UNSAFE_METADATA)?;
+                let mut full = path.as_os_str().to_owned();
+                full.push(&name);
+                let mut bytes = Vec::new();
+                File::open(&full)
+                    .map_err(|e| phase("代替データストリームを開く", e))?
+                    .take(size as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| phase("代替データストリームを読む", e))?;
+                if bytes.len() as i64 != size || streams.insert(name, bytes).is_some() {
+                    return Err(UNSAFE_METADATA.into());
+                }
+            }
+            if unsafe {
+                FindNextStreamW(handle.0, (&mut data as *mut WIN32_FIND_STREAM_DATA).cast())
+            } == 0
+            {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_HANDLE_EOF as i32) {
+                    return Err(phase("代替データストリームの列挙", err));
+                }
+                break;
+            }
+        }
+        Ok(streams)
+    }
+
+    struct CopyGuard {
+        id: super::super::Identity,
+    }
+
+    unsafe extern "system" fn copy_progress(
+        total_size: i64,
+        transferred: i64,
+        stream_size: i64,
+        stream_transferred: i64,
+        stream: u32,
+        _reason: u32,
+        source: HANDLE,
+        _destination: HANDLE,
+        context: *const std::ffi::c_void,
+    ) -> u32 {
+        if total_size < 0
+            || total_size > MAX_COPY_BYTES
+            || transferred > MAX_COPY_BYTES
+            || stream_size < 0
+            || stream_size > MAX_COPY_BYTES
+            || stream_transferred > MAX_COPY_BYTES
+            || (stream == 1
+                && (stream_size > super::super::MAX_SOURCE as i64
+                    || stream_transferred > super::super::MAX_SOURCE as i64))
+            || source.is_null()
+            || source == INVALID_HANDLE_VALUE
+        {
+            return PROGRESS_CANCEL;
+        }
+        // Borrow the callback-owned handle; clone before constructing identity
+        // because identity normally owns (and closes) its File argument.
+        let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(source) });
+        let context = unsafe { &*context.cast::<CopyGuard>() };
+        if file
+            .try_clone()
+            .ok()
+            .and_then(|f| super::super::identity(f).ok())
+            .as_ref()
+            != Some(&context.id)
+        {
+            return PROGRESS_CANCEL;
+        }
+        PROGRESS_CONTINUE
+    }
+
+    pub(crate) fn verify(
+        original: &File,
+        staged: &File,
+        path: &Path,
+        staged_path: &Path,
+    ) -> Result<(), Error> {
+        validate(original)?;
+        let a = original.metadata().map_err(|e| phase("保存先の属性", e))?;
+        let b = staged
+            .metadata()
+            .map_err(|e| phase("一時ファイルの属性", e))?;
+        if (a.file_attributes() & !FILE_ATTRIBUTE_NORMAL)
+            != (b.file_attributes() & !FILE_ATTRIBUTE_NORMAL)
+            || a.creation_time() != b.creation_time()
+        {
+            return Err(UNSAFE_METADATA.into());
+        }
+        if persistent_acl(original)?
+            && !Security::read(original)?.equivalent(&Security::read(staged)?)
+        {
+            return Err(UNSAFE_METADATA.into());
+        }
+        if named_streams(original, path)? != named_streams(staged, staged_path)? {
+            return Err(UNSAFE_METADATA.into());
+        }
+        Ok(())
     }
 
     // GetSecurityInfo allocates a single descriptor for the owner, primary
@@ -478,7 +814,10 @@ pub(super) mod win {
                 )
             };
             if code != 0 {
-                return Err(message(io::Error::from_raw_os_error(code as i32)));
+                return Err(phase(
+                    "アクセス制御の取得",
+                    io::Error::from_raw_os_error(code as i32),
+                ));
             }
             let mut revision = 0;
             if unsafe {
@@ -489,7 +828,7 @@ pub(super) mod win {
                 )
             } == 0
             {
-                return Err(message(io::Error::last_os_error()));
+                return Err(phase("アクセス制御の保護状態", io::Error::last_os_error()));
             }
             Ok(security)
         }
@@ -538,7 +877,7 @@ pub(super) mod win {
             let file = OpenOptions::new()
                 .access_mode(access)
                 .open(path)
-                .map_err(message)?;
+                .map_err(|e| phase("一時ファイルのアクセス制御を開く", e))?;
             let code = unsafe {
                 SetSecurityInfo(
                     file.as_raw_handle(),
@@ -551,7 +890,10 @@ pub(super) mod win {
                 )
             };
             if code != 0 {
-                return Err(message(io::Error::from_raw_os_error(code as i32)));
+                return Err(phase(
+                    "一時ファイルのアクセス制御を設定",
+                    io::Error::from_raw_os_error(code as i32),
+                ));
             }
             Ok(())
         }
@@ -587,19 +929,55 @@ pub(super) mod win {
         }
         let (file, temp_path) = temp.into_parts();
         drop(file);
-        fs::copy(path, &temp_path).map_err(message)?;
+        let copy = CopyGuard {
+            id: super::super::identity(
+                original
+                    .try_clone()
+                    .map_err(|e| phase("元ファイルの識別情報", e))?,
+            )?,
+        };
+        if meta.len() > super::super::MAX_SOURCE
+            || named_streams(original, path)?
+                .values()
+                .map(|v| v.len() as u64)
+                .sum::<u64>()
+                > MAX_COPY_BYTES as u64 - meta.len()
+        {
+            return Err(UNSAFE_METADATA.into());
+        }
+        if unsafe {
+            CopyFileExW(
+                wide(path).as_ptr(),
+                wide(&temp_path).as_ptr(),
+                Some(copy_progress),
+                (&copy as *const CopyGuard).cast(),
+                ptr::null_mut(),
+                0,
+            )
+        } == 0
+        {
+            return Err(phase(
+                "一時ファイルへの属性付きコピー",
+                io::Error::last_os_error(),
+            ));
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&temp_path)
-            .map_err(message)?;
+            .map_err(|e| phase("コピー済み一時ファイルを開く", e))?;
         // Rewrite only the unnamed data stream, leaving the other streams
         // intact. Copying and changing a staging file cannot damage the old
         // contents if a subsequent operation fails.
-        file.set_len(0).map_err(message)?;
-        file.write_all(source.as_bytes()).map_err(message)?;
-        file.set_times(fs::FileTimes::new().set_created(meta.created().map_err(message)?))
-            .map_err(message)?;
+        file.set_len(0)
+            .map_err(|e| phase("一時ファイルの内容を切り詰める", e))?;
+        file.write_all(source.as_bytes())
+            .map_err(|e| phase("一時ファイルへ書き込む", e))?;
+        file.set_times(
+            fs::FileTimes::new()
+                .set_created(meta.created().map_err(|e| phase("作成日時を取得", e))?),
+        )
+        .map_err(|e| phase("作成日時を設定", e))?;
         let attributes = meta.file_attributes();
         let settable = attributes
             & (FILE_ATTRIBUTE_HIDDEN
@@ -612,7 +990,10 @@ pub(super) mod win {
             settable
         };
         if unsafe { SetFileAttributesW(wide(&temp_path).as_ptr(), attr) } == 0 {
-            return Err(message(io::Error::last_os_error()));
+            return Err(phase(
+                "一時ファイルの属性を設定",
+                io::Error::last_os_error(),
+            ));
         }
         let result = file.metadata().map_err(message)?;
         // Reject copy mechanisms that could not preserve a meaningful file
@@ -628,7 +1009,8 @@ pub(super) mod win {
                 return Err(UNSAFE_METADATA.into());
             }
         }
-        file.sync_all().map_err(message)?;
+        file.sync_all()
+            .map_err(|e| phase("一時ファイルの書き込みを確定", e))?;
         Ok(NamedTempFile::from_parts(file, temp_path))
     }
 
@@ -646,7 +1028,42 @@ pub(super) mod win {
             )
         } == 0
         {
-            return Err(message(io::Error::last_os_error()));
+            let err = io::Error::last_os_error();
+            if !matches!(err.raw_os_error(), Some(v) if v == ERROR_ACCESS_DENIED as i32 || v == ERROR_SHARING_VIOLATION as i32)
+            {
+                return Err(phase("ファイルの置換 (MoveFileExW)", err));
+            }
+            // Modern Windows permits POSIX-style replacement even when
+            // compatible handles are open. Do not ignore read-only attributes
+            // or modify the old file's flags in place.
+            let rename = OpenOptions::new()
+                .access_mode(DELETE)
+                .open(&temp_path)
+                .map_err(|e| phase("ファイルの置換 (DELETE handle)", e))?;
+            let path = std::path::absolute(path).map_err(|e| phase("保存先の絶対パス", e))?;
+            let name = wide(&path);
+            let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+            let size = offset + name.len() * 2;
+            let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+            let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+            unsafe {
+                (*info).Anonymous.Flags = 0x1 | 0x2; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+                (*info).RootDirectory = ptr::null_mut();
+                (*info).FileNameLength = ((name.len() - 1) * 2) as u32;
+                ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
+                if SetFileInformationByHandle(
+                    rename.as_raw_handle(),
+                    FileRenameInfoEx,
+                    info.cast(),
+                    size as u32,
+                ) == 0
+                {
+                    return Err(phase(
+                        "ファイルの置換 (FileRenameInfoEx)",
+                        io::Error::last_os_error(),
+                    ));
+                }
+            }
         }
         temp_path.disable_cleanup(true);
         Ok(file)
@@ -656,4 +1073,4 @@ pub(super) mod win {
 #[cfg(windows)]
 use win::validate;
 #[cfg(windows)]
-pub(super) use win::{replace, stage};
+pub(super) use win::{replace, stage, verify};

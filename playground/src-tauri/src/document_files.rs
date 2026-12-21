@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const MAX_SOURCE: u64 = 1024 * 1024;
@@ -101,38 +101,74 @@ struct Snapshot {
     source: String,
 }
 
-fn read_source(path: &Path) -> Result<Snapshot, Error> {
-    check(path)?;
-    let mut file = open_regular(path)?;
+fn read_bytes(file: &mut File) -> Result<Vec<u8>, Error> {
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
-    (&mut file)
-        .take(MAX_SOURCE + 1)
+    file.take(MAX_SOURCE + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_SOURCE {
         return Err("1 MiB 以下のファイルを選択してください。".into());
     }
-    let source =
-        String::from_utf8(bytes).map_err(|_| "UTF-8 のファイルを選択してください。".to_owned())?;
+    Ok(bytes)
+}
+
+fn read_source(path: &Path) -> Result<Snapshot, Error> {
+    check(path)?;
+    let mut file = open_regular(path)?;
+    let source = String::from_utf8(read_bytes(&mut file)?)
+        .map_err(|_| "UTF-8 のファイルを選択してください。".to_owned())?;
     Ok(Snapshot {
         identity: Some(identity(file)?),
         source,
     })
 }
 
-fn check_current(path: &Path, expected: &Snapshot) -> Result<(), Error> {
-    let meta = fs::symlink_metadata(path).map_err(|_| CONFLICT.to_owned())?;
-    if !meta.is_file() || meta.permissions().readonly() {
-        return Err(CONFLICT.into());
+struct Original {
+    file: File,
+    identity: Identity,
+    bytes: Vec<u8>,
+    revision: document_metadata::Revision,
+}
+
+impl Original {
+    fn open(path: &Path) -> Result<Self, Error> {
+        let mut file = document_metadata::open_for_save(path)?;
+        let id = identity(file.try_clone().map_err(|e| e.to_string())?)?;
+        let revision = document_metadata::revision(&file)?;
+        let bytes = read_bytes(&mut file)?;
+        if document_metadata::revision(&file)? != revision {
+            return Err(CONFLICT.into());
+        }
+        Ok(Self {
+            file,
+            identity: id,
+            bytes,
+            revision,
+        })
     }
-    let current = read_source(path).map_err(|_| CONFLICT.to_owned())?;
-    if expected.identity.is_none()
-        || current.identity != expected.identity
-        || current.source != expected.source
-    {
-        return Err(CONFLICT.into());
+
+    fn verify(&self, path: &Path, staged: &tempfile::NamedTempFile) -> Result<(), Error> {
+        // The path must still designate the same writable, safe, regular file.
+        // Compare bytes even when Save As explicitly selected an existing file.
+        let current = Self::open(path).map_err(|_| CONFLICT.to_owned())?;
+        if current.identity != self.identity
+            || current.bytes != self.bytes
+            || current.revision != self.revision
+        {
+            return Err(CONFLICT.into());
+        }
+        // Revalidation happens after the actual staged flush, so metadata
+        // changed while that operation was pending cannot be lost.
+        document_metadata::verify(&current.file, staged.as_file(), path, staged.path())?;
+        let last = document_metadata::open_for_save(path).map_err(|_| CONFLICT.to_owned())?;
+        if document_metadata::revision(&last)? != self.revision
+            || identity(last).map_err(|_| CONFLICT.to_owned())? != self.identity
+        {
+            return Err(CONFLICT.into());
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[path = "document_metadata.rs"]
@@ -143,40 +179,51 @@ fn write_source(path: &Path, source: &str, expected: Option<&Snapshot>) -> Resul
     if source.len() as u64 > MAX_SOURCE {
         return Err("保存できるソースは 1 MiB までです。".into());
     }
-    // Keep the existing file intact if writing fails. Stage beside the destination.
     let parent = path.parent().ok_or("保存先が無効です。")?;
-    let temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     let original = match fs::symlink_metadata(path) {
         Ok(meta) => {
             if !meta.is_file() || meta.permissions().readonly() {
                 return Err("書き込み可能な通常のファイルを選択してください。".into());
             }
-            Some(document_metadata::open_for_save(path)?)
+            Some(Original::open(path)?)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(err.to_string()),
     };
+    if let Some(expected) = expected {
+        let Some(original) = &original else {
+            return Err(CONFLICT.into());
+        };
+        if expected.identity.as_ref() != Some(&original.identity)
+            || expected.source.as_bytes() != original.bytes
+        {
+            return Err(CONFLICT.into());
+        }
+    }
+    // A private same-filesystem staging directory on Unix prevents inherited
+    // ACLs and an intermediate mode/group assignment from exposing new bytes.
+    #[cfg(unix)]
+    let private = document_metadata::private_directory(parent)?;
+    #[cfg(unix)]
+    let stage_parent = private.path();
+    #[cfg(windows)]
+    let stage_parent = parent;
+    let temp = tempfile::NamedTempFile::new_in(stage_parent).map_err(|e| e.to_string())?;
     let exists = original.is_some();
-    let temp = document_metadata::stage(temp, path, original.as_ref(), source)?;
-    // Windows file handles can prevent replacement. Unix's expected snapshot
-    // still keeps the previously opened inode alive.
-    drop(original);
-    // Capture identity from the staged file, not a potentially replaced path
-    // after persist. No fallible read is needed after a successful write.
+    let temp = document_metadata::stage(temp, path, original.as_ref().map(|f| &f.file), source)?;
     let next = Snapshot {
         identity: Some(identity(
             temp.as_file().try_clone().map_err(|e| e.to_string())?,
         )?),
         source: source.to_owned(),
     };
-    if let Some(expected) = expected {
-        // Compare both identity and exact UTF-8 bytes after staging, immediately
-        // before replacement. A vanished/unreadable/invalid source is a conflict.
-        if !exists {
-            return Err(CONFLICT.into());
-        }
-        check_current(path, expected)?;
+    if let Some(original) = &original {
+        original.verify(path, &temp)?;
     }
+    // Windows may deny replacement while the original handle is held.
+    // The rename is still not a general filesystem transaction: an unrelated
+    // process can change the destination in the final interval after checks.
+    drop(original);
     let persisted = if exists {
         document_metadata::replace(temp, path)?
     } else {
@@ -266,6 +313,153 @@ impl DocumentFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Inject an external filesystem change at the staged file's actual fsync
+    // boundary, without changing the production save operation. The hook is
+    // per-thread, so parallel tests still invoke the real Linux syscall.
+    #[cfg(target_os = "linux")]
+    mod at_sync {
+        use std::{cell::RefCell, io};
+        thread_local! {
+            static ACTION: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        }
+
+        pub fn arm(action: impl FnOnce() + 'static) {
+            ACTION.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
+        }
+
+        #[unsafe(no_mangle)]
+        extern "C" fn fsync(fd: libc::c_int) -> libc::c_int {
+            let rc = unsafe { libc::syscall(libc::SYS_fsync, fd) } as libc::c_int;
+            if rc == 0 {
+                // Do not leave a RefCell borrow live while the action runs.
+                let _ = ACTION.try_with(|slot| {
+                    let action = slot.borrow_mut().take();
+                    if let Some(action) = action {
+                        action();
+                    }
+                });
+            } else {
+                let _ = io::Error::last_os_error();
+            }
+            rc
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn put_audit(path: &Path, value: &[u8]) {
+        use std::os::fd::AsRawFd;
+        let file = File::open(path).unwrap();
+        assert_eq!(
+            unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    c"user.audit".as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn final_save_rejects_metadata_changed_during_staged_fsync() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        put_audit(&path, b"old");
+        let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
+        let changed = path.clone();
+        at_sync::arm(move || {
+            fs::set_permissions(&changed, fs::Permissions::from_mode(0o600)).unwrap();
+            put_audit(&changed, b"new");
+        });
+        assert!(
+            doc.save("101200").is_err(),
+            "lost external metadata after staging"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "000200");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut buf = [0; 3];
+        let file = File::open(&path).unwrap();
+        assert_eq!(
+            unsafe {
+                libc::fgetxattr(
+                    file.as_raw_fd(),
+                    c"user.audit".as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            },
+            3
+        );
+        assert_eq!(&buf, b"new");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn final_save_rejects_a_new_hard_link_or_set_id_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
+        let changed = path.clone();
+        let alias = dir.path().join("alias.63");
+        let alias_for_hook = alias.clone();
+        at_sync::arm(move || fs::hard_link(&changed, &alias_for_hook).unwrap());
+        assert!(doc.save("101200").is_err());
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "000200");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "000200");
+        fs::remove_file(&alias).unwrap();
+        let changed = path.clone();
+        at_sync::arm(move || {
+            fs::set_permissions(&changed, fs::Permissions::from_mode(0o4644)).unwrap()
+        });
+        assert!(doc.save("101200").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "000200");
+        assert_ne!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o4000,
+            0
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn save_as_existing_does_not_clobber_a_replaced_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("destination.63");
+        let other = dir.path().join("replacement.63");
+        fs::write(&path, "000200").unwrap();
+        fs::write(&other, "000200").unwrap();
+        let changed = path.clone();
+        at_sync::arm(move || fs::rename(&other, &changed).unwrap());
+        assert!(LocalDocument::save_as(path.clone(), "101200").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "000200");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn save_as_existing_does_not_clobber_a_concurrent_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("destination.63");
+        fs::write(&path, "000200").unwrap();
+        let changed = path.clone();
+        at_sync::arm(move || fs::write(&changed, "210200").unwrap());
+        assert!(LocalDocument::save_as(path.clone(), "101200").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "210200");
+    }
+
     #[test]
     fn preserves_bytes_and_failed_save() {
         let dir = tempfile::tempdir().unwrap();
@@ -402,18 +596,29 @@ mod tests {
         };
         // FS_NODUMP_FL | FS_NOATIME_FL | FS_SYNC_FL
         const USER_FLAGS: libc::c_int = 0x40 | 0x80 | 0x08;
-        let requested = original | USER_FLAGS;
-        assert_eq!(
-            unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &requested) },
-            0,
-            "{}",
-            std::io::Error::last_os_error()
-        );
+        let mut supported = original & USER_FLAGS;
+        for flag in [0x40, 0x80, 0x08] {
+            let requested = original | supported | flag;
+            if unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &requested) } == 0 {
+                supported = flags(&file).unwrap() & USER_FLAGS;
+            } else {
+                let err = std::io::Error::last_os_error();
+                // tmpfs may implement GETFLAGS but not every user-settable bit.
+                assert!(matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOTTY | libc::EOPNOTSUPP)
+                ));
+            }
+        }
+        if supported == 0 {
+            eprintln!("filesystem supports none of the tested user inode flags");
+            return;
+        }
         let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
         doc.save("101200").unwrap();
         assert_eq!(
             flags(&File::open(&path).unwrap()).unwrap() & USER_FLAGS,
-            USER_FLAGS
+            supported
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "101200");
     }

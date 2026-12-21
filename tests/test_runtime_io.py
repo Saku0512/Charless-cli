@@ -101,15 +101,15 @@ class RuntimeIO(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
     def test_canonical_terminal_rejects_ambiguous_records(self):
         for source, token, op, output in [
-                (b"101200020200", b"9" * 4094, b"101", b"9" * 4094 + b"\n"),
-                (b"100200040200", b"297".ljust(4094), b"100", b"a"),
-                (b"102200030200", b"297".ljust(4094), b"102", b"a\n")]:
+                (b"101200020200", b"9" * 4093, b"101", b"9" * 4093 + b"\n"),
+                (b"100200040200", b"297".ljust(4093), b"100", b"a"),
+                (b"102200030200", b"297".ljust(4093), b"102", b"a\n")]:
             for command in self.commands(source):
-                for length in (4094, 4095, 5000):
+                for length in (4093, 4094, 4095, 5000):
                     data = token + token[-1:] * (length - len(token))
                     with self.subTest(command=command, op=op, length=length):
                         rc, out, err = self.terminal_input(command, data + b"\n")
-                        if length == 4094:
+                        if length == 4093:
                             self.assertEqual((rc, err), (0, b""))
                             self.assertEqual(out, output)
                         else:
@@ -130,9 +130,9 @@ class RuntimeIO(unittest.TestCase):
             self.assertEqual((rc, err), (1, b"61031011\n"))
             self.assertEqual(out, b"")
             # The alternative canonical delimiter is also a whitespace
-            # delimiter in Charless, with the same safe 4094-byte boundary.
-            self.assertEqual(self.terminal_input(command, b"9" * 4094 + b"\t", eol=b"\t"),
-                             (0, b"9" * 4094 + b"\n", b""))
+            # delimiter in Charless, with the same safe 4093-byte boundary.
+            self.assertEqual(self.terminal_input(command, b"9" * 4093 + b"\t", eol=b"\t"),
+                             (0, b"9" * 4093 + b"\n", b""))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
     def test_literal_next_cannot_mask_a_truncated_numeric_token(self):
@@ -143,6 +143,17 @@ class RuntimeIO(unittest.TestCase):
             rc, out, err = self.terminal_input(command, data, eol=b"9")
             self.assertEqual((rc, err), (1, b"61031011\n"))
             self.assertEqual(out, b"")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_quoted_lf_and_veof_cannot_mask_a_truncated_record(self):
+        # VLNEXT quotes LF, making it data rather than the record delimiter.
+        # VEOF then publishes the silently truncated record, ending in LF.
+        data = b"1" * 4094 + b"\x16\n" + b"2" * 100 + b"\x04\x04"
+        for command in self.commands(b"101200020200"):
+            with self.subTest(command=command):
+                rc, out, err = self.terminal_input(command, data)
+                self.assertEqual((rc, err), (1, b"61031011\n"))
+                self.assertEqual(out, b"")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux noncanonical terminal")
     def test_long_noncanonical_terminal_and_pipe_input_is_complete(self):

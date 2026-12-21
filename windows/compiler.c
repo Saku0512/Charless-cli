@@ -252,7 +252,7 @@ int wmain(int argc, wchar_t **argv) {
     if (!prepare_source_output(stderr)) fail(ERR_WRITE);
     if (info_command(argc, argv) == 0) return 0;
     if (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_INTERACTIVE_COMMAND))
-        return run_interactive(argc);
+        return interactive_command(argc, argv);
     wchar_t *input = NULL, *output = NULL;
     BOOL numeric_asm = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_ASSEMBLY_COMMAND);
     BOOL emit = numeric_asm;
@@ -261,6 +261,7 @@ int wmain(int argc, wchar_t **argv) {
     int disassemble = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_DISASSEMBLE_COMMAND);
     int format = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_FORMAT_COMMAND);
     int trace = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_TRACE_COMMAND);
+    if (trace && !control_streams_safe()) return EXIT_FAILURE;
     int inspect = check || disassemble || format || trace;
     int source_only = inspect || (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_RUN_COMMAND));
     int write_back = format && argc > 2 && !wcscmp(argv[2], L"" CHARLESS_WRITE_OPTION);

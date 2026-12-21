@@ -351,6 +351,18 @@ class Disassemble(unittest.TestCase):
         self.assertCountEqual(results, [(0, b""), (1, b"20050000\n")])
         self.assertEqual(dest.read_bytes(), prefix + expected)
 
+    def test_unidentified_regular_diagnostic_sink_fails_closed(self):
+        if LIMIT_FAILURE_CLI is None:
+            self.skipTest("requires the file identity failure test binary")
+        original = b"5009901200"
+        self.source.write_bytes(original)
+        with self.source.open("ab") as err:
+            p = subprocess.run([str(LIMIT_FAILURE_CLI), "66", "77", str(self.source)],
+                               stdout=subprocess.PIPE, stderr=err, timeout=5,
+                               env=dict(os.environ, CHARLESS_TEST_UNKNOWN_IDENTITY="1"))
+        self.assertEqual((p.returncode, p.stdout), (1, b""))
+        self.assertEqual(self.source.read_bytes(), original)
+
     def test_limit_lookup_failure(self):
         if LIMIT_FAILURE_CLI is None:
             self.skipTest("requires the getrlimit failure test binary")

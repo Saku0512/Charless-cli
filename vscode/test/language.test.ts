@@ -1087,3 +1087,51 @@ test('区切りのある部分文字列でも無効な推定引数は後続命�
   assert.equal(converted, '020200' + suffix);
   assert.equal(await checkSource(cli, converted, new AbortController().signal), undefined);
 });
+
+test('補完後の命令境界でジャンプ先を検証し、範囲外の文字列候補に後続命令を消させない', async () => {
+  for (const [previous, address] of [
+    ['', '0'], ['', '6'], ['', '24'], ['', '38'],
+    ['900200 あ🐈\n', '15'], ['900200 あ🐈\n', '21'], ['900200 あ🐈\n', '39'],
+    ['020200', '6'], ['020200', '12'],
+  ] as const) {
+    const suffix = '803200901200901200700200990' + address + '200';
+    const source = previous + '0' + suffix;
+    const expected = previous + '020200' + suffix;
+    const converted = completedSource(source, previous.length + 1, '020');
+    assert.equal(converted, expected, source);
+    assert.equal(await checkSource(cli, converted, new AbortController().signal), undefined, source);
+  }
+});
+
+test('ジャンプ先が補完候補の実際の長さと一致する場合にだけ後続命令を検証済みとする', async () => {
+  const suffix = '8032009012009012007002009906200';
+  const source = '0' + suffix;
+  const edits = completionEdits(scan(source), 1);
+  assert(edits.some((edit) => edit.instruction[0] === '020' && edit.end === 1 && !edit.unverified));
+  const template = edits.find((edit) => edit.instruction[0] === '010' && edit.end === 1 && edit.snippet && !edit.unverified);
+  assert.equal(template, undefined, 'The longer string template would move the target inside its argument');
+  assert.equal((await checkSource(cli, '010200297298200' + suffix, new AbortController().signal))?.code, '4700');
+
+  const emptySuffix = '8032009012009012007002009909200';
+  const emptySource = '0200' + emptySuffix;
+  const emptyEdit = completionEdits(scan(emptySource), 1).find((edit) =>
+    edit.instruction[0] === '010' && !edit.snippet && emptySource.slice(0, edit.start) +
+      edit.text + emptySource.slice(edit.end) === '010200200' + emptySuffix);
+  assert(emptyEdit, 'The empty string is shorter than the default string template');
+  assert.equal(await checkSource(cli, '010200200' + emptySuffix, new AbortController().signal), undefined);
+});
+
+test('空文字列の区切りを補う場合もジャンプ先を復元後の実際の位置で検証する', async () => {
+  for (const suffix of ['0202007002009909200', '2102007002009909200']) {
+    const source = '0200' + suffix;
+    const edits = completionEdits(scan(source), 1);
+    const restored = edits.find((edit) => edit.instruction[0] === '010' && edit.alternative && !edit.snippet &&
+      source.slice(0, edit.start) + edit.text + source.slice(edit.end) === '010200200' + suffix);
+    assert(restored, source);
+    assert.equal(await checkSource(cli, '010200200' + suffix, new AbortController().signal), undefined);
+  }
+  // A target inside the restored literal is not independently safe.
+  const invalid = '02000202007002009907200';
+  const edits = completionEdits(scan(invalid), 1);
+  assert(!edits.some((edit) => edit.instruction[0] === '010' && edit.alternative && !edit.snippet));
+});

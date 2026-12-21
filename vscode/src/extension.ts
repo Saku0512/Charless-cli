@@ -51,7 +51,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const syntax = scanned(document);
         const caret = document.offsetAt(position);
         const sortCounts = new Map<string, number>();
-        const items = completionEdits(syntax, caret).map(({
+        const items = completionEdits(syntax, caret, document.encoding).map(({
           instruction, start, end, text, snippet, alternative, unverified, replacesInferredOperand, restoresMissingSeparator, requiresOperandEdit, preservesSuccessor,
         }) => {
           const [opcode, name, description] = instruction;

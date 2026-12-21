@@ -163,6 +163,55 @@ function localSuccessorEnd(source: string, start: number): number | undefined {
   return cursor;
 }
 
+// Speculative alternate boundaries normally use the conservative index
+// below. When a complete direct chain crosses a range-invalid string and
+// contains a jump, the exact replacement determines which byte positions
+// exist. Validate that *actual* UTF-8 command stream, not the malformed
+// input or a different instruction template. Walk each field once.
+function validUtf8CommandStream(source: string): boolean {
+  if (source.includes('\0')) return false;
+  const positions = new Set<number>();
+  const jumps: number[] = [];
+  let cursor = 0, bytes = 0;
+  while (cursor < source.length) {
+    if (whitespace(source.charAt(cursor))) {
+      cursor++;
+      bytes++;
+      continue;
+    }
+    const end = localSuccessorEnd(source, cursor);
+    if (end === undefined) return false;
+    if (!commentAt(source, cursor)) {
+      const instruction = opcodeAt(source, cursor);
+      if (!instruction) return false;
+      positions.add(bytes);
+      const [opcode, , , operand] = instruction;
+      if (operand === 'string') {
+        for (let field = cursor + 6; field < end - 3;) {
+          const next = field + 1 + Number(source.charAt(field));
+          if (Number(source.slice(field + 1, next)) > 255) return false;
+          field = next;
+        }
+      } else if (operand === 'number' && opcode !== '500') {
+        const start = cursor + 9;
+        if (end - 3 - start > 63) return false;
+        const value = Number(source.slice(start, end - 3));
+        if (!Number.isSafeInteger(value)) return false;
+        if (opcode === '510' || opcode === '511') {
+          if (value > 255) return false;
+        } else {
+          jumps.push(value);
+        }
+      }
+    }
+    bytes += Buffer.byteLength(source.slice(cursor, end), 'utf8');
+    cursor = end;
+  }
+  // The CLI includes EOF in its jump-target table.
+  positions.add(bytes);
+  return jumps.every((target) => positions.has(target));
+}
+
 // Each strict command has at most one successor (the CLI's HALT separator
 // is greedy). Compute field ends and the first invalid command/EOF backwards,
 // once per source version. Every edge advances, including comments/whitespace.
@@ -296,6 +345,29 @@ class Lookahead {
 
   isSafeString(start: number): boolean {
     return Boolean(this.index().stringSafe[start]);
+  }
+
+  crossesInvalidString(start: number): boolean {
+    const literal = this.stringEnd(start);
+    if (!literal.complete || this.isSafeString(start) || commentAt(this.source, start) ||
+        this.successorEnd(start) === undefined || this.terminal(start) !== this.source.length ||
+        this.safeTerminal(start) === this.source.length) return false;
+    return (this.lexicalChainBoundary(start, literal.end) ?? 0) > literal.end;
+  }
+
+  reachesExactBoundary(start: number, limit: number): boolean {
+    return this.lexicalChainBoundary(start, limit) === limit;
+  }
+
+  private lexicalChainBoundary(start: number, limit: number): number | undefined {
+    const { successorEnds } = this.index();
+    let cursor = start;
+    while (cursor < limit) {
+      const next = successorEnds[cursor] || (whitespace(this.source.charAt(cursor)) ? cursor + 1 : 0);
+      if (!next) return undefined;
+      cursor = next;
+    }
+    return cursor;
   }
 
   private standaloneCommandsCrossComment(start: number, literalEnd: number): boolean {
@@ -844,7 +916,7 @@ function repairedNumberEdit(instruction: Instruction, start: number, recovery: N
   return { ...base, text: opcode + '200990' + value + '200', snippet: false, restoresMissingSeparator: true };
 }
 
-export function completionEdits(syntax: SourceScan, offset: number): CompletionEdit[] {
+export function completionEdits(syntax: SourceScan, offset: number, encoding = 'utf8'): CompletionEdit[] {
   const range = completionRange(syntax, offset);
   if (!range) return [];
   const { start, end, tail, opcodeEnd } = range;
@@ -852,6 +924,17 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
   const edits: CompletionEdit[] = [];
   const command = syntax.commands.find((candidate) => candidate.start === start &&
     candidate.opcodeEnd >= offset && end >= candidate.opcodeEnd);
+  // The inferred string and an intact direct chain can overlap across a
+  // real command boundary. A jump in the direct chain cannot be judged
+  // using the original malformed opcode or the edited string's length.
+  // Keep this special verification local to an already identified partial
+  // opcode boundary, and use UTF-8 offsets only for UTF-8 documents.
+  const insertion = encoding === 'utf8' && prefix && prefix.length < 3 &&
+    '010'.startsWith(prefix) && insertedPrefix(syntax, offset) !== undefined;
+  const partialString = encoding === 'utf8' && command?.inferredStringEnd !== undefined &&
+    command.hasSeparator && command.opcodeEnd - start < 3;
+  const directStart = insertion ? offset : partialString ? command.opcodeEnd + 3 : undefined;
+  const verifyDirect = directStart !== undefined && syntax.lookahead.crossesInvalidString(directStart);
   const recoveries = missingStringRecoveries(syntax, range, command, offset);
   const primaryRecovery = recoveries.find((recovery) => !recovery.alternative);
   const numerics = numberRecoveries(syntax, command);
@@ -868,6 +951,22 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
     const [opcode, , , operand] = instruction;
     if (!opcode.startsWith(prefix)) continue;
     const snippet = { instruction, start, end, text: instructionSnippet(instruction), snippet: true };
+    if (verifyDirect && directStart !== undefined) {
+      const candidates: CompletionEdit[] = [{ ...snippet, end: directStart, preservesSuccessor: true }];
+      if (opcode === '010' && partialString && command) {
+        // A single separator may instead terminate an empty literal.
+        candidates.push({ instruction, start, end: command.opcodeEnd, text: opcode + '200',
+          snippet: false, restoresMissingSeparator: true, preservesSuccessor: true });
+      }
+      const verified = candidates.filter((edit) => {
+        const text = edit.snippet ? edit.text.replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '') : edit.text;
+        return validUtf8CommandStream(syntax.source.slice(0, edit.start) + text + syntax.source.slice(edit.end));
+      });
+      if (verified.length) {
+        for (const [i, edit] of verified.entries()) add(i === 0 ? edit : { ...edit, alternative: true });
+        continue;
+      }
+    }
     const unverified = command?.unverifiedSuccessorStart;
     // Use the inferred argument of this exact command, rather than matching
     // a particular textual prefix. Both 0 and 01 can restore PRINT_STRING.
@@ -936,11 +1035,18 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
     // A single 200 after a partial 010 can also be the terminator of an
     // empty string with its opening separator missing. Keep the ordinary
     // template first and offer this non-destructive interpretation separately.
-    if (opcode === '010' && command && !command.complete && command.hasSeparator &&
-        command.opcodeEnd - command.start < 3 && command.end === command.opcodeEnd + 3 &&
-        syntax.lookahead.safeTerminal(command.end) === syntax.source.length) {
-      add({ instruction, start, end: command.opcodeEnd, text: '010200', snippet: false,
-        alternative: true, restoresMissingSeparator: true });
+    if (opcode === '010' && command && command.hasSeparator && command.opcodeEnd - command.start < 3) {
+      const operandStart = command.opcodeEnd + 3;
+      const text = '010200';
+      const incomplete = !command.complete && command.end === operandStart;
+      const exact = command.inferredStringEnd !== undefined &&
+        syntax.lookahead.reachesExactBoundary(operandStart, command.inferredStringEnd);
+      if ((incomplete && syntax.lookahead.safeTerminal(operandStart) === syntax.source.length) ||
+          (encoding === 'utf8' && (incomplete || exact) && syntax.lookahead.terminal(operandStart) === syntax.source.length &&
+            validUtf8CommandStream(syntax.source.slice(0, start) + text + syntax.source.slice(command.opcodeEnd)))) {
+        add({ instruction, start, end: command.opcodeEnd, text, snippet: false,
+          alternative: true, restoresMissingSeparator: true });
+      }
     }
   }
   return edits;
