@@ -1,0 +1,49 @@
+name: VS Code extension
+
+on:
+  pull_request:
+    paths:
+      - 'vscode/**'
+      - 'src/**'
+      - 'runtime/**'
+      - 'Makefile'
+      - 'docs/errors.md'
+      - '.github/workflows/vscode.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'vscode/**'
+      - 'src/**'
+      - 'runtime/**'
+      - 'Makefile'
+      - 'docs/errors.md'
+      - '.github/workflows/vscode.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vsix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: vscode/package-lock.json
+      - run: make vm
+      - run: npm --prefix vscode ci
+      - name: Type-check and test the extension
+        run: npm --prefix vscode test
+      - run: npm --prefix vscode run package
+      - run: xvfb-run -a npm --prefix vscode run test:vscode
+      - uses: actions/upload-artifact@v4
+        with:
+          name: charless-vsix
+          path: vscode/charless.vsix
+          if-no-files-found: error
