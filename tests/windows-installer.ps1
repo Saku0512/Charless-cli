@@ -111,6 +111,103 @@ try {
         }
     }
 
+    Write-Host "Phase: unregistered destination collisions"
+    # /D may select a directory which does not belong to Charless. Exercise
+    # each reserved name independently in both editions, not a group where
+    # one rejected file could hide an overwrite of another.
+    $names = '63.exe', 'fasm.exe', 'LICENSE.txt', 'FASM-LICENSE.txt', 'Charless.exe', 'Uninstall.exe'
+    $collision = Join-Path $work 'unregistered directory'
+    New-Item -ItemType Directory -Path $collision | Out-Null
+    foreach ($name in $names) {
+        $file = Join-Path $collision $name
+        [IO.File]::WriteAllText($file, "unrelated $name")
+        $hash = (Get-FileHash -LiteralPath $file).Hash
+        foreach ($installer in $cliSetup, $guiSetup) {
+            if ((Run-Setup $installer "/S /D=$collision") -eq 0) {
+                throw "Unregistered installation accepted existing $name"
+            }
+            if ((Get-FileHash -LiteralPath $file).Hash -ne $hash -or
+                @(Get-ChildItem -LiteralPath $collision -Force).Count -ne 1 -or
+                (Test-Path $key) -or (Test-Path $shortcut) -or
+                [string][Environment]::GetEnvironmentVariable('Path', 'User') -cne [string]$before) {
+                throw "Failed setup modified an unowned destination: $name"
+            }
+        }
+        Remove-Item -LiteralPath $file
+    }
+    $licenseDirectory = Join-Path $collision 'LICENSE.txt'
+    New-Item -ItemType Directory -Path $licenseDirectory | Out-Null
+    Set-Content -LiteralPath "$licenseDirectory\keep.txt" -Value 'unrelated data'
+    if ((Run-Setup $cliSetup "/S /D=$collision") -eq 0 -or
+        (Get-Content -LiteralPath "$licenseDirectory\keep.txt") -ne 'unrelated data' -or
+        @(Get-ChildItem -LiteralPath $collision -Force).Count -ne 1 -or (Test-Path $key)) {
+        throw 'Unregistered setup accepted a directory at a reserved name'
+    }
+    Remove-Item -LiteralPath $licenseDirectory -Recurse
+
+    Write-Host "Phase: unregistered root and intermediate junction refusal"
+    # Even an otherwise empty target with no reserved names must not become
+    # an installation via a redirected directory. A junction does not need
+    # elevated privileges or Developer Mode on the Windows CI runner.
+    $redirect = Join-Path $work 'unregistered junction target'
+    $junction = Join-Path $work 'unregistered junction'
+    New-Item -ItemType Directory -Path $redirect | Out-Null
+    $sentinel = Join-Path $redirect 'keep.txt'
+    Set-Content -LiteralPath $sentinel -Value 'unrelated data'
+    $sentinelHash = (Get-FileHash -LiteralPath $sentinel).Hash
+    New-Item -ItemType Junction -Path $junction -Target $redirect | Out-Null
+    try {
+        foreach ($directory in $junction, (Join-Path $junction 'new directory')) {
+            foreach ($installer in $cliSetup, $guiSetup) {
+                if ((Run-Setup $installer "/S /D=$directory") -eq 0 -or
+                    @(Get-ChildItem -LiteralPath $redirect -Force).Count -ne 1 -or
+                    (Get-FileHash -LiteralPath $sentinel).Hash -ne $sentinelHash -or
+                    (Test-Path $key) -or (Test-Path $shortcut) -or
+                    [string][Environment]::GetEnvironmentVariable('Path', 'User') -cne [string]$before) {
+                    throw 'Fresh setup accepted a directory redirected by a junction'
+                }
+            }
+        }
+    } finally {
+        # Remove the reparse-point directory itself, not its target.
+        [IO.Directory]::Delete($junction)
+    }
+
+    Write-Host "Phase: unrelated Start Menu shortcut"
+    function New-UnrelatedShortcut {
+        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+        $link.TargetPath = Join-Path $env:WINDIR 'System32\notepad.exe'
+        $link.Save()
+    }
+    New-UnrelatedShortcut
+    $shortcutHash = (Get-FileHash -LiteralPath $shortcut).Hash
+    try {
+        foreach ($installer in $cliSetup, $guiSetup) {
+            if ((Run-Setup $installer "/S /D=$collision") -eq 0 -or
+                (Get-FileHash -LiteralPath $shortcut).Hash -ne $shortcutHash -or
+                @(Get-ChildItem -LiteralPath $collision -Force).Count -ne 0 -or
+                (Test-Path $key) -or
+                [string][Environment]::GetEnvironmentVariable('Path', 'User') -cne [string]$before) {
+                throw 'Unregistered setup altered an unrelated Start Menu shortcut'
+            }
+        }
+    } finally {
+        Remove-Item -LiteralPath $shortcut
+    }
+    # An existing but incomplete uninstall key is ambiguous, not a fresh
+    # install or a valid update. Do not overwrite it, even in an empty root.
+    New-Item -Path $key | Out-Null
+    New-ItemProperty -LiteralPath $key -Name 'UninstallString' -Value 'unrelated.exe' | Out-Null
+    try {
+        if ((Run-Setup $cliSetup "/S /D=$collision") -eq 0 -or
+            (Get-ItemPropertyValue -LiteralPath $key -Name 'UninstallString') -ne 'unrelated.exe' -or
+            @(Get-ChildItem -LiteralPath $collision -Force).Count -ne 0) {
+            throw 'Setup accepted a malformed installation registration'
+        }
+    } finally {
+        Remove-Item -LiteralPath $key -Recurse
+    }
+
     Write-Host "Phase: CLI install, locked upgrade, GUI upgrade"
     # Clean CLI-only install and replacement by the combined distribution.
     if ((Run-Setup $cliSetup) -ne 0) { throw 'CLI-only install failed' }
@@ -197,6 +294,106 @@ try {
     if ((Run-Uninstall $root) -ne 0) { throw 'Uninstall retry failed' }
     Assert-Uninstalled $root $before
 
+    Write-Host "Phase: stale uninstaller refusal and registered copied recovery"
+    if ((Run-Setup $cliSetup) -ne 0) { throw 'CLI install for copied recovery failed' }
+    Assert-Installed $root $false
+    $saved = Join-Path $work 'saved-Uninstall.exe'
+    Copy-Item -LiteralPath "$root\Uninstall.exe" -Destination $saved
+
+    # InstallLocation alone is not a complete uninstall registration.
+    $oldCommand = (Get-ItemPropertyValue -LiteralPath $key -Name 'UninstallString')
+    Set-ItemProperty -LiteralPath $key -Name 'UninstallString' -Value 'unrelated.exe'
+    $cliHash = (Get-FileHash -LiteralPath "$root\63.exe").Hash
+    try {
+        if ((Run-Setup $cliSetup) -eq 0 -or (Run-Uninstall $root) -eq 0 -or
+            (Get-FileHash -LiteralPath "$root\63.exe").Hash -ne $cliHash -or
+            (Get-ItemPropertyValue -LiteralPath $key -Name 'UninstallString') -ne 'unrelated.exe') {
+            throw 'Update or uninstall accepted an inconsistent registration'
+        }
+    } finally {
+        Set-ItemProperty -LiteralPath $key -Name 'UninstallString' -Value $oldCommand
+    }
+    Assert-Installed $root $false
+
+    # A shared .lnk can be replaced independently of the registered payload.
+    # Mismatched targets must not be overwritten or removed during either
+    # edition transition or uninstall.
+    New-UnrelatedShortcut
+    $shortcutHash = (Get-FileHash -LiteralPath $shortcut).Hash
+    $cliHash = (Get-FileHash -LiteralPath "$root\63.exe").Hash
+    try {
+        foreach ($installer in $cliSetup, $guiSetup) {
+            if ((Run-Setup $installer) -eq 0) { throw 'Upgrade accepted an unrelated shortcut' }
+        }
+        if ((Run-Uninstall $root) -eq 0) { throw 'Uninstall accepted an unrelated shortcut' }
+        Assert-Registration $root
+        if ((Get-FileHash -LiteralPath $shortcut).Hash -ne $shortcutHash -or
+            (Get-FileHash -LiteralPath "$root\63.exe").Hash -ne $cliHash) {
+            throw 'Failed update or uninstall modified an unrelated shortcut or installed CLI'
+        }
+    } finally {
+        Remove-Item -LiteralPath $shortcut
+    }
+
+    # An installed filename can also be changed to a hardlink to unrelated
+    # data. A new setup must not write through such an alias.
+    $linkedFile = Join-Path $root 'unrelated license'
+    Set-Content -LiteralPath $linkedFile -Value 'unrelated license'
+    $linkedHash = (Get-FileHash -LiteralPath $linkedFile).Hash
+    $savedLicense = Join-Path $work 'original-license'
+    Move-Item -LiteralPath "$root\LICENSE.txt" -Destination $savedLicense
+    New-Item -ItemType HardLink -Path "$root\LICENSE.txt" -Target $linkedFile | Out-Null
+    try {
+        if ((Run-Setup $cliSetup) -eq 0 -or (Run-Uninstall $root) -eq 0 -or
+            (Get-FileHash -LiteralPath $linkedFile).Hash -ne $linkedHash -or
+            (Get-FileHash -LiteralPath "$root\63.exe").Hash -ne $cliHash) {
+            throw 'Update or uninstall accepted a hardlinked payload'
+        }
+        Assert-Registration $root
+    } finally {
+        Remove-Item -LiteralPath "$root\LICENSE.txt"
+        Move-Item -LiteralPath $savedLicense -Destination "$root\LICENSE.txt"
+        Remove-Item -LiteralPath $linkedFile
+    }
+
+    # With matching valid registration a real copied uninstaller can recover
+    # an installation whose original uninstall executable has been removed.
+    Remove-Item -LiteralPath "$root\Uninstall.exe"
+    if ((Run-Setup $saved "/S _?=$root") -ne 0) { throw 'Registered copied uninstall failed' }
+    Assert-Uninstalled $root $before
+
+    # In contrast, the same genuine uninstaller in an unregistered folder
+    # proves nothing about the other files. Do not remove those files, the
+    # uninstaller, a shared shortcut, or a user-owned PATH entry.
+    foreach ($name in $names) {
+        [IO.File]::WriteAllText((Join-Path $collision $name), "unrelated $name")
+    }
+    Copy-Item -LiteralPath $saved -Destination "$collision\Uninstall.exe" -Force
+    $hashes = @{}
+    foreach ($name in $names) { $hashes[$name] = (Get-FileHash -LiteralPath "$collision\$name").Hash }
+    New-UnrelatedShortcut
+    $shortcutHash = (Get-FileHash -LiteralPath $shortcut).Hash
+    $stalePath = if ([string]$before) { "$before;$collision" } else { $collision }
+    [Environment]::SetEnvironmentVariable('Path', $stalePath, 'User')
+    try {
+        if ((Run-Setup $saved "/S _?=$collision") -eq 0) {
+            throw 'Unregistered stale uninstaller accepted an unrelated directory'
+        }
+        foreach ($name in $names) {
+            if ((Get-FileHash -LiteralPath "$collision\$name").Hash -ne $hashes[$name]) {
+                throw "Unregistered stale uninstall modified $name"
+            }
+        }
+        if ((Test-Path $key) -or (Get-FileHash -LiteralPath $shortcut).Hash -ne $shortcutHash -or
+            [string][Environment]::GetEnvironmentVariable('Path', 'User') -cne $stalePath) {
+            throw 'Unregistered stale uninstall changed PATH, shortcut or registration'
+        }
+    } finally {
+        Remove-Item -LiteralPath $shortcut
+        [Environment]::SetEnvironmentVariable('Path', $before, 'User')
+        Remove-Item -LiteralPath $collision -Recurse
+    }
+
     Write-Host "Phase: PATH failure and uninstall retry"
     # Fail PATH cleanup after file deletion, and ensure the registered
     # uninstaller was restored from the private backup for a later retry.
@@ -221,14 +418,98 @@ try {
     if ((Run-Uninstall $root) -ne 0) { throw 'Retry after PATH failure failed' }
     Assert-Uninstalled $root $before
 
+    Write-Host "Phase: failed first setup remains retryable"
+    # A fresh setup that writes payloads but cannot add PATH still provides
+    # its own valid registration. Re-running setup after correcting the PATH
+    # must recognize the partial installation as owned, rather than reject
+    # its files as unrelated.
+    $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    $pathPresent = $environmentKey.GetValueNames() -contains 'Path'
+    if ($pathPresent) {
+        $pathKind = $environmentKey.GetValueKind('Path')
+        $pathValue = $environmentKey.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    }
+    try {
+        $environmentKey.SetValue('Path', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+        if ((Run-Setup $cliSetup) -eq 0) { throw 'Invalid PATH type accepted during first install' }
+        $entry = Get-ItemProperty -LiteralPath $key
+        if ($entry.InstallLocation -ne $root -or $entry.UninstallString -ne ('"' + $root + '\Uninstall.exe"') -or
+            $entry.AddedPath -eq 1 -or !(Test-Path "$root\Uninstall.exe") -or !(Test-Path "$root\63.exe")) {
+            throw 'Failed initial setup did not preserve its retry state'
+        }
+    } finally {
+        if ($pathPresent) { $environmentKey.SetValue('Path', $pathValue, $pathKind) }
+        else { $environmentKey.DeleteValue('Path', $false) }
+        $environmentKey.Dispose()
+    }
+    if ((Run-Setup $cliSetup) -ne 0) { throw 'Retry after first installation PATH failure failed' }
+    Assert-Installed $root $false
+    if ((Run-Uninstall $root) -ne 0) { throw 'Uninstall after first installation retry failed' }
+    Assert-Uninstalled $root $before
+
     Write-Host "Phase: custom root, user-owned PATH and relocation rejection"
     # An older installation may live at a non-default /D location. Preserve
     # its PATH ownership and root on a normal update; reject a relocation.
-    $custom = Join-Path $work 'custom directory'
+    $customParent = Join-Path $work 'custom parent'
+    $custom = Join-Path $customParent 'custom directory'
+    New-Item -ItemType Directory -Path $custom -Force | Out-Null
+    $otherFile = Join-Path $custom 'unrelated.txt'
+    Set-Content -LiteralPath $otherFile -Value 'user data'
+    $otherHash = (Get-FileHash -LiteralPath $otherFile).Hash
     $ownedPath = if ([string]$before) { "$before;$custom" } else { $custom }
     [Environment]::SetEnvironmentVariable('Path', $ownedPath, 'User')
     if ((Run-Setup $cliSetup "/S /D=$custom") -ne 0) { throw 'Custom CLI install failed' }
     Assert-Installed $custom $false $false
+
+    Write-Host "Phase: registered root and intermediate junction refusal"
+    # Registration still points at $custom (and the CLI edition has no
+    # shortcut). Redirect its root, or an intermediate directory, to a
+    # different set of ordinary single-link files with the reserved names.
+    # Use a genuine copied uninstaller, not the unrelated decoy executable.
+    $redirectParent = Join-Path $work 'registered junction target parent'
+    $redirect = Join-Path $redirectParent 'custom directory'
+    New-Item -ItemType Directory -Path $redirect -Force | Out-Null
+    $copiedUninstaller = Join-Path $work 'registered-copy.exe'
+    Copy-Item -LiteralPath "$custom\Uninstall.exe" -Destination $copiedUninstaller
+    $hashes = @{}
+    foreach ($name in $names) {
+        $file = Join-Path $redirect $name
+        [IO.File]::WriteAllText($file, "unrelated $name")
+        $hashes[$name] = (Get-FileHash -LiteralPath $file).Hash
+    }
+    foreach ($case in @(@{ Path = $custom; Target = $redirect }, @{ Path = $customParent; Target = $redirectParent })) {
+        $obstruction = $case.Path
+        $retained = "$obstruction retained"
+        Move-Item -LiteralPath $obstruction -Destination $retained
+        try {
+            New-Item -ItemType Junction -Path $obstruction -Target $case.Target | Out-Null
+            try {
+                foreach ($installer in $cliSetup, $guiSetup) {
+                    if ((Run-Setup $installer) -eq 0) { throw 'Upgrade accepted a junction in its registered installation path' }
+                }
+                if ((Run-Setup $copiedUninstaller "/S _?=$custom") -eq 0) {
+                    throw 'Uninstall accepted a junction in its registered installation path'
+                }
+                foreach ($name in $names) {
+                    if ((Get-FileHash -LiteralPath (Join-Path $redirect $name)).Hash -ne $hashes[$name]) {
+                        throw "Installer modified an unrelated file via a junction: $name"
+                    }
+                }
+                if (@(Get-ChildItem -LiteralPath $redirect -Force).Count -ne $names.Count -or
+                    (Test-Path $shortcut) -or
+                    [string][Environment]::GetEnvironmentVariable('Path', 'User') -cne $ownedPath) {
+                    throw 'Failed redirected installation modified files, shortcut, or PATH'
+                }
+                Assert-Registration $custom $false
+            } finally {
+                [IO.Directory]::Delete($obstruction)
+            }
+        } finally {
+            Move-Item -LiteralPath $retained -Destination $obstruction
+        }
+        Assert-Installed $custom $false $false
+    }
+
     if ((Run-Setup $guiSetup) -ne 0) { throw 'Custom directory GUI update failed' }
     Assert-Installed $custom $true $false
     if ((Run-Setup $cliSetup "/S /D=$root") -eq 0) { throw 'Second install location was accepted' }
@@ -238,6 +519,9 @@ try {
     Assert-Installed $custom $false $false
     if ((Run-Uninstall $custom) -ne 0) { throw 'Custom directory uninstall failed' }
     Assert-Uninstalled $custom $ownedPath
+    if ((Get-FileHash -LiteralPath $otherFile).Hash -ne $otherHash) {
+        throw 'Custom root update or removal changed an unrelated file'
+    }
 } finally {
     # Best-effort teardown if an assertion failed.
     try {

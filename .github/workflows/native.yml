@@ -122,6 +122,7 @@ jobs:
         run: |
           bash tests/test_release_range.sh
           bash tests/test_release.sh
+          bash tests/test_release_latest.sh
           bash tests/test_rc.sh
           bash tests/test_pages.sh
       - uses: actions/upload-artifact@v4
@@ -176,8 +177,11 @@ jobs:
     needs: [build, windows, vm]
     runs-on: ubuntu-latest
     concurrency:
-      group: release-${{ needs.build.outputs.stable }}
+      # All publishers share release history and the stable Latest pointer.
+      # Keep pending publishes rather than silently replacing one.
+      group: release-publication
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
       actions: read
@@ -208,8 +212,11 @@ jobs:
     needs: [build, windows, vm]
     runs-on: ubuntu-latest
     concurrency:
-      group: release-${{ needs.build.outputs.rc }}
+      # Serialize even RC writes: publication can change the paginated
+      # release history a stable publisher is using to choose Latest.
+      group: release-publication
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
       actions: read

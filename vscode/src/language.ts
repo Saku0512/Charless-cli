@@ -164,9 +164,9 @@ function localSuccessorEnd(source: string, start: number): number | undefined {
 }
 
 // Speculative alternate boundaries normally use the conservative index
-// below. When a complete direct chain crosses a range-invalid string and
-// contains a jump, the exact replacement determines which byte positions
-// exist. Validate that *actual* UTF-8 command stream, not the malformed
+// below. When a locally plausible direct chain crosses a range-invalid
+// string and contains a jump, the exact replacement determines which
+// byte positions exist. Validate that *actual* UTF-8 command stream, not the malformed
 // input or a different instruction template. Walk each field once.
 function validUtf8CommandStream(source: string): boolean {
   if (source.includes('\0')) return false;
@@ -348,10 +348,12 @@ class Lookahead {
   }
 
   crossesInvalidString(start: number): boolean {
+    // Crossing the inferred string boundary is local evidence for an
+    // alternative; completeness through EOF is checked on the actual edit,
+    // not required merely to offer the non-destructive candidate.
     const literal = this.stringEnd(start);
     if (!literal.complete || this.isSafeString(start) || commentAt(this.source, start) ||
-        this.successorEnd(start) === undefined || this.terminal(start) !== this.source.length ||
-        this.safeTerminal(start) === this.source.length) return false;
+        this.successorEnd(start) === undefined || this.safeTerminal(start) === this.source.length) return false;
     return (this.lexicalChainBoundary(start, literal.end) ?? 0) > literal.end;
   }
 
@@ -401,8 +403,10 @@ class Lookahead {
     if (!possible) return undefined;
     const originalTerminal = this.terminal(end);
     if (originalTerminal === this.source.length && complete && !allowAlternative) return undefined;
-    if (originalTerminal === this.source.length || this.hasEstablishedContinuation(end)) {
-      const boundary = this.exactBoundary(start, end);
+    const established = originalTerminal === this.source.length || this.hasEstablishedContinuation(end);
+    const allowExactAlternative = allowAlternative || !complete;
+    if (established) {
+      const boundary = allowExactAlternative ? this.exactBoundary(start, end) : undefined;
       if (boundary !== undefined && boundary < end) {
         // If the greedy continuation works, both interpretations are valid.
         // An incomplete numeric value can still have an overlapping bare HALT.
@@ -424,7 +428,15 @@ class Lookahead {
         bestSafe = safe;
       }
     }
-    if (boundary === undefined) return undefined;
+    if (boundary === undefined) {
+      // A locally intact command can end exactly where the greedy number
+      // ends, leaving both interpretations at the same later syntax error.
+      // Preserve that separate interpretation even though neither suffix
+      // reaches EOF. A complete recognized number with real separators,
+      // however, must not be reinterpreted merely because a later line fails.
+      const exact = !established && allowExactAlternative ? this.exactBoundary(start, end) : undefined;
+      return exact === undefined ? undefined : { boundary: exact, alternative: true, unverified: true };
+    }
     return { boundary, alternative: false, unverified: !bestSafe };
   }
 
@@ -538,7 +550,9 @@ class Lookahead {
   // here, and it must not cross the known literal end. Present the raw
   // preservation choice separately, rather than treating it as valid.
   unverifiedSuccessor(start: number, literal: { end: number; complete: boolean }): boolean {
-    if (!literal.complete || this.terminal(literal.end) !== this.source.length) return false;
+    // The inferred operand and the direct successor are local evidence;
+    // an unrelated error after either interpretation cannot negate them.
+    if (!literal.complete) return false;
     const end = this.successorEnd(start);
     if (end === undefined || end > literal.end || this.index().safeTerminals[start] === this.source.length) return false;
     // Even a raw/unverified choice must not consume an established successor.
@@ -723,10 +737,10 @@ function insertedPrefix({ source, strict, tokens, commands, lookahead }: SourceS
     if (cursor < successor) return { start, end: offset };
     // Bare HALTs admit overlapping three-zero interpretations. The greedy
     // parse may cover the first intact successor, yet leave stray digits at
-    // a later boundary. Only prefer the insertion if its entire suffix is
-    // lexically complete and the original greedy suffix is not.
+    // a later boundary. Prefer the insertion if it accounts for more of
+    // the local suffix than the greedy parse, even with a later error.
     if (!strict && (halt || (source.startsWith('000', start) && !source.startsWith('200', start + 3))) &&
-        lookahead.terminal(offset) === source.length && lookahead.terminal(halt?.start ?? start) !== source.length) {
+        lookahead.terminal(offset) > lookahead.terminal(halt?.start ?? start)) {
       return { start, end: offset };
     }
   }
@@ -936,6 +950,8 @@ export function completionEdits(syntax: SourceScan, offset: number, encoding = '
     command.hasSeparator && command.opcodeEnd - start < 3;
   const directStart = insertion ? offset : partialString ? command.opcodeEnd + 3 : undefined;
   const plausibleDirect = directStart !== undefined && syntax.lookahead.crossesInvalidString(directStart);
+  const uncertainDirect = directStart !== undefined && syntax.lookahead.unverifiedSuccessor(
+    directStart, syntax.lookahead.stringEnd(directStart));
   const recoveries = missingStringRecoveries(syntax, range, command, offset);
   const primaryRecovery = recoveries.find((recovery) => !recovery.alternative);
   const numerics = numberRecoveries(syntax, command);
@@ -1014,7 +1030,7 @@ export function completionEdits(syntax: SourceScan, offset: number, encoding = '
           ...(primaryRecovery.unverifiedSuccessorStart !== undefined ? { replacesInferredOperand: true } : {}) });
       }
       if (primaryRecovery.unverifiedSuccessorStart !== undefined) {
-        add({ ...snippet, end: primaryRecovery.unverifiedSuccessorStart, alternative: true, unverified: true });
+        addUnverified({ ...snippet, end: primaryRecovery.unverifiedSuccessorStart });
       }
     } else if (opcode === '010' && command?.inferredStringEnd !== undefined) {
       const separator = syntax.source.startsWith('200', command.opcodeEnd) ? '' : '200';
@@ -1048,7 +1064,7 @@ export function completionEdits(syntax: SourceScan, offset: number, encoding = '
       }
     }
     if (unverified !== undefined) {
-      add({ ...snippet, end: unverified, alternative: true, unverified: true });
+      addUnverified({ ...snippet, end: unverified });
     }
     // A single 200 after a partial 010 can also be the terminator of an
     // empty string with its opening separator missing. Keep the ordinary
@@ -1063,11 +1079,17 @@ export function completionEdits(syntax: SourceScan, offset: number, encoding = '
         alternative: true, restoresMissingSeparator: true };
       if (incomplete && syntax.lookahead.safeTerminal(operandStart) === syntax.source.length) {
         add(empty);
-      } else if ((incomplete || exact) && syntax.lookahead.terminal(operandStart) === syntax.source.length) {
+      } else if ((incomplete || exact) && syntax.lookahead.hasEstablishedContinuation(operandStart)) {
         if (encoding === 'utf8' &&
             validUtf8CommandStream(syntax.source.slice(0, start) + text + syntax.source.slice(command.opcodeEnd))) add(empty);
         else addUnverified(empty);
       }
+    }
+    if (uncertainDirect && directStart !== undefined) {
+      // Some recoveries intentionally reject the inferred literal if its
+      // continuation is broken. Keep the direct edit, but do not give that
+      // locally plausible interpretation a verified-syntax label.
+      addUnverified({ ...snippet, end: directStart });
     }
     if (unverifiedDirect.length && directStart !== undefined) {
       // Keep the conservative literal replacement separate and identified.

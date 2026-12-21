@@ -18,6 +18,7 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2025-2026 Saku0512"
 OutFile "..\dist\${SETUP_NAME}"
 InstallDir "$LOCALAPPDATA\Programs\Charless"
 InstallDirRegKey HKCU "${KEY}" "InstallLocation"
+Var FreshInstall
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 !ifdef WITH_DESKTOP
@@ -53,12 +54,13 @@ Function .onInit
 FunctionEnd
 
 Function un.onInit
-  ; An uninstaller in a different (old) directory must not unregister the
-  ; current installation or remove its shared Start Menu shortcut.
+  ; Without matching registration a copied/stale uninstaller cannot prove
+  ; ownership of the files at its apparent installation directory.
   ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
-  StrCmp $0 "" same_location
+  StrCmp $0 "" unowned
   StrCmp $0 "$INSTDIR" same_location
-  MessageBox MB_OK|MB_ICONSTOP "既存の Charless のインストール先と一致しません。" /SD IDOK
+  unowned:
+  MessageBox MB_OK|MB_ICONSTOP "Charless のインストール登録が見つからないか、インストール先と一致しません。" /SD IDOK
   SetErrorLevel 1
   Abort
   same_location:
@@ -66,29 +68,55 @@ FunctionEnd
 
 ; Check all existing files before changing any of them. Split the arguments
 ; into groups so full paths do not exceed NSIS's default string length.
-!macro PREFLIGHT
+!macro CHECK_NAMES mode error
+  ExecWait '"$PLUGINSDIR\path.exe" ${mode} "$INSTDIR\63.exe" "$INSTDIR\fasm.exe"' $0
+  IfErrors ${error}
+  StrCmp $0 0 0 ${error}
+  ExecWait '"$PLUGINSDIR\path.exe" ${mode} "$INSTDIR\Charless.exe" "$INSTDIR\Uninstall.exe"' $0
+  IfErrors ${error}
+  StrCmp $0 0 0 ${error}
+  ExecWait '"$PLUGINSDIR\path.exe" ${mode} "$INSTDIR\LICENSE.txt" "$INSTDIR\FASM-LICENSE.txt"' $0
+  IfErrors ${error}
+  StrCmp $0 0 0 ${error}
+!macroend
+
+!macro PREFLIGHT uninstall
   InitPluginsDir
   ClearErrors
   SetOutPath "$TEMP"
   IfErrors files_error
   File /oname=$PLUGINSDIR\path.exe "..\dist\path.exe"
   IfErrors files_error
-  ExecWait '"$PLUGINSDIR\path.exe" check "$INSTDIR\63.exe" "$INSTDIR\fasm.exe"' $0
-  IfErrors files_error
-  StrCmp $0 0 0 files_error
-  ExecWait '"$PLUGINSDIR\path.exe" check "$INSTDIR\Charless.exe" "$INSTDIR\Uninstall.exe"' $0
-  IfErrors files_error
-  StrCmp $0 0 0 files_error
-  ExecWait '"$PLUGINSDIR\path.exe" check "$INSTDIR\LICENSE.txt" "$INSTDIR\FASM-LICENSE.txt"' $0
-  IfErrors files_error
-  StrCmp $0 0 0 files_error
-  ExecWait '"$PLUGINSDIR\path.exe" check "$SMPROGRAMS\Charless.lnk"' $0
-  IfErrors files_error
-  StrCmp $0 0 0 files_error
+  ; Neither the presence of a file with a familiar name nor the folder
+  ; selected via /D establishes its ownership. Check registration again
+  ; here, after any confirmation page and before runtime/payload changes.
+  ExecWait '"$PLUGINSDIR\path.exe" ownership "$INSTDIR"' $0
+  IfErrors ownership_error
+!if ${uninstall} == 1
+  StrCmp $0 2 owned ownership_error
+!else
+  StrCmp $0 2 owned
+  StrCmp $0 0 0 ownership_error
+  !insertmacro CHECK_NAMES absent ownership_error
+  ExecWait '"$PLUGINSDIR\path.exe" absent "$SMPROGRAMS\Charless.lnk"' $0
+  IfErrors ownership_error
+  StrCmp $0 0 0 ownership_error
+  StrCpy $FreshInstall 1
+  Goto checked
+!endif
+  owned:
+  StrCpy $FreshInstall 0
+  !insertmacro CHECK_NAMES check files_error
+  ; Verify the shared shortcut itself belongs to this installation rather
+  ; than replacing/deleting a link to some other program.
+  ExecWait '"$PLUGINSDIR\path.exe" shortcut "$SMPROGRAMS\Charless.lnk" "$INSTDIR\Charless.exe"' $0
+  IfErrors ownership_error
+  StrCmp $0 0 0 ownership_error
+  checked:
 !macroend
 
 Section
-  !insertmacro PREFLIGHT
+  !insertmacro PREFLIGHT 0
 !ifdef WITH_DESKTOP
   !define WEBVIEW "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
   ReadRegStr $0 HKLM "${WEBVIEW}" "pv"
@@ -116,6 +144,19 @@ Section
   SetOutPath "$INSTDIR"
   IfErrors files_error
   SetOverwrite try
+  ; A new install that fails while extracting the payload must still be
+  ; retryable. Establish its registration and uninstaller first, but do
+  ; not replace the previous uninstaller early during an update.
+  StrCmp $FreshInstall 1 0 payload
+  WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
+  IfErrors fresh_registration_error
+  WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  IfErrors fresh_registration_error
+  WriteRegStr HKCU "${KEY}" "DisplayName" "Charless (63)"
+  IfErrors fresh_registration_error
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  IfErrors files_error
+  payload:
   File "..\dist\63.exe"
   IfErrors files_error
   File /oname=LICENSE.txt "..\LICENSE"
@@ -131,13 +172,17 @@ Section
   IfErrors files_error
 !else
   ; A CLI-only install over either edition must not leave an older editor.
-  Delete "$INSTDIR\Charless.exe"
-  IfErrors files_error
+  ; Remove the verified link before its target so a failed link deletion
+  ; leaves the target available for ownership validation on retry.
   Delete "$SMPROGRAMS\Charless.lnk"
   IfErrors files_error
+  Delete "$INSTDIR\Charless.exe"
+  IfErrors files_error
 !endif
+  StrCmp $FreshInstall 1 registration_ready
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   IfErrors files_error
+  registration_ready:
   WriteRegStr HKCU "${KEY}" "DisplayName" "Charless (63)"
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "${CHARLESS_DISPLAY}"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -161,6 +206,13 @@ Section
     MessageBox MB_OK|MB_ICONSTOP "PATH の更新に失敗しました。$INSTDIR を確認してください。" /SD IDOK
     SetErrorLevel 1
     Abort
+  ownership_error:
+    MessageBox MB_OK|MB_ICONSTOP "インストール先やショートカットに、Charless と確認できないファイルや登録があります。既存のファイルを確認してください。" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  fresh_registration_error:
+    ; No payload has been written yet, and this key was absent at preflight.
+    DeleteRegKey HKCU "${KEY}"
   files_error:
     MessageBox MB_OK|MB_ICONSTOP "インストールに失敗しました。Charless と CLI を終了してから再実行してください。" /SD IDOK
     SetErrorLevel 1
@@ -171,7 +223,7 @@ SectionEnd
 Section "Uninstall"
   ; Clean both editions, including files left by older CLI-only installers.
   ; Preflight also checks the installed uninstaller itself before any changes.
-  !insertmacro PREFLIGHT
+  !insertmacro PREFLIGHT 1
 
   ; Save a private backup so a failure after removing the installed
   ; uninstaller can restore its registered entry point. If an externally
@@ -190,6 +242,8 @@ Section "Uninstall"
 
   ; Keep PATH, registration, and the original uninstaller on a deletion
   ; failure. Preflight cannot prevent another process opening a file later.
+  Delete "$SMPROGRAMS\Charless.lnk"
+  IfErrors files_error
   Delete "$INSTDIR\Charless.exe"
   IfErrors files_error
   Delete "$INSTDIR\63.exe"
@@ -199,8 +253,6 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE.txt"
   IfErrors files_error
   Delete "$INSTDIR\FASM-LICENSE.txt"
-  IfErrors files_error
-  Delete "$SMPROGRAMS\Charless.lnk"
   IfErrors files_error
   Delete "$INSTDIR\Uninstall.exe"
   IfErrors files_error
@@ -230,6 +282,10 @@ Section "Uninstall"
     StrCmp $0 0 files_error restore_error
   restore_error:
     MessageBox MB_OK|MB_ICONSTOP "アンインストーラーの復元に失敗しました。Charless を再インストールしてください。" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ownership_error:
+    MessageBox MB_OK|MB_ICONSTOP "Charless の登録やショートカットの所有を確認できないため、アンインストールを中止しました。" /SD IDOK
     SetErrorLevel 1
     Abort
   files_error:

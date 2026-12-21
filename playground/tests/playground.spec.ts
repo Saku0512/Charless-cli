@@ -1085,3 +1085,71 @@ test('a queued change from the old page list cannot move the next tab', async ({
   await expect(first).toHaveAttribute('data-index', '16');
   await expect(page.getByLabel('表示ページ')).toHaveValue('16');
 });
+
+for (const width of [320, 330]) {
+  test(`the full toolbar fits at ${width}px while a normal infinite run is active`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 650 });
+    await open(page, '7002009900200');
+    await run(page);
+    await expect(status(page)).toHaveAttribute('data-status', 'running');
+    const buttons = page.locator('.toolbar > details > summary, .toolbar .files > button, .toolbar .actions > button');
+    for (const button of await buttons.all()) {
+      await expect(button).toBeVisible();
+      const rect = await button.boundingBox();
+      expect(rect!.x).toBeGreaterThanOrEqual(0);
+      expect(rect!.x + rect!.width).toBeLessThanOrEqual(width);
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await debugButton(page, '停止').click();
+    await expect(status(page)).toHaveAttribute('data-status', 'stopped');
+    await debug(page);
+    await expect(status(page)).toHaveAttribute('data-status', 'paused');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  });
+}
+
+for (const outcome of ['done', 'error'] as const) {
+  for (const control of ['停止', 'Escape'] as const) {
+    test(`the retained ${outcome} debug inspector can be closed with ${control}`, async ({ page }) => {
+      const source = outcome === 'done' ? '5002009901200020200000200' : '50020099072005002009900200603200';
+      await open(page, source);
+      await debug(page);
+      await debugButton(page, '続行').click();
+      await expect(status(page)).toHaveAttribute('data-status', outcome);
+      await expect(page.locator('.inspector')).toBeVisible();
+      if (outcome === 'done') await expect(output(page)).toHaveText('1');
+      else await expect(page.getByRole('alert')).toContainText('660360327');
+      if (control === 'Escape') await page.keyboard.press('Escape');
+      else {
+        await expect(debugButton(page, '停止')).toBeEnabled();
+        await debugButton(page, '停止').click();
+      }
+      await expect(page.locator('.inspector')).toHaveCount(0);
+      await expect(location(page)).toHaveCount(0);
+      await expect(page.locator('.execution-range')).toHaveCount(0);
+      await expect(page.getByLabel('標準入力')).toBeEditable();
+      await expect(status(page)).toHaveAttribute('data-status', outcome);
+      if (outcome === 'done') await expect(output(page)).toHaveText('1');
+      else await expect(page.getByRole('alert')).toContainText('660360327');
+      await expect(debugButton(page, '停止')).toBeDisabled();
+      await debugButton(page, '先頭から再実行').click();
+      await expect(status(page)).toHaveAttribute('data-status', 'paused');
+      await expect(page.locator('.inspector')).toBeVisible();
+    });
+  }
+}
+
+test('Escape closes a retained debugger inspector even when the editor was enlarged', async ({ page }) => {
+  await open(page, '000200');
+  await debug(page);
+  await debugButton(page, '続行').click();
+  await expect(status(page)).toHaveAttribute('data-status', 'done');
+  await expect(page.locator('.inspector')).toBeVisible();
+  await page.getByTitle('拡大', { exact: true }).click();
+  await expect(page.locator('.shell')).toHaveClass(/expanded/);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.shell')).not.toHaveClass(/expanded/);
+  await expect(page.locator('.inspector')).toHaveCount(0);
+  await expect(page.getByLabel('標準入力')).toBeVisible();
+  await expect(status(page)).toHaveAttribute('data-status', 'done');
+});

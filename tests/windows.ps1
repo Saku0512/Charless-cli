@@ -58,6 +58,77 @@ try {
     if (!(Test-Path "$dir\FASM-LICENSE.txt")) { throw 'Missing FASM license' }
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (@($userPath.Split(';') | Where-Object { $_ -eq $dir }).Count -ne 1) { throw 'PATH' }
+    # The actual compiler invokes this test assembler in its intermediate
+    # directory. A parent with intentionally inherited Everyone access must
+    # not expose the staged source or permit an untrusted writer.
+    $probeDir = Join-Path $work 'stage-probe'
+    New-Item -ItemType Directory $probeDir | Out-Null
+    Copy-Item -LiteralPath "$dir\63.exe" -Destination "$probeDir\63.exe"
+    Copy-Item -LiteralPath "$PSScriptRoot\..\version-fixtures\stage-probe.exe" -Destination "$probeDir\fasm.exe"
+    $access = Get-Acl -LiteralPath $probeDir
+    $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($everyone, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    $access.AddAccessRule($rule)
+    Set-Acl -LiteralPath $probeDir -AclObject $access
+    [IO.File]::WriteAllText("$probeDir\probe.63", '000200')
+    & "$probeDir\63.exe" "$probeDir\probe.63" -o "$probeDir\probe.exe"
+    if ($LASTEXITCODE -or [IO.File]::ReadAllText("$probeDir\probe.exe") -cne 'protected-stage') {
+        throw 'Compiler intermediate directory or source inherited untrusted permissions'
+    }
+    if (Get-ChildItem -LiteralPath $probeDir -Force -Filter '.63-*') { throw 'Compiler staging probe left a directory behind' }
+    # Extended-path syntax denotes literal trailing dots rather than the
+    # trimmed ordinary DOS spelling; never replace the neighboring file.
+    $plainAssembly = "$probeDir\literal.s"
+    $literalAssembly = '\\?\' + "$probeDir\literal.s."
+    [IO.File]::WriteAllText($plainAssembly, 'ordinary name sentinel')
+    & "$probeDir\63.exe" 61 "$probeDir\probe.63" -o $literalAssembly
+    if ($LASTEXITCODE -or ![IO.File]::Exists($literalAssembly) -or
+        [IO.File]::ReadAllText($plainAssembly) -cne 'ordinary name sentinel') {
+        throw 'Extended output path was normalized onto a different file'
+    }
+    [IO.File]::WriteAllText($literalAssembly, 'extended name sentinel')
+    & "$probeDir\63.exe" 61 "$probeDir\probe.63" -o "$plainAssembly."
+    if ($LASTEXITCODE -or [IO.File]::ReadAllText($plainAssembly) -ceq 'ordinary name sentinel' -or
+        [IO.File]::ReadAllText($literalAssembly) -cne 'extended name sentinel') {
+        throw 'Ordinary output path did not preserve DOS normalization'
+    }
+    [IO.File]::Delete($literalAssembly)
+    # Redirect the user's destination path after the parent and staged source
+    # have been validated, while the assembler waits at a deterministic gate.
+    $first = Join-Path $probeDir 'first'
+    $second = Join-Path $probeDir 'second'
+    $alias = Join-Path $probeDir 'alias'
+    New-Item -ItemType Directory $first,$second | Out-Null
+    New-Item -ItemType Junction -Path $alias -Target $first | Out-Null
+    [IO.File]::WriteAllText("$first\input.63", 'old destination')
+    [IO.File]::WriteAllText("$second\input.63", '000200')
+    $env:CHARLESS_STAGE_READY = "$probeDir\ready"
+    $env:CHARLESS_STAGE_GO = "$probeDir\go"
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo.FileName = "$probeDir\63.exe"
+    $process.StartInfo.UseShellExecute = $false
+    foreach ($arg in @("$second\input.63", '-o', "$alias\input.63")) {
+        $process.StartInfo.ArgumentList.Add($arg)
+    }
+    try {
+        if (!$process.Start()) { throw 'Compiler gate did not start' }
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (!(Test-Path -LiteralPath $env:CHARLESS_STAGE_READY) -and !$process.HasExited -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+        if (!(Test-Path -LiteralPath $env:CHARLESS_STAGE_READY)) { throw 'Compiler gate not reached' }
+        [IO.Directory]::Delete($alias)
+        New-Item -ItemType Junction -Path $alias -Target $second | Out-Null
+        [IO.File]::WriteAllText($env:CHARLESS_STAGE_GO, 'go')
+        if (!$process.WaitForExit(10000) -or $process.ExitCode -eq 0 -or
+            [IO.File]::ReadAllText("$first\input.63") -cne 'old destination' -or
+            [IO.File]::ReadAllText("$second\input.63") -cne '000200') {
+            throw 'Compiler published to a redirected or replaced destination'
+        }
+    } finally {
+        if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        $process.Dispose()
+        Remove-Item Env:CHARLESS_STAGE_READY,Env:CHARLESS_STAGE_GO -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $alias) { [IO.Directory]::Delete($alias) }
+    }
     # Resolve before the user PATH can shadow Python with the WindowsApps alias.
     $python = (Get-Command 'python.exe' -CommandType Application | Select-Object -First 1).Source
     $env:Path = "$userPath;$env:Path"

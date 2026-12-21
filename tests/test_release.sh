@@ -44,10 +44,16 @@ gh() {
     if [[ $1 == api ]]; then
         case $2 in
             "repos/$GH_REPO/releases?per_page=100")
-                [[ "${*:3}" == "--paginate --jq .[] | select(.tag_name == \"v1.0.0\") | .id" ]] || return 2
-                echo check-release >>calls
-                [[ $scenario != release-check-error ]] || return 1
-                if [[ $scenario == existing-release ]]; then echo 123; fi ;;
+                case "${*:3}" in
+                    '--paginate --jq .[] | select(.tag_name == "v1.0.0") | .id')
+                        echo check-release >>calls
+                        [[ $scenario != release-check-error ]] || return 1
+                        if [[ $scenario == existing-release ]]; then echo 123; fi ;;
+                    '--paginate --jq .[] | select(.draft == false and .prerelease == false) | .tag_name')
+                        echo list-published >>calls
+                        test -d draft ;;
+                    *) return 2 ;;
+                esac ;;
             "repos/$GH_REPO/git/refs")
                 [[ "${*:3}" == "--method POST -f ref=refs/tags/v1.0.0 -f sha=$tested_commit --silent" ]] || return 2
                 [[ $GITHUB_REF == refs/heads/main ]] || return 2
@@ -115,8 +121,7 @@ gh() {
             if [[ $scenario == changed && $5 == published ]]; then echo bad >> "$5/$9"; fi
             ;;
         edit)
-            expected="--draft=false --tag v1.0.0 --verify-tag --target $tested_commit"
-            [[ $GITHUB_REF != refs/heads/main ]] || expected+=" --latest"
+            expected="--draft=false --tag v1.0.0 --verify-tag --target $tested_commit --latest"
             [[ "${*:4}" == "$expected" ]] || return 2
             [[ $(tail -2 calls | head -1) == ref || $(tail -2 calls | head -1) == annotation ]] || return 2
             test -d draft
@@ -149,11 +154,11 @@ for scenario in ok incomplete tag tag-annotated tag-nested tag-bad-commit tag-an
     bash "$root/scripts/publish.sh" v1.0.0 >log 2>&1 || status=$?
     if [[ $scenario == ok || $scenario == tag || $scenario == tag-annotated || $scenario == tag-nested ]]; then
         [[ $status == 0 ]] || { cat log; exit 1; }
-        expected='check-release ref create download ref edit ref download'
+        expected='check-release ref create download list-published ref edit ref download'
         case $scenario in
-            ok) expected='check-release reserve ref create download ref edit ref download' ;;
-            tag-annotated) expected='check-release ref annotation create download ref annotation edit ref annotation download' ;;
-            tag-nested) expected='check-release ref annotation annotation create download ref annotation annotation edit ref annotation annotation download' ;;
+            ok) expected='check-release reserve ref create download list-published ref edit ref download' ;;
+            tag-annotated) expected='check-release ref annotation create download list-published ref annotation edit ref annotation download' ;;
+            tag-nested) expected='check-release ref annotation annotation create download list-published ref annotation annotation edit ref annotation annotation download' ;;
         esac
         test "$(paste -sd ' ' calls)" = "$expected"
     else

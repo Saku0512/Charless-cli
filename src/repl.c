@@ -243,14 +243,25 @@ static int cancel_canonical_input(Line *line, int keep_complete_source) {
             return ERR_INTERRUPTED;
         }
         int bad_record = linux_canonical_record_ambiguous(line->terminal_flags, (size_t)n);
-        if (bad_record || line->bytes[n - 1] == '\n') {
+        if (bad_record) {
             if (keep_complete_source) {
-                // Retain the entire kernel record, never a prefix. The
-                // next source read rejects a retained ambiguous record.
+                // Never expose even a suffix of an ambiguous kernel record.
+                // The next source read rejects the whole retained record.
                 line->next = 0;
                 line->end = (size_t)n;
-                line->bad_record = bad_record;
+                line->bad_record = 1;
             }
+            return ERR_INTERRUPTED;
+        }
+
+        // A quoted LF is a REPL delimiter even though N_TTY can return
+        // further logical lines in the same read. Apply the same first-LF
+        // cancellation rule as for bytes already in the read-ahead buffer.
+        unsigned char *lf = memchr(line->bytes, '\n', (size_t)n);
+        if (lf) {
+            line->next = keep_complete_source ? 0 : (size_t)(lf - line->bytes) + 1;
+            line->end = (size_t)n;
+            line->bad_record = 0;
             return ERR_INTERRUPTED;
         }
         // As in read_line, VEOF after text splits a read, not a line.

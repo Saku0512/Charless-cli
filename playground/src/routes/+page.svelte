@@ -54,7 +54,6 @@
 
   let desktop = false,
     busy = false,
-    webSaving = false,
     savePicker = false,
     initialRun = true;
   $: if (desktop) invoke('dirty', { value: modified });
@@ -118,7 +117,9 @@
   let saved = source;
   let openGeneration = 0;
   let documentGeneration = 0;
-  $: modified = source !== saved;
+  type PendingWebSave = { generation: number; snapshot: string };
+  let pendingWebSave: PendingWebSave | null = null;
+  $: modified = differsFromSaved(source, saved, documentGeneration, pendingWebSave);
   $: executing = ['starting', 'running', 'waiting'].includes(status);
   $: paused = status === 'paused' || status === 'breakpoint';
   $: active = executing || paused;
@@ -147,7 +148,10 @@
   }
 
   function stopExecution() {
-    stop();
+    // A completed debug run retains a live worker for final inspection.
+    // Closing it must not turn the successful result or diagnostic into a
+    // user-interrupted run, nor discard breakpoints for the next debug run.
+    stop(active ? 'stopped' : status);
     currentInstruction = stack = null;
     editor.execution(null);
   }
@@ -196,8 +200,21 @@
     return ++openGeneration;
   }
 
+  function differsFromSaved(
+    current: string, baseline: string, generation: number, pending: PendingWebSave | null,
+  ) {
+    // Until close succeeds, either the confirmed baseline or the outgoing
+    // snapshot may be the durable contents (the picker can target the file
+    // we opened). Undoing to the baseline is not necessarily a clean edit.
+    return current !== baseline || (pending?.generation === generation && current !== pending.snapshot);
+  }
+
   function safeToReplaceWeb() {
-    return source === saved || confirm('保存していない編集内容を破棄しますか？');
+    // A file selected while the outgoing snapshot is staged could be the
+    // very file being written. Browser file inputs expose no stable identity
+    // that can be compared with the pending save picker handle.
+    return !pendingWebSave && (!differsFromSaved(source, saved, documentGeneration, pendingWebSave) ||
+      confirm('保存していない編集内容を破棄しますか？'));
   }
 
   function loadFile(next: SourceFile) {
@@ -250,6 +267,7 @@
 
   function chooseFile() {
     if (desktop) return replace();
+    if (pendingWebSave) return;
     invalidateOpen();
     upload.click();
   }
@@ -259,7 +277,7 @@
     const request = invalidateOpen();
     const picked = upload.files?.[0];
     upload.value = '';
-    if (!picked) return;
+    if (!picked || pendingWebSave) return;
     try {
       const next = await openSource(picked);
       if (request === openGeneration && safeToReplaceWeb()) loadFile(next);
@@ -269,7 +287,7 @@
   }
 
   async function save(saveAs = false) {
-    if (busy || webSaving) return;
+    if (busy || pendingWebSave) return;
     if (desktop) {
       busy = true;
       try {
@@ -295,7 +313,8 @@
     invalidateOpen();
     const generation = documentGeneration;
     const snapshot = source;
-    webSaving = true;
+    pendingWebSave = { generation, snapshot };
+    chooser.open = false;
     try {
       const result = await saveSource(file.name, snapshot);
       // The editor stays usable while a Web write is pending. Only the same
@@ -313,7 +332,7 @@
     } catch (err) {
       if (generation === documentGeneration) notify(err instanceof Error ? err.message : String(err));
     } finally {
-      webSaving = false;
+      pendingWebSave = null;
     }
   }
 
@@ -464,8 +483,8 @@
     if (busy || event.isComposing) return;
     if (event.key === 'Escape') {
       chooser.open = false;
-      if (active) stopExecution();
-      else expanded = false;
+      if (active || memory) stopExecution();
+      expanded = false;
       return;
     }
     if (!event.metaKey && !event.ctrlKey) return;
@@ -535,7 +554,9 @@
     if (e.target instanceof Node && !chooser.contains(e.target)) chooser.open = false;
   }}
   on:beforeunload={(event) => {
-    if (source !== saved && !desktop) {
+    // Even a clean snapshot may be exporting a new copy; navigation can
+    // interrupt that write before the browser confirms its completion.
+    if (!desktop && (pendingWebSave || differsFromSaved(source, saved, documentGeneration, pendingWebSave))) {
       event.preventDefault();
       event.returnValue = true;
     }
@@ -579,10 +600,12 @@
   <main class="wrap" inert={busy}>
     <div class="toolbar">
       <details bind:this={chooser}>
-        <summary><Layers size={18} />サンプル<ChevronDown size={15} /></summary>
+        <summary aria-disabled={!!pendingWebSave} on:click={(event) => {
+          if (pendingWebSave) event.preventDefault();
+        }}><Layers size={18} />サンプル<ChevronDown size={15} /></summary>
         <div class="menu">
           {#each samples as sample}
-            <button on:click={() => replace(sample)}>
+            <button disabled={!!pendingWebSave} on:click={() => replace(sample)}>
               <span>{sample.title}<small>{sample.name}</small></span>
               {#if file === sample}<Check size={16} />{/if}
             </button>
@@ -590,17 +613,20 @@
         </div>
       </details>
       <div class="files">
-        <input hidden type="file" accept=".63" bind:this={upload} on:change={open} on:cancel={invalidateOpen} />
+        <input hidden type="file" accept=".63" disabled={!!pendingWebSave}
+          bind:this={upload} on:change={open} on:cancel={invalidateOpen} />
         {#if desktop}
           <button title="新規作成" disabled={busy} on:click={newFile}>
             <FilePlus2 size={17} /><span>新規</span>
           </button>
         {/if}
-        <button title="開く" disabled={busy} on:click={chooseFile}>
+        <button title="開く" disabled={busy || !!pendingWebSave} on:click={chooseFile}>
           <FolderOpen size={18} /><span>開く</span>
         </button>
-        <button title="保存" disabled={busy || webSaving} on:click={() => save()}>
-          {#if desktop || savePicker}<Save size={17} />{:else}<Download size={17} />{/if}<span>保存</span>
+        <button title="保存" aria-label={pendingWebSave ? '保存中' : '保存'} aria-busy={!!pendingWebSave}
+          disabled={busy || !!pendingWebSave} on:click={() => save()}>
+          {#if desktop || savePicker}<Save size={17} />{:else}<Download size={17} />{/if}
+          <span>{pendingWebSave ? '保存中' : '保存'}</span>
         </button>
         {#if desktop}
           <button class="save-as" title="名前を付けて保存" disabled={busy} on:click={() => save(true)}>
@@ -611,7 +637,7 @@
       <div class="actions">
         <button
           class="stop"
-          disabled={!active}
+          disabled={!active && !memory}
           on:click={stopExecution}
           title="停止 (Esc)"
           aria-label="停止"

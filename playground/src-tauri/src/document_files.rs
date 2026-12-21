@@ -124,6 +124,26 @@ fn read_source(path: &Path) -> Result<Snapshot, Error> {
     })
 }
 
+// Validate the actual bytes and the name we are about to commit, not just
+// the metadata on a potentially detached temporary-file handle.
+fn verify_stage(staged: &document_metadata::StagedFile, source: &str) -> Result<Identity, Error> {
+    let bad = || CONFLICT.to_owned();
+    let mut held = staged.as_file().try_clone().map_err(|_| bad())?;
+    let expected = identity(held.try_clone().map_err(|_| bad())?).map_err(|_| bad())?;
+    let revision = document_metadata::revision(&held).map_err(|_| bad())?;
+    if read_bytes(&mut held).map_err(|_| bad())? != source.as_bytes() {
+        return Err(bad());
+    }
+    let named = document_metadata::open_staged_name(staged.path()).map_err(|_| bad())?;
+    if document_metadata::revision(&named).map_err(|_| bad())? != revision
+        || identity(named).map_err(|_| bad())? != expected
+        || document_metadata::revision(&held).map_err(|_| bad())? != revision
+    {
+        return Err(bad());
+    }
+    Ok(expected)
+}
+
 struct Original {
     file: File,
     identity: Identity,
@@ -148,7 +168,7 @@ impl Original {
         })
     }
 
-    fn verify(&self, path: &Path, staged: &tempfile::NamedTempFile) -> Result<(), Error> {
+    fn verify(&self, path: &Path, staged: &document_metadata::StagedFile) -> Result<(), Error> {
         // The path must still designate the same writable, safe, regular file.
         // Compare bytes even when Save As explicitly selected an existing file.
         let current = Self::open(path).map_err(|_| CONFLICT.to_owned())?;
@@ -200,36 +220,35 @@ fn write_source(path: &Path, source: &str, expected: Option<&Snapshot>) -> Resul
             return Err(CONFLICT.into());
         }
     }
-    // A private same-filesystem staging directory on Unix prevents inherited
-    // ACLs and an intermediate mode/group assignment from exposing new bytes.
-    #[cfg(unix)]
+    // Stage on the destination volume, isolated from the destination parent
+    // ACL/mode. On Windows the directory is atomically secured and pinned.
     let private = document_metadata::private_directory(parent)?;
-    #[cfg(unix)]
-    let stage_parent = private.path();
-    #[cfg(windows)]
-    let stage_parent = parent;
-    let temp = tempfile::NamedTempFile::new_in(stage_parent).map_err(|e| e.to_string())?;
     let exists = original.is_some();
-    let temp = document_metadata::stage(temp, path, original.as_ref().map(|f| &f.file), source)?;
-    let next = Snapshot {
-        identity: Some(identity(
-            temp.as_file().try_clone().map_err(|e| e.to_string())?,
-        )?),
-        source: source.to_owned(),
+    #[cfg(unix)]
+    let temp = {
+        let temp = tempfile::NamedTempFile::new_in(private.path()).map_err(|e| e.to_string())?;
+        document_metadata::stage(temp, path, original.as_ref().map(|f| &f.file), source)?
     };
+    #[cfg(windows)]
+    let temp =
+        document_metadata::stage(&private, path, original.as_ref().map(|f| &f.file), source)?;
+    #[cfg(all(windows, test))]
+    tests::at_windows_sync::run(&temp);
     if let Some(original) = &original {
         original.verify(path, &temp)?;
     }
+    #[cfg(windows)]
+    private.verify_path()?;
+    let next = Snapshot {
+        identity: Some(verify_stage(&temp, source)?),
+        source: source.to_owned(),
+    };
     // Windows may deny replacement while the original handle is held.
     // The rename is still not a general filesystem transaction: an unrelated
     // process can change the destination in the final interval after checks.
     drop(original);
-    let persisted = if exists {
-        document_metadata::replace(temp, path)?
-    } else {
-        // Do not overwrite a newly created file at a fresh Save As destination.
-        temp.persist_noclobber(path).map_err(|e| e.to_string())?
-    };
+    // Do not overwrite a newly created file at a fresh Save As destination.
+    let persisted = document_metadata::replace(temp, path, exists)?;
     #[cfg(unix)]
     drop(persisted);
     // Windows may preserve the old creation time during replacement, and
@@ -343,6 +362,149 @@ mod tests {
             }
             rc
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_changed_or_substituted_stage_after_fsync() {
+        for existing in [true, false] {
+            for replace in [false, true] {
+                // Also reject an inode substitution with the expected bytes.
+                for altered in [false, true] {
+                    if !replace && !altered {
+                        continue;
+                    }
+                    let dir = tempfile::tempdir().unwrap();
+                    let parent = dir.path().to_owned();
+                    let path = parent.join("source.63");
+                    let mut doc = if existing {
+                        fs::write(&path, "000200").unwrap();
+                        Some(LocalDocument::open(path.clone()).unwrap().0)
+                    } else {
+                        None
+                    };
+                    at_sync::arm(move || {
+                        let stage = fs::read_dir(&parent)
+                            .unwrap()
+                            .map(|r| r.unwrap().path())
+                            .find(|p| {
+                                p.is_dir()
+                                    && p.file_name()
+                                        .unwrap()
+                                        .to_string_lossy()
+                                        .starts_with(".charless-")
+                            })
+                            .unwrap();
+                        let file = fs::read_dir(&stage)
+                            .unwrap()
+                            .next()
+                            .unwrap()
+                            .unwrap()
+                            .path();
+                        if replace {
+                            fs::rename(&file, stage.join("moved-away")).unwrap();
+                        }
+                        fs::write(file, if altered { "999200" } else { "101200" }).unwrap();
+                    });
+                    let result = match &mut doc {
+                        Some(doc) => doc.save("101200").map(|_| ()),
+                        None => LocalDocument::save_as(path.clone(), "101200").map(|_| ()),
+                    };
+                    assert!(result.is_err(), "accepted changed stage (existing={existing}, replace={replace}, altered={altered})");
+                    if existing {
+                        assert_eq!(fs::read_to_string(&path).unwrap(), "000200");
+                        // The failed operation must not update the snapshot.
+                        doc.unwrap().save("102200").unwrap();
+                    } else {
+                        assert!(!path.exists());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) mod at_windows_sync {
+        use super::*;
+        use std::cell::RefCell;
+        type Action = Box<dyn FnOnce(&document_metadata::StagedFile)>;
+        thread_local! {
+            static ACTION: RefCell<Option<Action>> = RefCell::new(None);
+        }
+        pub fn arm(action: impl FnOnce(&document_metadata::StagedFile) + 'static) {
+            ACTION.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
+        }
+        pub fn run(stage: &document_metadata::StagedFile) {
+            ACTION.with(|slot| {
+                let callback = slot.borrow_mut().take();
+                if let Some(callback) = callback {
+                    callback(stage);
+                }
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_changes_to_actual_stage_and_fresh_destination_after_flush() {
+        use std::io::Write;
+        for existing in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("source.63");
+            let mut doc = if existing {
+                fs::write(&path, "000200").unwrap();
+                Some(LocalDocument::open(path.clone()).unwrap().0)
+            } else {
+                None
+            };
+            at_windows_sync::arm(|stage| {
+                assert!(fs::rename(stage.path(), stage.path().with_extension("other")).is_err());
+                assert!(fs::write(stage.path(), "999200").is_err());
+                // Same-handle corruption simulates a faulty staging writer
+                // (ordinary outside handles cannot write this inode).
+                let mut file = stage.as_file();
+                file.seek(SeekFrom::Start(0)).unwrap();
+                file.write_all(b"999200").unwrap();
+                file.sync_all().unwrap();
+            });
+            let result = match &mut doc {
+                Some(doc) => doc.save("101200").map(|_| ()),
+                None => LocalDocument::save_as(path.clone(), "101200").map(|_| ()),
+            };
+            assert!(result.is_err(), "stage content was accepted");
+            if existing {
+                assert_eq!(fs::read_to_string(&path).unwrap(), "000200");
+                doc.unwrap().save("102200").unwrap();
+            } else {
+                assert!(!path.exists());
+                let external = path.clone();
+                at_windows_sync::arm(move |_| fs::write(external, "999200").unwrap());
+                assert!(LocalDocument::save_as(path.clone(), "101200").is_err());
+                assert_eq!(fs::read_to_string(&path).unwrap(), "999200");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normal_save_preserves_inherited_acl_with_shared_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("icacls")
+            .arg(dir.path())
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .status()
+            .unwrap()
+            .success());
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        let security = document_metadata::win::Security::read(&File::open(&path).unwrap()).unwrap();
+        assert!(!security.protected());
+        let mut doc = LocalDocument::open(path.clone()).unwrap().0;
+        doc.save("101200").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "101200");
+        let next = document_metadata::win::Security::read(&File::open(&path).unwrap()).unwrap();
+        assert!(security.equivalent(&next));
+        doc.save("102200").unwrap();
     }
 
     #[cfg(target_os = "linux")]

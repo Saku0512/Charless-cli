@@ -29,7 +29,7 @@ cp "$tmp/fasm-$rev/LICENSE.TXT" "$out/FASM-LICENSE.txt"
 bash windows/build-cli.sh "$out/63.exe"
 cc=${WINCC:-x86_64-w64-mingw32-gcc}
 flags=(-std=c11 -Wall -Wextra -municode -Os -s -static -Wl,--no-insert-timestamp)
-"$cc" "${flags[@]}" -o "$out/path.exe" windows/path.c -ladvapi32 -luser32
+"$cc" "${flags[@]}" -o "$out/path.exe" windows/path.c -ladvapi32 -luser32 -lole32 -luuid
 gui=()
 setup=Charless-CLI-Setup.exe
 if [[ ${CHARLESS_GUI:-0} == 1 ]]; then

@@ -382,6 +382,268 @@ class Assembly(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), OLD)
         self.assertEqual(self.files(), before)
 
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_linker_cannot_reopen_substituted_shared_tmpdir_input(self):
+        self.check_linker_substitution(0o777)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_renamed_private_stage_is_never_used_or_removed_by_name(self):
+        self.check_linker_substitution(0o700)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_renamed_linker_output_stage_is_never_published_or_removed_by_name(self):
+        self.check_linker_substitution(0o700, output_stage=True)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_destination_parent_cannot_redirect_publication_onto_source_before_link(self):
+        # Stop the compiler at its first mkdtemp boundary (input staging).
+        # Source/output validation has completed, but the linker output stage
+        # has not yet been made. Retargeting the output's parent used to make
+        # that stage publish an executable over its own source file.
+        library = self.cwd / "gate.so"
+        shim = self.cwd / "gate.c"
+        shim.write_text(r'''
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+char *mkdtemp(char *name) {
+    char *(*real)(char *) = dlsym(RTLD_NEXT, "mkdtemp");
+    char *result = real(name);
+    const char *ready = getenv("GATE_READY"), *release = getenv("GATE_RELEASE");
+    if (result && ready && release && access(ready, F_OK)) {
+        int fd = open(ready, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) _exit(99);
+        close(fd);
+        while (access(release, F_OK)) usleep(1000);
+    }
+    return result;
+}
+''')
+        gcc = shutil.which("gcc")
+        self.assertIsNotNone(gcc)
+        subprocess.run([gcc, "-shared", "-fPIC", str(shim), "-o", str(library), "-ldl"],
+                       check=True, capture_output=True, timeout=10)
+        for command in ((), ("61",), ("-s",)):
+            with self.subTest(command=command):
+                self.check_destination_change("parent", {"LD_PRELOAD": str(library)},
+                                              before_link=True, command=command)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_destination_parent_and_leaf_changes_during_link_are_not_published(self):
+        tools = self.cwd / "tools"
+        tools.mkdir()
+        gcc = shutil.which("gcc")
+        self.assertIsNotNone(gcc)
+        wrapper = tools / "gcc"
+        wrapper.write_text('#!/bin/sh\ntouch "$GATE_READY"\n'
+                           'while [ ! -e "$GATE_RELEASE" ]; do sleep 0.01; done\n'
+                           'exec "$REAL_GCC" "$@"\n')
+        wrapper.chmod(0o700)
+        env = {"PATH": str(tools) + os.pathsep + os.environ["PATH"], "REAL_GCC": gcc}
+        for change in ("parent", "leaf", "hardlink", "symlink-target", "create"):
+            with self.subTest(change=change):
+                self.check_destination_change(change, env)
+
+    def check_destination_change(self, change, extra_env, *, before_link=False, command=()):
+        import time
+        work = self.cwd / (change + ("-before" if before_link else "-during") + "".join(command))
+        work.mkdir()
+        original, alternate, tmp = [work / name for name in ("original", "alternate", "tmp")]
+        for directory in (original, alternate, tmp):
+            directory.mkdir(mode=0o700)
+        parent = work / "parent"
+        parent.symlink_to(original, target_is_directory=True)
+        source = alternate / "program.63"
+        source.write_bytes(PROGRAM)
+        output = parent / source.name
+        if change == "symlink-target":
+            target = work / "previous"
+            target.write_bytes(OLD)
+            output.symlink_to(target)
+        elif change != "create":
+            output.write_bytes(OLD)
+        ready, release = work / "ready", work / "release"
+        env = dict(os.environ, TMPDIR=str(tmp), GATE_READY=str(ready),
+                   GATE_RELEASE=str(release), **extra_env)
+        p = subprocess.Popen([str(CLI), *command, str(source), "-o", str(output)], cwd=work,
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and p.poll() is None:
+                self.assertLess(time.monotonic(), deadline, "compiler never reached gate")
+                time.sleep(0.005)
+            self.assertTrue(ready.exists(), "compiler exited before gate")
+            if change == "parent":
+                parent.unlink()
+                parent.symlink_to(alternate, target_is_directory=True)
+            elif change == "leaf":
+                replacement = work / "replacement"
+                replacement.write_bytes(b"another writer's output")
+                os.replace(replacement, output)
+            elif change == "hardlink":
+                output.unlink()
+                os.link(source, output)
+            elif change == "symlink-target":
+                replacement = work / "replacement"
+                replacement.write_bytes(b"another writer's target")
+                os.replace(replacement, target)
+            else:
+                output.write_bytes(b"newly created output")
+            release.touch()
+            out, err = p.communicate(timeout=10)
+            self.assertEqual((p.returncode, out, err), (1, b"", b"20030000\n"))
+            self.assertEqual(source.read_bytes(), PROGRAM)
+            if change == "parent":
+                self.assertEqual((original / source.name).read_bytes(), OLD)
+            elif change == "leaf":
+                self.assertEqual(output.read_bytes(), b"another writer's output")
+            elif change == "hardlink":
+                self.assertTrue(os.path.samefile(source, output))
+            elif change == "symlink-target":
+                self.assertTrue(output.is_symlink())
+                self.assertEqual(output.read_bytes(), b"another writer's target")
+            else:
+                self.assertEqual(output.read_bytes(), b"newly created output")
+            self.assertEqual(list(tmp.iterdir()), [])
+            self.assertEqual(list(original.iterdir()), [original / source.name])
+        finally:
+            release.touch()
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_unchanged_output_symlink_is_replaced_not_followed(self):
+        parent = self.cwd / "parent"
+        parent.mkdir()
+        alias = self.cwd / "alias"
+        alias.symlink_to(parent, target_is_directory=True)
+        unchanged = self.cwd / "unchanged"
+        unchanged.write_bytes(OLD)
+        output = alias / "output"
+        for command in ((), ("61",), ("-s",)):
+            with self.subTest(command=command):
+                for target in (unchanged, self.cwd / "missing"):
+                    output.symlink_to(target)
+                    p = self.cli(*command, self.source, "-o", output, no_tools=False,
+                                 capture_output=True)
+                    self.assertEqual((p.returncode, p.stderr), (0, b""))
+                    self.assertFalse(output.is_symlink())
+                    self.assertEqual(unchanged.read_bytes(), OLD)
+                    self.assertFalse((self.cwd / "missing").exists())
+                    if command:
+                        self.assertIn(b".Lop0:", output.read_bytes())
+                    else:
+                        self.assertEqual(subprocess.check_output([str(output)]), b"42\n")
+                    output.unlink()
+
+    def check_linker_substitution(self, mode, *, output_stage=False):
+        # Pause the real linker at its argv boundary, then model another
+        # directory writer replacing the stage path before GCC opens it.
+        # Neither the source nor the private destination is changed.
+        import time
+        gcc = shutil.which("gcc")
+        self.assertIsNotNone(gcc)
+        tools = self.cwd / "tools"
+        tools.mkdir()
+        shared = self.cwd / "shared"
+        shared.mkdir(mode=mode)
+        shared.chmod(mode)
+        ready = self.cwd / "ready"
+        release = self.cwd / "release"
+        wrapper = tools / "gcc"
+        wrapper.write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$GATE_READY"\n'
+                           'while [ ! -e "$GATE_RELEASE" ]; do sleep 0.01; done\n'
+                           'exec "$REAL_GCC" "$@"\n')
+        wrapper.chmod(0o700)
+        assembly = self.cwd / "source.s"
+        assembly.write_bytes(b'.text\n.globl main\nmain: xor %eax,%eax; ret\n'
+                             b'.section .note.GNU-stack,"",@progbits\n')
+        self.output.write_bytes(OLD)
+        env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
+                   TMPDIR=str(shared), GATE_READY=str(ready), GATE_RELEASE=str(release),
+                   REAL_GCC=gcc)
+        p = subprocess.Popen([str(CLI), str(assembly), "-o", str(self.output)],
+                             cwd=self.cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        substitute = None
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and p.poll() is None:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.005)
+            if mode == 0o700:
+                self.assertTrue(ready.exists(), "linker never entered")
+            if ready.exists():
+                # In the old implementation this is a standalone temporary
+                # file directly in the non-sticky directory. An implementation
+                # using a private subdirectory must not allow its pathname to
+                # be substituted either.
+                directory = self.cwd if output_stage else shared
+                entries = list(directory.glob(".63-*") if output_stage else directory.iterdir())
+                self.assertEqual(len(entries), 1, entries)
+                stage = entries[0]
+                replacement = (b'.text\n.globl main\nmain: mov $42,%eax; ret\n'
+                               b'.section .note.GNU-stack,"",@progbits\n')
+                if stage.is_dir():
+                    stage.rename(directory / "moved")
+                    stage.mkdir()
+                    substitute = stage / ("output" if output_stage else "input.s")
+                else:
+                    stage.unlink()
+                    substitute = stage
+                substitute.write_bytes(replacement)
+            release.touch()
+            out, err = p.communicate(timeout=10)
+            if p.returncode == 0:
+                self.assertEqual(subprocess.run([str(self.output)], timeout=5).returncode, 0,
+                                 "published substituted assembly")
+            else:
+                self.assertEqual(p.returncode, 1, (out, err))
+                self.assertEqual(self.output.read_bytes(), OLD)
+            if substitute is not None:
+                self.assertTrue(substitute.exists(), "cleanup removed a foreign file")
+                self.assertEqual(substitute.read_bytes(), replacement,
+                                 "cleanup removed a foreign file")
+                # If an original private directory was moved, cleanup must
+                # still remove our own staged content via the held descriptor.
+                moved = directory / "moved"
+                if moved.exists():
+                    self.assertEqual(list(moved.iterdir()), [])
+            else:
+                self.assertEqual(list(shared.iterdir()), [])
+        finally:
+            release.touch()
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux compiler staging")
+    def test_sticky_shared_parent_is_accepted_but_unprotected_parent_is_rejected(self):
+        shared = self.cwd / "shared"
+        shared.mkdir()
+        output = shared / "out"
+        output.write_bytes(OLD)
+        for mode in (0o777, 0o1777):
+            shared.chmod(mode)
+            for command in ((), ("61",), ("-s",)):
+                with self.subTest(mode=oct(mode), command=command):
+                    output.write_bytes(OLD)
+                    p = subprocess.run([str(CLI), *command, str(self.source), "-o", str(output)],
+                                       cwd=self.cwd, capture_output=True, timeout=10,
+                                       env=dict(os.environ, TMPDIR=str(shared)))
+                    if mode == 0o777:
+                        self.assertEqual(p.returncode, 1, p)
+                        self.assertEqual(output.read_bytes(), OLD)
+                    else:
+                        self.assertEqual(p.returncode, 0, p.stderr)
+                        if command:
+                            self.assertIn(b".Lop0:", output.read_bytes())
+                        else:
+                            self.assertEqual(subprocess.check_output([str(output)]), b"42\n")
+                    self.assertEqual(list(shared.iterdir()), [output])
+
     @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "POSIX file-size limit")
     def test_native_compile_size_limit_removes_stage(self):
         import resource

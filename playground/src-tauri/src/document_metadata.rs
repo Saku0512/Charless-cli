@@ -3,7 +3,10 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+#[cfg(unix)]
 use tempfile::NamedTempFile;
+#[cfg(unix)]
+pub(super) type StagedFile = NamedTempFile;
 
 use super::Error;
 
@@ -39,6 +42,31 @@ pub(super) fn open_for_save(path: &Path) -> Result<File, Error> {
     let file = options
         .open(path)
         .map_err(|e| format!("保存先の確認: {e}"))?;
+    if !file.metadata().map_err(message)?.is_file() {
+        return Err(UNSAFE_METADATA.into());
+    }
+    validate(&file)?;
+    Ok(file)
+}
+
+// No symlink/reparse-point traversal at the staged leaf. This read-only
+// check must also work with a Windows staging handle that denies write/delete
+// sharing and already has DELETE access for the final handle-based rename.
+pub(super) fn open_staged_name(path: &Path) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(message)?;
     if !file.metadata().map_err(message)?.is_file() {
         return Err(UNSAFE_METADATA.into());
     }
@@ -185,8 +213,12 @@ pub(super) fn stage(
 }
 
 #[cfg(unix)]
-pub(super) fn replace(temp: NamedTempFile, path: &Path) -> Result<File, Error> {
-    temp.persist(path).map_err(|e| e.to_string())
+pub(super) fn replace(temp: StagedFile, path: &Path, exists: bool) -> Result<File, Error> {
+    if exists {
+        temp.persist(path).map_err(|e| e.to_string())
+    } else {
+        temp.persist_noclobber(path).map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -514,26 +546,379 @@ pub(super) mod win {
     use std::os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::{FileTimesExt, MetadataExt, OpenOptionsExt},
-        io::{AsRawHandle, FromRawHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     };
+    use std::path::PathBuf;
     use std::{ptr, slice};
     use windows_sys::Win32::{
         Foundation::{
-            LocalFree, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_SHARING_VIOLATION, HANDLE,
-            INVALID_HANDLE_VALUE,
+            LocalFree, RtlNtStatusToDosError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF,
+            ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE,
+            UNICODE_STRING,
         },
         Security::{
             Authorization::{
-                GetSecurityInfo, SetNamedSecurityInfoW, SetSecurityInfo, SE_FILE_OBJECT,
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
             },
             *,
         },
         Storage::FileSystem::*,
-        System::SystemServices::{FILE_NAMED_STREAMS, FILE_PERSISTENT_ACLS},
+        System::{
+            SystemServices::{FILE_NAMED_STREAMS, FILE_PERSISTENT_ACLS},
+            Threading::{GetCurrentProcess, OpenProcessToken},
+            IO::IO_STATUS_BLOCK,
+        },
+    };
+
+    use windows_sys::Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            NtCreateFile, NtSetSecurityObject, FILE_CREATE, FILE_DIRECTORY_FILE,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+        },
     };
 
     fn wide(path: &Path) -> Vec<u16> {
         path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    struct PrivateDescriptor(PSECURITY_DESCRIPTOR);
+
+    impl Drop for PrivateDescriptor {
+        fn drop(&mut self) {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+
+    impl PrivateDescriptor {
+        fn dacl(&self) -> Result<*mut ACL, Error> {
+            let (mut present, mut defaulted, mut acl) = (0, 0, ptr::null_mut());
+            if unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut acl, &mut defaulted) }
+                == 0
+                || present == 0
+                || acl.is_null()
+            {
+                return Err(UNSAFE_METADATA.into());
+            }
+            Ok(acl)
+        }
+
+        fn owner(&self) -> Result<PSID, Error> {
+            let (mut owner, mut defaulted) = (ptr::null_mut(), 0);
+            if unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut defaulted) } == 0
+                || owner.is_null()
+            {
+                return Err(UNSAFE_METADATA.into());
+            }
+            Ok(owner)
+        }
+    }
+
+    fn private_descriptor(directory: bool) -> Result<PrivateDescriptor, Error> {
+        let mut raw = ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+            return Err(phase("現在のユーザーの取得", io::Error::last_os_error()));
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut size = 0;
+        unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                ptr::null_mut(),
+                0,
+                &mut size,
+            )
+        };
+        if size == 0 {
+            return Err(phase("ユーザー SID の取得", io::Error::last_os_error()));
+        }
+        let mut data = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+        if unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                data.as_mut_ptr().cast(),
+                size,
+                &mut size,
+            )
+        } == 0
+        {
+            return Err(phase("ユーザー SID の取得", io::Error::last_os_error()));
+        }
+        let sid = unsafe { (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let mut raw_sid = ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(sid, &mut raw_sid) } == 0 {
+            return Err(phase("ユーザー SID の文字列化", io::Error::last_os_error()));
+        }
+        // ConvertSidToStringSidW allocates a NUL-terminated SID string.
+        let sid = unsafe {
+            let mut len = 0;
+            while *raw_sid.add(len) != 0 {
+                len += 1;
+            }
+            let sid = String::from_utf16_lossy(slice::from_raw_parts(raw_sid, len));
+            LocalFree(raw_sid.cast());
+            sid
+        };
+        // Protected, explicit DACL. Only the current token user receives file
+        // access. The directory ACE also applies to children, explicitly
+        // excluding inherited sharing ACEs from the destination parent.
+        let inheritance = if directory { "OICI" } else { "" };
+        let sddl = format!("O:{sid}D:P(A;{inheritance};FA;;;{sid})");
+        let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = PrivateDescriptor(ptr::null_mut());
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor.0,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(phase(
+                "一時保存のアクセス制御を作成",
+                io::Error::last_os_error(),
+            ));
+        }
+        Ok(descriptor)
+    }
+
+    fn path_from_handle(file: &File) -> Result<PathBuf, Error> {
+        let size =
+            unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), ptr::null_mut(), 0, 0) };
+        if size == 0 {
+            return Err(phase("一時ディレクトリのパス", io::Error::last_os_error()));
+        }
+        let mut name = vec![0u16; size as usize + 1];
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+                0,
+            )
+        };
+        if len == 0 || len as usize >= name.len() {
+            return Err(phase("一時ディレクトリのパス", io::Error::last_os_error()));
+        }
+        Ok(PathBuf::from(OsString::from_wide(&name[..len as usize])))
+    }
+
+    fn mark_delete(file: &File) {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&info as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            );
+        }
+    }
+
+    // This guards against a different ordinary Windows principal with write
+    // or FILE_DELETE_CHILD access to the destination parent. It is not a
+    // security boundary against the same Windows user, administrators or
+    // processes with backup/restore privileges.
+    pub(crate) struct PrivateDirectory {
+        file: File,
+        path: PathBuf,
+        _parent: File,
+        descriptor: PrivateDescriptor,
+    }
+
+    impl Drop for PrivateDirectory {
+        fn drop(&mut self) {
+            // Dispose of the owned directory by handle, never a possibly
+            // unrelated name. Failure may leave an empty/restricted directory.
+            mark_delete(&self.file);
+        }
+    }
+
+    impl PrivateDirectory {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub(crate) fn verify_path(&self) -> Result<(), Error> {
+            let named = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(&self.path)
+                .map_err(message)?;
+            if !named.metadata().map_err(message)?.is_dir()
+                || named.metadata().map_err(message)?.file_attributes()
+                    & FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0
+                || super::super::identity(named)?
+                    != super::super::identity(self.file.try_clone().map_err(message)?)?
+            {
+                return Err(UNSAFE_METADATA.into());
+            }
+            let security = Security::read(&self.file)?;
+            if !security.protected()
+                || !equal_sid(security.owner, self.descriptor.owner()?)
+                || !equal_acl(security.dacl, self.descriptor.dacl()?)
+            {
+                return Err(UNSAFE_METADATA.into());
+            }
+            Ok(())
+        }
+
+        fn verify_child(&self, file: &File) -> Result<(), Error> {
+            let security = Security::read(file)?;
+            // Windows can bypass directory traversal checks. Validate the
+            // child's ACL itself: exactly one allow ACE for this user.
+            let acl = security.dacl;
+            if acl.is_null() || unsafe { (*acl).AceCount } != 1 {
+                return Err(UNSAFE_METADATA.into());
+            }
+            let mut ace = ptr::null_mut();
+            if unsafe { GetAce(acl, 0, &mut ace) } == 0 {
+                return Err(UNSAFE_METADATA.into());
+            }
+            let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+            if ace.Header.AceType != 0
+                || ace.Mask != FILE_ALL_ACCESS
+                || !equal_sid(
+                    (&ace.SidStart as *const u32).cast_mut().cast(),
+                    self.descriptor.owner()?,
+                )
+            {
+                return Err(UNSAFE_METADATA.into());
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) fn private_directory(parent: &Path) -> Result<PrivateDirectory, Error> {
+        let parent = OpenOptions::new()
+            .access_mode(
+                FILE_LIST_DIRECTORY
+                    | FILE_ADD_SUBDIRECTORY
+                    | FILE_TRAVERSE
+                    | READ_CONTROL
+                    | SYNCHRONIZE,
+            )
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(parent)
+            .map_err(message)?;
+        // FAT/exFAT and other filesystems without persistent ACLs cannot
+        // implement this security boundary; refuse rather than leak source.
+        if !persistent_acl(&parent)? {
+            return Err(UNSAFE_METADATA.into());
+        }
+        let descriptor = private_descriptor(true)?;
+        let parent_path = path_from_handle(&parent)?;
+        // Unlike CreateDirectoryW followed by CreateFileW, NtCreateFile
+        // creates the directory *and* obtains a non-delete-sharing handle in
+        // one operation. Use a name relative to the already pinned parent.
+        let dir = tempfile::Builder::new()
+            .prefix(".charless-")
+            .disable_cleanup(true)
+            .make_in(&parent_path, |path| {
+                let mut name: Vec<u16> = path.file_name().unwrap().encode_wide().collect();
+                let len = (name.len() * 2) as u16;
+                let name = UNICODE_STRING {
+                    Length: len,
+                    MaximumLength: len,
+                    Buffer: name.as_mut_ptr(),
+                };
+                let attrs = OBJECT_ATTRIBUTES {
+                    Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: parent.as_raw_handle(),
+                    ObjectName: &name,
+                    Attributes: OBJ_CASE_INSENSITIVE,
+                    SecurityDescriptor: descriptor.0.cast(),
+                    SecurityQualityOfService: ptr::null(),
+                };
+                let mut raw = ptr::null_mut();
+                let mut status = IO_STATUS_BLOCK::default();
+                let result = unsafe {
+                    NtCreateFile(
+                        &mut raw,
+                        FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+                        &attrs,
+                        &mut status,
+                        ptr::null(),
+                        FILE_ATTRIBUTE_NORMAL,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        FILE_CREATE,
+                        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                        ptr::null(),
+                        0,
+                    )
+                };
+                if result < 0 {
+                    return Err(io::Error::from_raw_os_error(
+                        unsafe { RtlNtStatusToDosError(result) } as i32,
+                    ));
+                }
+                Ok(unsafe { File::from_raw_handle(raw) })
+            })
+            .map_err(message)?;
+        let (file, path) = dir.into_parts();
+        let dir = PrivateDirectory {
+            file,
+            path: path.to_path_buf(),
+            _parent: parent,
+            descriptor,
+        };
+        dir.verify_path()?;
+        Ok(dir)
+    }
+
+    pub(crate) struct StagedFile {
+        file: Option<File>,
+        path: tempfile::TempPath,
+    }
+
+    impl StagedFile {
+        fn open(path: tempfile::TempPath, create: bool) -> Result<Self, Error> {
+            // Hold the actual final inode through flush, verification and
+            // commit. A restrictive share mode excludes competing writes and
+            // rename/delete, even if the final ACL permits those operations.
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | WRITE_DAC)
+                .share_mode(FILE_SHARE_READ)
+                .create_new(create)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .map_err(|e| phase("一時ファイルを固定", e))?;
+            Ok(Self {
+                file: Some(file),
+                path,
+            })
+        }
+        pub(crate) fn as_file(&self) -> &File {
+            self.file.as_ref().expect("stage handle")
+        }
+        fn as_file_mut(&mut self) -> &mut File {
+            self.file.as_mut().expect("stage handle")
+        }
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for StagedFile {
+        fn drop(&mut self) {
+            if let Some(file) = self.file.take() {
+                // Close the non-delete-sharing handle before TempPath
+                // cleanup; mark the actual owned stage for deletion first.
+                mark_delete(&file);
+                drop(file);
+            }
+        }
     }
 
     pub(super) fn validate(file: &File) -> Result<(), Error> {
@@ -665,6 +1050,7 @@ pub(super) mod win {
 
     struct CopyGuard {
         id: super::super::Identity,
+        stage_id: std::sync::Mutex<Option<super::super::FileId>>,
     }
 
     unsafe extern "system" fn copy_progress(
@@ -675,7 +1061,7 @@ pub(super) mod win {
         stream: u32,
         _reason: u32,
         source: HANDLE,
-        _destination: HANDLE,
+        destination: HANDLE,
         context: *const std::ffi::c_void,
     ) -> u32 {
         if total_size < 0
@@ -689,6 +1075,8 @@ pub(super) mod win {
                     || stream_transferred > super::super::MAX_SOURCE as i64))
             || source.is_null()
             || source == INVALID_HANDLE_VALUE
+            || destination.is_null()
+            || destination == INVALID_HANDLE_VALUE
         {
             return PROGRESS_CANCEL;
         }
@@ -704,6 +1092,24 @@ pub(super) mod win {
             != Some(&context.id)
         {
             return PROGRESS_CANCEL;
+        }
+        let staged = std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(destination) });
+        let Some(id) = staged
+            .try_clone()
+            .ok()
+            .and_then(|f| super::super::identity(f).ok())
+        else {
+            return PROGRESS_CANCEL;
+        };
+        let Ok(mut stage_id) = context.stage_id.lock() else {
+            return PROGRESS_CANCEL;
+        };
+        if let Some(expected) = &*stage_id {
+            if *expected != id.id {
+                return PROGRESS_CANCEL;
+            }
+        } else {
+            *stage_id = Some(id.id);
         }
         PROGRESS_CONTINUE
     }
@@ -884,7 +1290,7 @@ pub(super) mod win {
                 // also permits the API to resolve inherited DACL entries.
                 OpenOptions::new()
                     .access_mode(access | READ_CONTROL)
-                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
                     .open(path)
                     .map_err(|e| phase(&format!("{stage}: {field}の設定用ファイルを開く"), e))
             };
@@ -988,60 +1394,100 @@ pub(super) mod win {
                     } else {
                         UNPROTECTED_DACL_SECURITY_INFORMATION
                     };
-                let code = unsafe {
-                    SetSecurityInfo(
-                        file.as_raw_handle(),
-                        SE_FILE_OBJECT,
-                        info,
-                        ptr::null_mut(),
-                        ptr::null_mut(),
-                        self.dacl,
-                        ptr::null(),
-                    )
-                };
-                if code != 0 {
-                    // The documented file-specific named API can handle
-                    // protection/inheritance when the generic handle API
-                    // rejects it. Keep the no-delete-share handle alive to
-                    // prevent a different file from taking its path, and do
-                    // not request backup/restore or SACL privileges.
-                    if code != ERROR_ACCESS_DENIED {
-                        return Err(phase(
-                            &format!("{stage}: DACL を設定 (SetSecurityInfo)"),
-                            io::Error::from_raw_os_error(code as i32),
-                        ));
-                    }
-                    let fallback = unsafe {
-                        SetNamedSecurityInfoW(
-                            wide(path).as_ptr(),
-                            SE_FILE_OBJECT,
-                            info,
-                            ptr::null_mut(),
-                            ptr::null_mut(),
-                            self.dacl,
-                            ptr::null(),
-                        )
-                    };
-                    if fallback != 0 {
-                        return Err(format!("{stage}: DACL を設定 (SetSecurityInfo: {code}, SetNamedSecurityInfoW: {})",
-                            io::Error::from_raw_os_error(fallback as i32)));
-                    }
+                // Restoring an inherited DACL using the higher-level named
+                // inheritance API can recompute its inherited ACEs from the
+                // *private staging* parent. This leaf has no children to
+                // propagate to: set the selected component directly on the
+                // held file with the original security descriptor.
+                let status =
+                    unsafe { NtSetSecurityObject(file.as_raw_handle(), info, self.descriptor) };
+                if status < 0 {
+                    return Err(phase(
+                        &format!("{stage}: DACL を設定"),
+                        io::Error::from_raw_os_error(
+                            unsafe { RtlNtStatusToDosError(status) } as i32
+                        ),
+                    ));
                 }
             }
             Ok(())
         }
     }
 
+    #[cfg(test)]
+    #[test]
+    fn private_directory_never_inherits_a_shared_parent_acl() {
+        let parent = tempfile::tempdir().unwrap();
+        // Broad inheritable access, including DELETE_CHILD, in the actual
+        // parent. The new directory and child must not grant Everyone access.
+        assert!(std::process::Command::new("icacls")
+            .arg(parent.path())
+            .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
+            .status()
+            .unwrap()
+            .success());
+        let private = private_directory(parent.path()).unwrap();
+        private.verify_path().unwrap();
+        let stage_path = tempfile::TempPath::try_from_path(private.path().join("stage")).unwrap();
+        let stage = StagedFile::open(stage_path, true).unwrap();
+        private.verify_child(stage.as_file()).unwrap();
+        let path = private.path().to_owned();
+        assert!(fs::rename(&path, parent.path().join("substitute")).is_err());
+        assert!(fs::rename(stage.path(), private.path().join("substitute")).is_err());
+        assert!(OpenOptions::new().write(true).open(stage.path()).is_err());
+        assert!(fs::remove_file(stage.path()).is_err());
+        drop(stage);
+        assert!(!private.path().join("stage").exists());
+        drop(private);
+        assert!(!path.exists());
+    }
+
     pub(crate) fn stage(
-        mut temp: NamedTempFile,
+        private: &PrivateDirectory,
         path: &Path,
         original: Option<&File>,
         source: &str,
-    ) -> Result<NamedTempFile, Error> {
+    ) -> Result<StagedFile, Error> {
+        private.verify_path()?;
+        // The directory name is random, securely created, and held open.
+        // No other principal can create a child here. Never overwrite a
+        // pre-created file with a copy of the confidential original.
+        let temp_path =
+            tempfile::TempPath::try_from_path(private.path().join("stage")).map_err(message)?;
         let Some(original) = original else {
-            temp.write_all(source.as_bytes()).map_err(message)?;
-            temp.as_file().sync_all().map_err(message)?;
-            return Ok(temp);
+            let mut staged = StagedFile::open(temp_path, true)?;
+            private.verify_child(staged.as_file())?;
+            // A newly named document has no existing security descriptor to
+            // preserve. Keep its owner-only DACL protected instead of granting
+            // default parent rights to the new source before publication.
+            let descriptor = private_descriptor(false)?;
+            let code = unsafe {
+                SetSecurityInfo(
+                    staged.as_file().as_raw_handle(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    descriptor.dacl()?,
+                    ptr::null_mut(),
+                )
+            };
+            if code != 0 {
+                return Err(phase(
+                    "新規ファイルのアクセス制御",
+                    io::Error::from_raw_os_error(code as i32),
+                ));
+            }
+            let applied = Security::read(staged.as_file())?;
+            if !applied.protected() || !equal_acl(applied.dacl, descriptor.dacl()?) {
+                return Err(UNSAFE_METADATA.into());
+            }
+            staged
+                .as_file_mut()
+                .write_all(source.as_bytes())
+                .map_err(message)?;
+            staged.as_file().sync_all().map_err(message)?;
+            return Ok(staged);
         };
         let meta = original.metadata().map_err(message)?;
         let security = if persistent_acl(original)? {
@@ -1050,19 +1496,11 @@ pub(super) mod win {
             None
         };
 
-        // Apply the original security before any document bytes are placed in
-        // the temporary path. CopyFileEx (Rust fs::copy on Windows) preserves
-        // named streams and supported file attributes; it does not guarantee
-        // the original DACL/owner, so verify them again after staging.
-        if let Some(security) = &security {
-            security.apply(temp.path(), &Security::read(temp.as_file())?, "コピー前")?;
-            if !security.equivalent(&Security::read(temp.as_file())?) {
-                return Err(UNSAFE_METADATA.into());
-            }
-        }
-        let (file, temp_path) = temp.into_parts();
-        drop(file);
+        // CopyFileEx creates a new file in the pinned private directory,
+        // with its restrictive inherited ACL. It preserves alternate data
+        // streams and supported attributes; we handle the final ACL explicitly.
         let copy = CopyGuard {
+            stage_id: std::sync::Mutex::new(None),
             id: super::super::identity(
                 original
                     .try_clone()
@@ -1078,6 +1516,7 @@ pub(super) mod win {
         {
             return Err(UNSAFE_METADATA.into());
         }
+        private.verify_path()?;
         if unsafe {
             CopyFileExW(
                 wide(path).as_ptr(),
@@ -1085,7 +1524,7 @@ pub(super) mod win {
                 Some(copy_progress),
                 (&copy as *const CopyGuard).cast(),
                 ptr::null_mut(),
-                0,
+                COPY_FILE_FAIL_IF_EXISTS,
             )
         } == 0
         {
@@ -1094,11 +1533,21 @@ pub(super) mod win {
                 io::Error::last_os_error(),
             ));
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&temp_path)
-            .map_err(|e| phase("コピー済み一時ファイルを開く", e))?;
+        let mut staged = StagedFile::open(temp_path, false)?;
+        private.verify_path()?;
+        private.verify_child(staged.as_file())?;
+        let staged_id = super::super::identity(staged.as_file().try_clone().map_err(message)?)?.id;
+        if copy
+            .stage_id
+            .lock()
+            .map_err(|_| UNSAFE_METADATA.to_owned())?
+            .as_ref()
+            .is_some_and(|id| *id != staged_id)
+        {
+            return Err(UNSAFE_METADATA.into());
+        }
+        let stage_path = staged.path().to_owned();
+        let file = staged.as_file_mut();
         // Rewrite only the unnamed data stream, leaving the other streams
         // intact. Copying and changing a staging file cannot damage the old
         // contents if a subsequent operation fails.
@@ -1122,7 +1571,7 @@ pub(super) mod win {
         } else {
             settable
         };
-        if unsafe { SetFileAttributesW(wide(&temp_path).as_ptr(), attr) } == 0 {
+        if unsafe { SetFileAttributesW(wide(&stage_path).as_ptr(), attr) } == 0 {
             return Err(phase(
                 "一時ファイルの属性を設定",
                 io::Error::last_os_error(),
@@ -1137,55 +1586,49 @@ pub(super) mod win {
             return Err(UNSAFE_METADATA.into());
         }
         if let Some(security) = security {
-            security.apply(&temp_path, &Security::read(&file)?, "コピー後")?;
+            security.apply(&stage_path, &Security::read(&file)?, "コピー後")?;
             if !security.equivalent(&Security::read(&file)?) {
                 return Err(UNSAFE_METADATA.into());
             }
         }
         file.sync_all()
             .map_err(|e| phase("一時ファイルの書き込みを確定", e))?;
-        Ok(NamedTempFile::from_parts(file, temp_path))
+        Ok(staged)
     }
 
-    pub(crate) fn replace(temp: NamedTempFile, path: &Path) -> Result<File, Error> {
-        // tempfile's Windows persist explicitly resets *all* attributes to
-        // NORMAL. Use the same-volume atomic rename directly instead. Unlike
-        // ReplaceFileW, there is no fallible metadata merge after moving the
-        // original to a backup name.
-        let (file, mut temp_path) = temp.into_parts();
-        if unsafe {
-            MoveFileExW(
-                wide(&temp_path).as_ptr(),
-                wide(path).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING,
-            )
-        } == 0
-        {
-            let err = io::Error::last_os_error();
-            if !matches!(err.raw_os_error(), Some(v) if v == ERROR_ACCESS_DENIED as i32 || v == ERROR_SHARING_VIOLATION as i32)
+    pub(crate) fn replace(mut temp: StagedFile, path: &Path, exists: bool) -> Result<File, Error> {
+        // Never rename a pathname that could designate a different source.
+        // The staged file has DELETE access and denies write/delete sharing
+        // until this same-volume rename commits the handle itself.
+        let path = std::path::absolute(path).map_err(|e| phase("保存先の絶対パス", e))?;
+        let name = wide(&path);
+        let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let size = offset + name.len() * 2;
+        let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        unsafe {
+            (*info).Anonymous.Flags = u32::from(exists);
+            (*info).RootDirectory = ptr::null_mut();
+            (*info).FileNameLength = ((name.len() - 1) * 2) as u32;
+            ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
+            if SetFileInformationByHandle(
+                temp.as_file().as_raw_handle(),
+                FileRenameInfo,
+                info.cast(),
+                size as u32,
+            ) == 0
             {
-                return Err(phase("ファイルの置換 (MoveFileExW)", err));
-            }
-            // Modern Windows permits POSIX-style replacement even when
-            // compatible handles are open. Do not ignore read-only attributes
-            // or modify the old file's flags in place.
-            let rename = OpenOptions::new()
-                .access_mode(DELETE)
-                .open(&temp_path)
-                .map_err(|e| phase("ファイルの置換 (DELETE handle)", e))?;
-            let path = std::path::absolute(path).map_err(|e| phase("保存先の絶対パス", e))?;
-            let name = wide(&path);
-            let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-            let size = offset + name.len() * 2;
-            let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
-            let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-            unsafe {
-                (*info).Anonymous.Flags = 0x1 | 0x2; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
-                (*info).RootDirectory = ptr::null_mut();
-                (*info).FileNameLength = ((name.len() - 1) * 2) as u32;
-                ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
+                let err = io::Error::last_os_error();
+                if !exists
+                    || !matches!(err.raw_os_error(), Some(v) if v == ERROR_ACCESS_DENIED as i32 || v == ERROR_SHARING_VIOLATION as i32)
+                {
+                    return Err(phase("ファイルの置換 (FileRenameInfo)", err));
+                }
+                // Permit POSIX-style replacement of compatible open handles,
+                // but do not ignore read-only attributes.
+                (*info).Anonymous.Flags = 0x1 | 0x2;
                 if SetFileInformationByHandle(
-                    rename.as_raw_handle(),
+                    temp.as_file().as_raw_handle(),
                     FileRenameInfoEx,
                     info.cast(),
                     size as u32,
@@ -1198,12 +1641,12 @@ pub(super) mod win {
                 }
             }
         }
-        temp_path.disable_cleanup(true);
-        Ok(file)
+        temp.path.disable_cleanup(true);
+        Ok(temp.file.take().expect("stage handle"))
     }
 }
 
 #[cfg(windows)]
 use win::validate;
 #[cfg(windows)]
-pub(super) use win::{replace, stage, verify};
+pub(super) use win::{private_directory, replace, stage, verify, StagedFile};

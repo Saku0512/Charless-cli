@@ -386,6 +386,51 @@ export async function run(): Promise<void> {
   assert(unverifiedJump.range.isEqual(new vscode.Range(1, 0, 1, 1)));
   assert(await editor.insertSnippet(unverifiedJump.insertText, unverifiedJump.range));
   assert.equal(document.getText(), earlierError + '020200' + errorSuffix);
+
+  // A separate later error also cannot erase the locally grounded raw
+  // interpretation, including a comparison opcode followed by a comment.
+  for (const prefix of ['0', '0200']) {
+    for (const suffix of [jumpSuffix, '804200901200 900200 x 000901200']) {
+      const trailingError = '\n999200';
+      const laterErrorItems = await complete(prefix + suffix + trailingError, 1);
+      const destructive = laterErrorItems.items.find((item) => item.sortText === '0200');
+      assert(destructive && typeof destructive.label !== 'string');
+      assert(destructive.label.detail?.includes('既存引数を置換'));
+      const preserving = laterErrorItems.items.find((item) => item.sortText === '0201');
+      assert(preserving && typeof preserving.label !== 'string');
+      assert(preserving.label.detail?.includes('後続入力を保持・構文未検証'));
+      assert(preserving.range instanceof vscode.Range && preserving.insertText instanceof vscode.SnippetString);
+      assert(preserving.range.isEqual(new vscode.Range(0, 0, 0, prefix.length)));
+      assert(await editor.insertSnippet(preserving.insertText, preserving.range));
+      assert.equal(document.getText(), '020200' + suffix + trailingError);
+    }
+  }
+  const localEmpty = (await complete('02002102007002009909200\n999200', 1)).items.find((item) =>
+    completionLabel(item) === '010' && item.insertText === '010200' &&
+    item.range instanceof vscode.Range && item.range.end.character === 1);
+  assert(localEmpty && typeof localEmpty.label !== 'string');
+  assert(localEmpty.label.detail?.includes('後続入力を保持・構文未検証'));
+  for (const [stem, caret, suffix, value] of [
+    ['502009901', 2, '600200', '1'],
+    ['59900', 1, '000', '0'],
+  ] as const) {
+    const text = stem + suffix + '\n999200';
+    const numeric = await complete(text, caret);
+    const keep = numeric.items.find((candidate) => candidate.sortText === '5010');
+    assert(keep && typeof keep.label !== 'string' && keep.label.detail?.includes('後続入力を保持・構文未検証'));
+    assert(keep.range instanceof vscode.Range && keep.range.end.character === stem.length);
+    assert(keep.insertText instanceof vscode.SnippetString);
+    const discard = numeric.items.find((candidate) => candidate.sortText === '5011');
+    assert(discard && typeof discard.label !== 'string' && discard.label.detail?.includes('既存引数を置換'));
+    assert(!discard.label.detail?.includes('後続入力を保持'));
+    assert(await editor.insertSnippet(keep.insertText, keep.range));
+    assert.equal(document.getText(), '501200' + suffix + '\n999200');
+    const repair = (await complete(text, caret)).items.find((candidate) => candidate.sortText === '5001');
+    assert(repair && typeof repair.label !== 'string' && repair.label.detail?.includes('後続入力を保持・構文未検証'));
+    assert(repair.range instanceof vscode.Range && typeof repair.insertText === 'string');
+    assert(await editor.edit((edit) => edit.replace(repair.range as vscode.Range, repair.insertText as string)));
+    assert.equal(document.getText(), '500200990' + value + '200' + suffix + '\n999200');
+  }
   for (const [text, column] of [['200', 1], ['990', 2], ['500200990200', 9]] as const) {
     assert.deepEqual((await complete(text, column)).items, []);
   }

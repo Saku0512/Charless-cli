@@ -57,7 +57,9 @@ export function activate(context: vscode.ExtensionContext): void {
           const [opcode, name, description] = instruction;
           const qualification = requiresOperandEdit ? '（変数 ID の修正が必要' +
             (preservesSuccessor ? '・後続命令を保持' : '') + (unverified ? '・後続入力の構文未検証' : '') + '）'
-            : unverified ? '（後続入力を保持・構文未検証）'
+            : unverified && preservesSuccessor ? '（後続入力を保持・構文未検証）'
+            : unverified ? (replacesInferredOperand ? '（既存引数を置換・構文未検証）'
+              : restoresMissingSeparator ? '（既存引数を保持して区切りを補う・構文未検証）' : '（構文未検証）')
             : preservesSuccessor ? restoresMissingSeparator ? '（後続命令を保持して区切りを補う）'
               : replacesInferredOperand ? '（後続命令を保持して引数を置換）' : '（後続命令を保持して引数を挿入）'
             : restoresMissingSeparator ? '（既存引数を保持して区切りを補う）'

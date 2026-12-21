@@ -659,6 +659,72 @@ class Repl(unittest.TestCase):
                     self.assertEqual(p.wait(timeout=5), 0)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_cancel_quoted_lf_preserves_following_logical_lines(self):
+        # A quoted LF and the subsequent real LF are in the same kernel
+        # record, but they delimit separate REPL lines. A VEOF can also
+        # divide the remaining source command across two kernel reads.
+        for noflush in (False, True):
+            for op in (b"", b"100", b"101", b"102"):
+                for tail in (PRINT + b"\n", PRINT[:2] + b"\x04" + PRINT[2:] + b"\n"):
+                    with self.subTest(noflush=noflush, op=op, tail=tail):
+                        p, master, expect, send = self.terminal(controlling=True, noflush=noflush)
+                        send(ONE)
+                        if op:
+                            os.write(master, op + b"200\n")
+                            expect(op + b"> ")
+                        # For source cancellation, queue an unfinished VEOF
+                        # fragment first so the subsequent LF ends that line.
+                        prefix = b"6\x043" if not op else RESET
+                        pending = prefix + b"\x16\n" + tail + b"999\n"
+                        if noflush:
+                            self.queue_vintr(p, master, pending)
+                        else:
+                            p.send_signal(signal.SIGSTOP)
+                            self.assertTrue(os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1]))
+                            try:
+                                os.write(master, pending)
+                                p.send_signal(signal.SIGINT)
+                            finally:
+                                p.send_signal(signal.SIGCONT)
+                        diag = b"6102" + (op + b"1" if op else b"0000")
+                        expect(diag + b"\n69> 1\n69> 40009991\n69> ")
+                        os.write(master, b"\x04")
+                        self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
+    def test_fresh_source_keeps_complete_quoted_lf_before_veof(self):
+        p, master, expect, send = self.terminal(controlling=True, noflush=True)
+        send(ONE)
+        # The kernel record ends at VEOF, but already contains a complete
+        # logical source line and the next line's prefix.
+        self.queue_vintr(p, master, PRINT + b"\x16\n9\x0499\n")
+        expect(b"61020000\n69> 1\n69> 40009991\n69> ")
+        os.write(master, b"\x04")
+        self.assertEqual(p.wait(timeout=5), 0)
+
+    @unittest.skipUnless(PROBE and sys.platform.startswith("linux"), "Linux interrupt runner")
+    def test_quoted_lf_interrupt_at_read_boundaries(self):
+        import pty
+
+        for mode in ("pending", "veof-read", "veof-consumed", "veof-retry"):
+            for split in (b"", b"\x04"):
+                with self.subTest(mode=mode, split=split):
+                    master, slave = pty.openpty()
+                    self.addCleanup(os.close, master)
+                    self.addCleanup(os.close, slave)
+                    p = self.pipe_process([PROBE, mode], stdin=slave, stdout=subprocess.PIPE)
+                    # veof-consumed interrupts the fourth read, so arrange
+                    # for a separate prefix before the record with quoted LF.
+                    prefix = b"6\x043" if mode == "veof-consumed" else RESET
+                    os.write(master, ONE + b"\n101200\n" + prefix + b"\x16\n" +
+                             PRINT[:2] + split + PRINT[2:] + b"\x16\n999\n\x04")
+                    # The printable command is followed by malformed source
+                    # within the same record, then by an empty-line EOF.
+                    out, err = p.communicate(timeout=5)
+                    self.assertEqual((p.returncode, out, err),
+                                     (0, b"1\n", b"61021011\n40009991\n"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical terminal")
     def test_cancel_veof_preserves_empty_line_eof(self):
         for pending in (b"\x04", b"63\x04\x04"):
             with self.subTest(pending=pending):

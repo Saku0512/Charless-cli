@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,48 +14,29 @@
 #include "run.h"
 
 // Only remove temporary files created by us, including on parse failure.
-static char *temporary;
+static CompileStage temporary = COMPILE_STAGE_INIT;
+static CompileDestination destination = COMPILE_DESTINATION_INIT;
 
 static void cleanup(void) {
-    if (temporary) unlink(temporary);
-    free(temporary);
+    remove_compile_stage(&temporary, "input.s");
+    close_compile_destination(&destination);
 }
 
-static FILE *open_assembly(const char *dest) {
-    // Stage assembly beside its destination so publication is a single rename.
-    char *path;
-    const char *slash = dest ? strrchr(dest, '/') : NULL;
-    if (dest) {
-        int len = slash ? (int)(slash - dest + 1) : 0;
-        if (asprintf(&path, "%.*s.63-XXXXXX.s", len, dest) < 0) fail(ERR_MEMORY);
-    } else {
-        const char *dir = getenv("TMPDIR");
-        if (asprintf(&path, "%s/63-XXXXXX.s", dir && *dir ? dir : "/tmp") < 0)
-            fail(ERR_MEMORY);
-    }
-    int fd = mkstemps(path, 2);
-    if (fd == -1) {
-        free(path);
-        fail(dest ? ERR_RENAME : ERR_OPEN_OUTPUT);
-    }
-    temporary = path;
+static FILE *open_assembly(int emit) {
+    // Stage assembly inside an owner-protected, held directory, beside an
+    // assembly destination when publishing or in TMPDIR for native linking.
+    const char *dir = getenv("TMPDIR");
+    int error = emit ? create_output_stage(&temporary, &destination)
+                     : create_compile_stage(&temporary, dir && *dir ? dir : "/tmp");
+    if (error) fail(emit && error == ERR_OPEN_OUTPUT ? ERR_RENAME : error);
+    int fd = openat(temporary.fd, "input.s", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) fail(ERR_OPEN_OUTPUT);
     FILE *stream = fdopen(fd, "w");
     if (!stream) {
         close(fd);
         fail(ERR_OPEN_OUTPUT);
     }
     return stream;
-}
-
-static void check_output(FILE *input, const char *output) {
-    struct stat src, dst;
-    if (fstat(fileno(input), &src) != 0) fail(ERR_OPEN_INPUT);
-    if (stat(output, &dst) == 0) {
-        if (src.st_dev == dst.st_dev && src.st_ino == dst.st_ino) fail(ERR_SAME_FILE);
-        if (!S_ISREG(dst.st_mode)) fail(ERR_OPEN_OUTPUT);
-    } else if (errno != ENOENT && errno != ENOTDIR) {
-        fail(ERR_OPEN_OUTPUT);
-    }
 }
 
 static _Noreturn void argument_error(char *const *args, int assembly, int code) {
@@ -127,34 +109,35 @@ int main(int argc, char *argv[]) {
     }
     FILE *input = open_regular_input(input_filename, paths);
     guard_input_streams(input, 1);
-    check_output(input, output_filename);
     if (atexit(cleanup) != 0) fail(ERR_OPEN_OUTPUT);
+    int error = prepare_compile_destination(&destination, fileno(input), output_filename, output_asm);
+    if (error) fail(error);
     if (assembly_input) {
         // Stage handwritten assembly from the validated handle rather than
         // letting the external assembler reopen a path that might be a FIFO.
-        FILE *out = open_assembly(NULL);
+        FILE *out = open_assembly(0);
         int error = copy_assembly(input, out);
         if (error) fail(error);
-        link_assembly(temporary, output_filename);
+        link_assembly(&temporary, &destination);
         free(derived);
         return 0;
     }
 
     char *code = read_source(input);
-    FILE *out_file = open_assembly(output_asm ? output_filename : NULL);
+    FILE *out_file = open_assembly(output_asm);
     generate_code(out_file, code);
     free(code);
     int failed = ferror(out_file);
     if (fclose(out_file) != 0 || failed) fail(ERR_WRITE);
 
     if (output_asm) {
-        if (rename(temporary, output_filename) != 0) fail(ERR_RENAME);
-        free(temporary);
-        temporary = NULL;
+        int error = publish_compile_stage(&temporary, "input.s", &destination);
+        if (error) fail(error);
+        remove_compile_stage(&temporary, NULL);
         if (!numeric_asm)
             report_compile_status("Compilation successful. Assembly code written to ", output_filename);
     } else {
-        link_assembly(temporary, output_filename);
+        link_assembly(&temporary, &destination);
     }
     free(derived);
     return 0;
