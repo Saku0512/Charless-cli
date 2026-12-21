@@ -15,8 +15,8 @@ static void pe_header(FILE *out) {
           "dd 0,0,0,0,0\n"
           "align 8\n"
           "imports:\n"
-          "crt_sprintf dq rva n_sprintf\n"
           "crt_write dq rva n_write\n"
+          "crt_get_osfhandle dq rva n_get_osfhandle\n"
           "crt_exit dq rva n_exit\n"
           "crt_setmode dq rva n_setmode\n"
           "numeric_api:\n"
@@ -31,13 +31,14 @@ static void pe_header(FILE *out) {
           "get_std_handle dq rva n_get_std_handle\n"
           "get_file_type dq rva n_get_file_type\n"
           "get_console_mode dq rva n_get_console_mode\n"
+          "lock_file dq rva n_lock_file\n"
           "dq 0\n"
           "crt_name db 'msvcrt.dll',0\n"
           "kernel_name db 'kernel32.dll',0\n"
           "align 2\n"
-          "n_sprintf dw 0\n db 'sprintf',0\n"
-          "align 2\n"
           "n_write dw 0\n db '_write',0\n"
+          "align 2\n"
+          "n_get_osfhandle dw 0\n db '_get_osfhandle',0\n"
           "align 2\n"
           "n_exit dw 0\n db 'exit',0\n"
           "align 2\n"
@@ -48,6 +49,8 @@ static void pe_header(FILE *out) {
           "n_get_file_type dw 0\n db 'GetFileType',0\n"
           "align 2\n"
           "n_get_console_mode dw 0\n db 'GetConsoleMode',0\n"
+          "align 2\n"
+          "n_lock_file dw 0\n db 'LockFileEx',0\n"
           "align 2\nn_calloc dw 0\n db 'calloc',0\n"
           "align 2\nn_free dw 0\n db 'free',0\n"
           "align 2\nn_getchar dw 0\n db 'getchar',0\n"
@@ -60,9 +63,7 @@ static void pe_header(FILE *out) {
     fputs("operand_state rb 24\n"
           "heap_state rb 1040\n"
           "real_getchar rq 1\n"
-          "error_buffer rb 64\n"
-          "error_format_ptr dq error_format\n"
-          "error_format db '%04d%03d%I64u',10,0\n"
+          "diagnostic_api dq get_std_handle, get_file_type, crt_get_osfhandle, lock_file, crt_write\n"
           "section '.text' code readable executable\n"
           "ptr equ\nPTR equ\nrip equ 0\n"
           "main:\n"
@@ -139,8 +140,8 @@ static void pe_header(FILE *out) {
                  "    ret\n", VM_READ_ERROR);
 }
 
-// The format pointer gives FASM an absolute address to relocate. An empty
-// final fixups section can cause the Windows image loader to reject the PE.
+// The diagnostic table references absolute IAT slot addresses, also making
+// the PE relocation section nonempty.
 static void pe_footer(FILE *out) {
     // .Lerror receives the numeric code in edx, opcode in ecx and offset in r8.
     fputs(".Lhalt:\n"
@@ -156,17 +157,14 @@ static void pe_footer(FILE *out) {
                  "    xor r8d, r8d\n"
                  ".Lerror_location:\n", ERR_WRITE, ERR_WRITE);
     fputs("    mov rsp, rbp\n"
-          "    sub rsp, 48\n"
-          "    mov [rsp+32], r8\n"
           "    mov r9d, ecx\n"
+          "    mov rcx, r8\n"
           "    mov r8d, edx\n"
-          "    mov rdx, [error_format_ptr]\n"
-          "    lea rcx, [error_buffer]\n"
-          "    call [crt_sprintf]\n"
-          "    mov r8d, eax\n"
-          "    lea rdx, [error_buffer]\n"
-          "    mov ecx, 2\n"
-          "    call [crt_write]\n"
+          "    xor edx, edx\n"
+          "    mov esi, -1\n"
+          "    lea rdi, [rip + diagnostic_api]\n"
+          "    call .Linteger\n"
+          "    sub rsp, 32\n"
           "    mov ecx, 1\n"
           "    call [crt_exit]\n"
           "section '.reloc' fixups data readable discardable\n", out);

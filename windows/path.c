@@ -8,6 +8,8 @@
 #include <windows.h>
 #include <objbase.h>
 #include <shlobj.h>
+#include <sddl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
 
@@ -70,8 +72,12 @@ static BOOL safe_parent(const wchar_t *name) {
 // The uninstall key is the evidence that a directory belongs to Charless.
 // A partially missing or unreadable key is not equivalent to a clean install.
 #define INSTALL_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Charless"
-static int ownership(const wchar_t *directory) {
-    if (!*directory || wcschr(directory, L';') || !safe_directory(directory)) return 1;
+static int ownership(const wchar_t *directory, BOOL uninstall) {
+    // PATH may be REG_EXPAND_SZ: a literal %NAME% in an installed path
+    // can resolve to another directory. Reject it before creating a new
+    // payload, while still permitting removal of a historic installation.
+    if (!*directory || wcschr(directory, L';') ||
+        (!uninstall && wcschr(directory, L'%')) || !safe_directory(directory)) return 1;
     HKEY key;
     LONG status = RegOpenKeyExW(HKEY_CURRENT_USER, INSTALL_KEY, 0,
                                 KEY_QUERY_VALUE | KEY_WOW64_32KEY, &key);
@@ -164,9 +170,30 @@ static int check_shortcut(const wchar_t *name, const wchar_t *expected) {
     return !ok;
 }
 
+// Name the installer lock by the actual token user, not a username or
+// session ID. SID text is ASCII, so it survives nsExec's output encoding.
+static int user_sid(void) {
+    HANDLE token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 1;
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, NULL, 0, &size);
+    TOKEN_USER *user = size ? malloc(size) : NULL;
+    LPWSTR sid = NULL;
+    BOOL ok = user && GetTokenInformation(token, TokenUser, user, size, &size) &&
+              ConvertSidToStringSidW(user->User.Sid, &sid);
+    int result = ok && printf("%ls", sid) >= 0 && fflush(stdout) == 0 ? 0 : 1;
+    if (sid) LocalFree(sid);
+    free(user);
+    CloseHandle(token);
+    return result;
+}
+
 int wmain(int argc, wchar_t **argv) {
+    if (argc == 2 && !wcscmp(argv[1], L"user-sid")) return user_sid();
     if (argc == 3 && !wcscmp(argv[1], L"ownership"))
-        return ownership(argv[2]);
+        return ownership(argv[2], FALSE);
+    if (argc == 3 && !wcscmp(argv[1], L"uninstall-ownership"))
+        return ownership(argv[2], TRUE);
     if (argc >= 3 && !wcscmp(argv[1], L"absent")) {
         for (int i = 2; i < argc; ++i)
             if (require_absent(argv[i])) return 1;
@@ -185,7 +212,8 @@ int wmain(int argc, wchar_t **argv) {
         return safe_parent(argv[3]) && CopyFileW(argv[2], argv[3], TRUE) ? 0 : 1;
     if (argc != 3 || !*argv[2] || wcschr(argv[2], L';')) return 1;
     BOOL add = !wcscmp(argv[1], L"add");
-    if (!add && wcscmp(argv[1], L"remove")) return 1;
+    if ((add && wcschr(argv[2], L'%')) ||
+        (!add && wcscmp(argv[1], L"remove"))) return 1;
     HKEY key;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Environment", 0, NULL, 0,
                         KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &key, NULL)) return 1;

@@ -101,7 +101,7 @@
   let stack: StackSummary | null = null;
   let chooser: HTMLDetailsElement;
   let upload: HTMLInputElement;
-  let inputReply: HTMLInputElement;
+  let inputReply: HTMLTextAreaElement;
   let stepButton: HTMLButtonElement;
   let consoleView: HTMLDivElement;
   let reply = '';
@@ -462,9 +462,13 @@
     worker?.postMessage({ type: 'breakpoints', breakpoints: [...next] });
   }
 
+  // Match bridge.c/VM tokenization, not JavaScript's wider Unicode whitespace set.
+  // Non-ASCII space characters are invalid tokens and must reach the VM.
+  const hasInputToken = (text: string) => /[^ \t\r\n\v\f]/.test(text);
+
   function resume() {
-    if (!worker || !reply.trim() || status !== 'waiting') return;
-    stdin += (stdin && !/\s$/.test(stdin) ? '\n' : '') + reply;
+    if (!worker || !hasInputToken(reply) || status !== 'waiting') return;
+    stdin += (stdin && !/[ \t\r\n\v\f]$/.test(stdin) ? '\n' : '') + reply;
     currentInstruction = stack = null;
     editor.execution(null);
     worker.postMessage({ type: 'input', stdin: reply });
@@ -801,13 +805,20 @@
         </div>
         {#if status === 'waiting'}
           <form on:submit|preventDefault={resume}>
-            <input
+            <textarea
               bind:this={inputReply}
               bind:value={reply}
+              rows="2"
+              spellcheck="false"
               placeholder="追加入力して Enter"
               aria-label="追加入力"
-            />
-            <button title="送信" disabled={!reply.trim()}><Send size={17} /></button>
+              on:keydown={(event) => {
+                if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+                event.preventDefault();
+                resume();
+              }}
+            ></textarea>
+            <button title="送信" disabled={!hasInputToken(reply)}><Send size={17} /></button>
           </form>
         {/if}
         <div class="status" role="status" data-status={status}>

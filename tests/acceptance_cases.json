@@ -1,0 +1,16 @@
+[
+  {"name":"hello","file":"001.63","stdin":"","stdout":"Hello, World!\n"},
+  {"name":"addition","file":"002.63","stdin":"","stdout":"2\n"},
+  {"name":"heap","file":"003.63","stdin":"","stdout":"42\n"},
+  {"name":"string-comparison","file":"004.63","stdin":"265 265","stdout":"1\n"},
+  {"name":"branch","file":"005.63","stdin":"39 3","stdout":"42\n"},
+  {"name":"constant","file":"006.63","stdin":"","stdout":"42\n"},
+  {"name":"arbitrary-precision","file":"007.63","stdin":"999999999999999999999999999999999999999999999999999999999999 1","stdout":"1000000000000000000000000000000000000000000000000000000000000\n"},
+  {"name":"signed-division-and-remainder","source":"101200101200603200020200101200101200604200020200","stdin":"-7 3 -7 3","stdout":"-2\n-1\n"},
+  {"name":"partial-output-and-stack-underflow","source":"010200265200020200","stdin":"","stdout":"A","diagnostic":"500202013"},
+  {"name":"utf8-byte-position","source":"900200 例😀\r\n020200","stdin":"","stdout":"","diagnostic":"500202017"},
+  {"name":"divide-by-zero","source":"101200101200603200020200","stdin":"5 0","stdout":"","diagnostic":"660360313"},
+  {"name":"invalid-input","source":"101200020200","stdin":"x","stdout":"","diagnostic":"61011011"},
+  {"name":"syntax-error-after-halt","source":"000200020","stdin":"","stdout":"","diagnostic":"320002010"},
+  {"name":"invalid-heap-size","source":"5002009900200520200","stdin":"","stdout":"","diagnostic":"520052014"}
+]

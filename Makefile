@@ -43,6 +43,7 @@ test-vm: vm tests/test_heap_runtime_runner tests/test_tokenizer_runner tests/tes
 	python3 tests/test_runtime_io.py "$(CURDIR)/build/vm/63"
 	python3 tests/test_assembly.py "$(CURDIR)/build/vm/63"
 	python3 tests/test_cli_info.py "$(CURDIR)/build/vm/63" --version "$$(bash scripts/version.sh)"
+	python3 tests/test_acceptance.py "$(CURDIR)/build/vm/63"
 	python3 tests/test_check.py "$(CURDIR)/build/vm/63"
 	python3 tests/test_disassemble.py "$(CURDIR)/build/vm/63" --limit-failure-cli tests/test_listing_limit_runner
 	python3 tests/test_format.py "$(CURDIR)/build/vm/63"
@@ -59,7 +60,7 @@ windows-setup:
 
 src/codegen/asm_header.o: src/codegen/integer.inc
 
-src/codegen/integer.inc: runtime/integer.c runtime/heap.h runtime/integer.ld runtime/build.sh src/diagnostic.h src/input.h runtime/linux_input.h
+src/codegen/integer.inc: runtime/integer.c runtime/native_diagnostic.h runtime/heap.h runtime/integer.ld runtime/build.sh src/diagnostic.h src/input.h runtime/linux_input.h
 	sh runtime/build.sh $@
 
 $(TARGET_COMPILER): $(OBJS_COMPILER)
@@ -81,6 +82,7 @@ test: all $(TEST_RUNNERS)
 	@python3 tests/test_runtime_io.py "$(CURDIR)/63" --native
 	@python3 tests/test_assembly.py "$(CURDIR)/63" --native
 	@python3 tests/test_cli_info.py "$(CURDIR)/63" --native --version "$$(bash scripts/version.sh)"
+	@python3 tests/test_acceptance.py "$(CURDIR)/63" --native
 	@python3 tests/test_check.py "$(CURDIR)/63" --native
 	@python3 tests/test_disassemble.py "$(CURDIR)/63" --limit-failure-cli tests/test_listing_limit_runner
 	@python3 tests/test_format.py "$(CURDIR)/63"

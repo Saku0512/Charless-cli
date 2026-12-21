@@ -180,6 +180,8 @@ try {
     if ($LASTEXITCODE) { throw 'Interactive tests failed' }
     & $python "$PSScriptRoot\test_trace.py" $cc
     if ($LASTEXITCODE) { throw 'Trace debugger tests failed' }
+    & $python "$PSScriptRoot\test_acceptance.py" $cc --native
+    if ($LASTEXITCODE) { throw 'Cross-environment acceptance vectors failed' }
     & $python "$PSScriptRoot\test_runtime_io.py" $cc --native
     if ($LASTEXITCODE) { throw 'Runtime byte I/O tests failed' }
     & $python "$PSScriptRoot\test_cli_info.py" $cc --native --version $display

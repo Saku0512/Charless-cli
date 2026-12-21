@@ -5,6 +5,9 @@ on:
     paths:
       - 'playground/**'
       - 'tests/*.63'
+      - 'tests/acceptance_cases.json'
+      - 'tests/test_acceptance.py'
+      - 'Makefile'
       - 'README.md'
       - 'docs/usage.md'
       - 'runtime/**'

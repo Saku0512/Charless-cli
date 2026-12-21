@@ -188,6 +188,59 @@ test('encoded bytes and a second waiting instruction use independent input', asy
   await expect(status(page)).toContainText('正常終了');
 });
 
+test('interactive input preserves pasted line separators and can be replayed verbatim', async ({ page }) => {
+  await edit(page, '101200101200600200020200');
+  await run(page);
+  await expect(status(page)).toHaveAttribute('data-status', 'waiting');
+  const reply = page.getByLabel('追加入力');
+  await reply.fill('39\n3');
+  await expect(reply).toHaveValue('39\n3');
+  await reply.press('Enter');
+  await expect(status(page)).toHaveAttribute('data-status', 'done');
+  expect(await output(page).textContent()).toBe('42\n');
+  await expect(page.getByLabel('標準入力')).toHaveValue('39\n3');
+  await run(page);
+  await expect(status(page)).toHaveAttribute('data-status', 'done');
+  expect(await output(page).textContent()).toBe('42\n');
+});
+
+test('Shift+Enter enters a new interactive input line without submitting', async ({ page }) => {
+  await edit(page, '101200101200600200020200');
+  await run(page);
+  await expect(status(page)).toHaveAttribute('data-status', 'waiting');
+  const reply = page.getByLabel('追加入力');
+  await reply.fill('39');
+  await reply.press('End');
+  await reply.press('Shift+Enter');
+  await expect(status(page)).toHaveAttribute('data-status', 'waiting');
+  await expect(reply).toHaveValue('39\n');
+  await reply.press('3');
+  await reply.press('Enter');
+  await expect(status(page)).toHaveAttribute('data-status', 'done');
+  expect(await output(page).textContent()).toBe('42\n');
+});
+
+test('interactive input uses the same ASCII whitespace rules and error as initial stdin', async ({ page }) => {
+  await edit(page, '101200020200');
+  await page.getByLabel('標準入力').fill('\u00a0');
+  await run(page);
+  await expect(status(page)).toHaveAttribute('data-status', 'error');
+  await expect(page.getByRole('alert')).toContainText('61011011');
+  await page.getByLabel('標準入力').clear();
+  await run(page);
+  await expect(status(page)).toHaveAttribute('data-status', 'waiting');
+  const reply = page.getByLabel('追加入力');
+  const send = page.getByTitle('送信');
+  await reply.fill(' \t\n');
+  await expect(send).toBeDisabled();
+  await reply.fill('\u00a0');
+  await expect(send).toBeEnabled();
+  await reply.press('Enter');
+  await expect(status(page)).toHaveAttribute('data-status', 'error');
+  await expect(page.getByRole('alert')).toContainText('61011011');
+  await expect(page.getByLabel('標準入力')).toHaveValue('\u00a0');
+});
+
 test('debugger maps exact UTF-8 ranges and only sets breakpoints on opcodes', async ({ page }) => {
   const prefix = '901200 123 日本語😀 901200\r\n';
   const push = '5002009901200';

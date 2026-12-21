@@ -58,6 +58,7 @@ void asm_header(FILE *out) {
     fprintf(out, ".intel_syntax noprefix\n.globl main\n.data\n"
                  "memory: .zero %d\n", MEMORY_SIZE * 8);
     fprintf(out, "numeric_api: .quad calloc, free, 0, putchar, fflush, input_state, read, tcgetattr\n"
+                 "diagnostic_api: .quad fstat, fcntl, getrlimit, lseek, write\n"
                  "operand_state: .zero 24\n"
                  "heap_state: .zero 1040\n"
                  "input_state: .zero %zu\n"
@@ -106,14 +107,15 @@ void asm_footer(FILE *out_file) {
                       "    xor r8d, r8d\n"
                       ".Lerror_location:\n",
             ERR_WRITE, ERR_WRITE);
-    fputs("    mov edi, 2\n"
-          "    lea rsi, [rip + .Lerror_format]\n"
-          "    xor eax, eax\n"
-          "    call dprintf@PLT\n"
+    fputs("    mov r9d, ecx\n"
+          "    mov rcx, r8\n"
+          "    mov r8d, edx\n"
+          "    xor edx, edx\n"
+          "    mov esi, -1\n"
+          "    lea rdi, [rip + diagnostic_api]\n"
+          "    call .Linteger\n"
           "    mov eax, 1\n"
           "    pop rbp\n"
-          "    ret\n"
-          ".section .rodata\n"
-          ".Lerror_format: .asciz \"%04d%03d%zu\\n\"\n", out_file);
+          "    ret\n", out_file);
 #endif
 }

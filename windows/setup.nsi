@@ -19,6 +19,7 @@ OutFile "..\dist\${SETUP_NAME}"
 InstallDir "$LOCALAPPDATA\Programs\Charless"
 InstallDirRegKey HKCU "${KEY}" "InstallLocation"
 Var FreshInstall
+Var InstallerLock
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 !ifdef WITH_DESKTOP
@@ -35,6 +36,35 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "Japanese"
 !insertmacro MUI_LANGUAGE "English"
 
+; Both setup editions and the copied uninstaller share HKCU, PATH and
+; the Start Menu. Keep a named handle alive until this process exits.
+; Global\ plus the current token SID covers the same user in different
+; Windows sessions, without serializing unrelated users.
+!macro ACQUIRE_INSTALLER_LOCK
+  InitPluginsDir
+  ClearErrors
+  File /oname=$PLUGINSDIR\path.exe "..\dist\path.exe"
+  IfErrors lock_error
+  nsExec::ExecToStack /TIMEOUT=10000 '"$PLUGINSDIR\path.exe" user-sid'
+  Pop $0
+  Pop $1
+  StrCmp $0 0 0 lock_error
+  StrCmp $1 "" lock_error
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Global\Charless.Install.$1") p.r2 ?e'
+  Pop $0
+  StrCmp $2 0 lock_error
+  StrCmp $0 183 lock_exists
+  StrCpy $InstallerLock $2
+  Goto lock_ready
+  lock_exists:
+    System::Call 'kernel32::CloseHandle(p r2)'
+  lock_error:
+    MessageBox MB_OK|MB_ICONSTOP "他の Charless セットアップが実行中か、インストールの排他ロックを取得できません。" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  lock_ready:
+!macroend
+
 Function .onInit
   ${If} ${RunningX64}
   ${Else}
@@ -42,6 +72,7 @@ Function .onInit
     SetErrorLevel 1
     Abort
   ${EndIf}
+  !insertmacro ACQUIRE_INSTALLER_LOCK
   ; Both editions own a single installation. Do not let /D replace its
   ; registration while the old directory still has files and a PATH entry.
   ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
@@ -54,6 +85,7 @@ Function .onInit
 FunctionEnd
 
 Function un.onInit
+  !insertmacro ACQUIRE_INSTALLER_LOCK
   ; Without matching registration a copied/stale uninstaller cannot prove
   ; ownership of the files at its apparent installation directory.
   ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
@@ -81,20 +113,19 @@ FunctionEnd
 !macroend
 
 !macro PREFLIGHT uninstall
-  InitPluginsDir
   ClearErrors
   SetOutPath "$TEMP"
-  IfErrors files_error
-  File /oname=$PLUGINSDIR\path.exe "..\dist\path.exe"
   IfErrors files_error
   ; Neither the presence of a file with a familiar name nor the folder
   ; selected via /D establishes its ownership. Check registration again
   ; here, after any confirmation page and before runtime/payload changes.
-  ExecWait '"$PLUGINSDIR\path.exe" ownership "$INSTDIR"' $0
-  IfErrors ownership_error
 !if ${uninstall} == 1
+  ExecWait '"$PLUGINSDIR\path.exe" uninstall-ownership "$INSTDIR"' $0
+  IfErrors ownership_error
   StrCmp $0 2 owned ownership_error
 !else
+  ExecWait '"$PLUGINSDIR\path.exe" ownership "$INSTDIR"' $0
+  IfErrors ownership_error
   StrCmp $0 2 owned
   StrCmp $0 0 0 ownership_error
   !insertmacro CHECK_NAMES absent ownership_error

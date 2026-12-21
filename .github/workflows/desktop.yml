@@ -68,11 +68,14 @@ jobs:
             playground/src-tauri/target
           key: desktop-${{ matrix.os }}-${{ hashFiles('playground/src-tauri/Cargo.lock') }}-${{ github.sha }}
           restore-keys: desktop-${{ matrix.os }}-${{ hashFiles('playground/src-tauri/Cargo.lock') }}-
-      - name: Build desktop and test document operations
+      - name: Build desktop
         working-directory: playground/src-tauri
-        run: |
-          cargo build --release --locked
-          cargo test --release --locked
+        run: cargo build --release --locked
+      # On Windows PowerShell a later successful native command can mask
+      # an earlier failing build. Check each command's exit independently.
+      - name: Test document operations
+        working-directory: playground/src-tauri
+        run: cargo test --release --locked
       - uses: actions/cache/save@v4
         if: steps.cache.outputs.cache-hit != 'true'
         with:
