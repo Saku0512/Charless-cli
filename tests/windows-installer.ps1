@@ -15,12 +15,31 @@ if ((Test-Path $key) -or (Test-Path $root) -or (Test-Path $shortcut) -or $before
 $work = Join-Path $env:TEMP ("Charless installer lifecycle " + [guid]::NewGuid())
 New-Item -ItemType Directory $work | Out-Null
 
+# WScript may render a valid shortcut path using an 8.3 component. Expand
+# both existing paths rather than accepting a different file with equal bytes.
+Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+using System.Text;
+public static class InstallerPath {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    public static extern uint GetLongPathNameW(string path, StringBuilder result, uint size);
+}
+'@
+function Get-LongPath($path) {
+    $buffer = [Text.StringBuilder]::new(32768)
+    $size = [InstallerPath]::GetLongPathNameW([IO.Path]::GetFullPath($path), $buffer, [uint32]$buffer.Capacity)
+    if (!$size -or $size -ge $buffer.Capacity) { throw "Cannot normalize path '$path'" }
+    return $buffer.ToString()
+}
+
 function Run-Setup($file, $arguments = '/S') {
+    Write-Host "Starting '$file' $arguments"
     $run = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
     if (!$run.WaitForExit(180000)) {
         $run.Kill()
         throw "Setup timed out: $file"
     }
+    Write-Host "Installer exit code: $($run.ExitCode)"
     return $run.ExitCode
 }
 
@@ -49,6 +68,7 @@ function Assert-Registration($directory, $owned = $true) {
     }
 }
 function Assert-Installed($directory, $desktop, $owned = $true) {
+    Write-Host "Checking installation '$directory' (desktop=$desktop; PATH owned=$owned)"
     Assert-Registration $directory $owned
     foreach ($name in '63.exe', 'fasm.exe', 'LICENSE.txt', 'FASM-LICENSE.txt') {
         if (!(Test-Path "$directory\$name" -PathType Leaf)) { throw "Missing $name" }
@@ -58,7 +78,14 @@ function Assert-Installed($directory, $desktop, $owned = $true) {
     }
     if ($desktop) {
         $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
-        if ($link.TargetPath -ne "$directory\Charless.exe") { throw 'Incorrect shortcut target' }
+        $target = [string]$link.TargetPath
+        $expectedTarget = Join-Path $directory 'Charless.exe'
+        Write-Host "Shortcut '$shortcut': actual '$target', expected '$expectedTarget'"
+        if (!$target -or ![IO.Path]::IsPathFullyQualified($target) -or
+            !(Test-Path -LiteralPath $target -PathType Leaf) -or
+            (Get-LongPath $target) -ine (Get-LongPath $expectedTarget)) {
+            throw "Incorrect shortcut target: '$target'; expected '$expectedTarget'"
+        }
     }
 }
 function Assert-Uninstalled($directory, $expectedPath) {
@@ -84,6 +111,7 @@ try {
         }
     }
 
+    Write-Host "Phase: CLI install, locked upgrade, GUI upgrade"
     # Clean CLI-only install and replacement by the combined distribution.
     if ((Run-Setup $cliSetup) -ne 0) { throw 'CLI-only install failed' }
     Assert-Installed $root $false
@@ -101,6 +129,7 @@ try {
     if ((Run-Setup $guiSetup) -ne 0) { throw 'CLI-to-GUI update failed' }
     Assert-Installed $root $true
 
+    Write-Host "Phase: locked GUI downgrade and uninstall"
     # Hold a real Windows sharing lock instead of depending on GUI launch
     # timing or on WebView2 staying open in a headless CI session.
     $lock = [IO.File]::Open("$root\Charless.exe", 'Open', 'Read', 'Read')
@@ -113,6 +142,7 @@ try {
         $lock.Dispose()
     }
 
+    Write-Host "Phase: locked uninstaller"
     # An installed uninstaller can itself be held open by another process.
     # The copied uninstaller must fail before discarding its retry state.
     $lock = [IO.File]::Open("$root\Uninstall.exe", 'Open', 'Read', 'Read')
@@ -123,6 +153,7 @@ try {
         $lock.Dispose()
     }
 
+    Write-Host "Phase: locked CLI downgrade"
     $oldUninstallHash = (Get-FileHash -LiteralPath "$root\Uninstall.exe").Hash
     $oldGuiHash = (Get-FileHash -LiteralPath "$root\Charless.exe").Hash
     $lock = [IO.File]::Open("$root\63.exe", 'Open', 'Read', 'Read')
@@ -137,18 +168,24 @@ try {
         $lock.Dispose()
     }
 
-    # Downgrade after closing the editor. Save its files to reproduce the
-    # orphaned GUI that an old CLI-only setup could have left behind.
+    Write-Host "Phase: GUI-to-CLI downgrade and reinstall"
+    # Save the editor to reproduce the orphaned GUI an old CLI setup could leave behind.
     Copy-Item -LiteralPath "$root\Charless.exe" -Destination $work
-    Copy-Item -LiteralPath $shortcut -Destination $work
     if ((Run-Setup $cliSetup) -ne 0) { throw 'GUI-to-CLI update failed' }
     Assert-Installed $root $false
     if ((Run-Setup $cliSetup) -ne 0) { throw 'CLI-only reinstall failed' }
     Assert-Installed $root $false
 
-    # Uninstaller from the CLI edition must remove legacy GUI leftovers too.
+    Write-Host "Phase: legacy GUI leftovers, locked uninstall and retry"
+    # Recreate the legacy GUI shortcut against the restored installed editor.
+    # Copying a .lnk alongside a backup EXE can let Shell link tracking
+    # resolve the shortcut to the backup, rather than the intended install.
     Copy-Item -LiteralPath "$work\Charless.exe" -Destination $root
-    Copy-Item -LiteralPath "$work\Charless.lnk" -Destination $shortcut
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+    $link.TargetPath = Join-Path $root 'Charless.exe'
+    $link.WorkingDirectory = $root
+    $link.Save()
+    Assert-Installed $root $true
     $lock = [IO.File]::Open("$root\63.exe", 'Open', 'Read', 'Read')
     try {
         if ((Run-Uninstall $root) -eq 0) { throw 'Locked CLI uninstall reported success' }
@@ -160,6 +197,7 @@ try {
     if ((Run-Uninstall $root) -ne 0) { throw 'Uninstall retry failed' }
     Assert-Uninstalled $root $before
 
+    Write-Host "Phase: PATH failure and uninstall retry"
     # Fail PATH cleanup after file deletion, and ensure the registered
     # uninstaller was restored from the private backup for a later retry.
     if ((Run-Setup $cliSetup) -ne 0) { throw 'CLI reinstall for PATH failure test failed' }
@@ -183,6 +221,7 @@ try {
     if ((Run-Uninstall $root) -ne 0) { throw 'Retry after PATH failure failed' }
     Assert-Uninstalled $root $before
 
+    Write-Host "Phase: custom root, user-owned PATH and relocation rejection"
     # An older installation may live at a non-default /D location. Preserve
     # its PATH ownership and root on a normal update; reject a relocation.
     $custom = Join-Path $work 'custom directory'
