@@ -34,9 +34,10 @@ static BOOL file_info(const wchar_t *path, BY_HANDLE_FILE_INFORMATION *info) {
     return ok;
 }
 
-static void check_output(const wchar_t *source, const wchar_t *dest) {
+static void check_output(FILE *source, const wchar_t *dest) {
     BY_HANDLE_FILE_INFORMATION src, dst;
-    if (!file_info(source, &src)) fail(ERR_OPEN_INPUT);
+    if (!GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(source)), &src))
+        fail(ERR_OPEN_INPUT);
     if (!file_info(dest, &dst)) {
         if (GetLastError() != ERROR_FILE_NOT_FOUND) fail(ERR_OPEN_OUTPUT);
         return;
@@ -69,8 +70,8 @@ static void prepare(const wchar_t *dest) {
     fail(ERR_OPEN_OUTPUT);
 }
 
-static void compile(const wchar_t *source) {
-    char *code = read_source(_wfopen(source, L"rb"));
+static void compile(FILE *source) {
+    char *code = read_source(source);
     stream = _wfopen(assembly, L"wb");
     if (!stream) fail(ERR_OPEN_OUTPUT);
     generate_code(stream, code);
@@ -133,6 +134,9 @@ static FILE *input_stream(HANDLE input) {
 
 static int same_target(const wchar_t *path, const BY_HANDLE_FILE_INFORMATION *original,
                        const char *snapshot) {
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return 0;
     HANDLE input = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                                FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (input == INVALID_HANDLE_VALUE) return 0;
@@ -146,7 +150,7 @@ static int same_target(const wchar_t *path, const BY_HANDLE_FILE_INFORMATION *or
     if (!file) return 0;
     int match = source_matches(file, snapshot);
     if (fclose(file) || !match) return 0;
-    DWORD attrs = GetFileAttributesW(path);
+    attrs = GetFileAttributesW(path);
     return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT) &&
            file_info(path, &now) && safe_target(&now) &&
            now.dwVolumeSerialNumber == original->dwVolumeSerialNumber &&
@@ -159,7 +163,15 @@ static int same_target(const wchar_t *path, const BY_HANDLE_FILE_INFORMATION *or
 
 static int format_in_place(const wchar_t *path) {
     // Reject alternate streams and open the final component without following links.
-    if (wcschr(path + 2, L':')) fail(ERR_UNSAFE_REPLACE);
+    if (source_device_path(path) || wcschr(path + 2, L':')) fail(ERR_UNSAFE_REPLACE);
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) fail(ERR_OPEN_INPUT);
+        fail(ERR_UNSAFE_REPLACE);
+    }
+    if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY))
+        fail(ERR_UNSAFE_REPLACE);
     HANDLE input = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
                                NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (input == INVALID_HANDLE_VALUE) {
@@ -213,20 +225,20 @@ int wmain(int argc, wchar_t **argv) {
     BOOL multiple_inputs = FALSE;
     int check = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_CHECK_COMMAND);
     int disassemble = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_DISASSEMBLE_COMMAND);
-    wchar_t **listing_args = disassemble ? argv + 2 : NULL;
     int format = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_FORMAT_COMMAND);
-    int inspect = check || disassemble;
-    int source_only = inspect || format || (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_RUN_COMMAND));
+    int inspect = check || disassemble || format;
+    int source_only = inspect || (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_RUN_COMMAND));
     int write_back = format && argc > 2 && !wcscmp(argv[2], L"" CHARLESS_WRITE_OPTION);
+    wchar_t **source_args = inspect && !write_back ? argv + 2 : NULL;
     for (int i = 1 + source_only + write_back; i < argc; ++i) {
         if (source_only && (!wcscmp(argv[i], L"-s") || !wcscmp(argv[i], L"-o")))
-            source_command_error(listing_args, ERR_RUN_MODE);
+            source_command_error(source_args, ERR_RUN_MODE);
         if (!wcscmp(argv[i], L"-s")) emit = TRUE;
         else if (!wcscmp(argv[i], L"-o")) {
             if (++i == argc) fail(ERR_MISSING_OUTPUT);
             output = argv[i];
         } else if (inspect && is_assembly_extension(wcsrchr(argv[i], L'.'))) {
-            source_command_error(listing_args, ERR_RUN_MODE);
+            source_command_error(source_args, ERR_RUN_MODE);
         } else if (!input) {
             input = argv[i];
         } else {
@@ -235,21 +247,20 @@ int wmain(int argc, wchar_t **argv) {
             multiple_inputs = TRUE;
         }
     }
-    if (multiple_inputs) source_command_error(listing_args, ERR_MULTIPLE_INPUTS);
-    if (!input) source_command_error(listing_args, ERR_NO_INPUT);
+    if (multiple_inputs) source_command_error(source_args, ERR_MULTIPLE_INPUTS);
+    if (!input) source_command_error(source_args, ERR_NO_INPUT);
     wchar_t src[MAX_PATH], dst[MAX_PATH], name[MAX_PATH];
-    if (!full_path(input, src)) source_command_error(listing_args, ERR_OPEN_INPUT);
+    if (!full_path(input, src)) source_command_error(source_args, ERR_OPEN_INPUT);
     const wchar_t *base = wcsrchr(src, L'\\');
-    if (!base) source_command_error(listing_args, ERR_EXTENSION);
+    if (!base) source_command_error(source_args, ERR_EXTENSION);
     const wchar_t *ext = wcsrchr(++base, L'.');
     BOOL is_asm = is_assembly_extension(ext);
-    if (!is_asm && (!ext || wcscmp(ext, L".63"))) source_command_error(listing_args, ERR_EXTENSION);
+    if (!is_asm && (!ext || wcscmp(ext, L".63"))) source_command_error(source_args, ERR_EXTENSION);
     if (source_only) {
-        if (is_asm) source_command_error(listing_args, ERR_RUN_MODE);
+        if (is_asm) source_command_error(source_args, ERR_RUN_MODE);
         if (write_back) return format_in_place(src);
-        FILE *file = _wfopen(src, L"rb");
+        FILE *file = open_regular_input(src, source_args);
         if (check) return check_source(file);
-        if (disassemble && !file) source_command_error(listing_args, ERR_OPEN_INPUT);
         if (disassemble) return disassemble_source(file);
         return format ? print_formatted(file) : run_source(file);
     }
@@ -260,12 +271,15 @@ int wmain(int argc, wchar_t **argv) {
         output = name;
     }
     if (!full_path(output ? output : L"63.out.exe", dst)) fail(ERR_OPEN_OUTPUT);
-    check_output(src, dst);
+    FILE *file = open_regular_input(src, NULL);
+    check_output(file, dst);
     prepare(dst);
     if (is_asm) {
-        if (!CopyFileW(src, assembly, TRUE)) fail(ERR_READ);
-        SetFileAttributesW(assembly, FILE_ATTRIBUTE_NORMAL);
-    } else compile(src);
+        FILE *out = _wfopen(assembly, L"wb");
+        if (!out) fail(ERR_OPEN_OUTPUT);
+        int error = copy_assembly(file, out);
+        if (error) fail(error);
+    } else compile(file);
     if (!emit) assemble();
     if (!MoveFileExW(emit ? assembly : binary, dst,
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) fail(ERR_RENAME);

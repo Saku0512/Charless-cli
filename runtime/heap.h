@@ -15,11 +15,12 @@ typedef struct Block {
 typedef struct {
     Block *head;
     uint64_t last_id;
-    char input[1024]; // shared with string_build_buffer in the assembly headers
+    char input[1024]; // encoded byte input scratch space
 } Heap;
 
 #ifndef CHARLESS_PORTABLE
-_Static_assert(offsetof(Heap, input) == 16, "heap_state layout must match the emitter");
+_Static_assert(offsetof(Heap, input) == 16 && sizeof(Heap) == 1040,
+               "heap_state layout must match the emitter");
 #endif
 
 // Unlike character output, addresses and counts must never silently wrap.
@@ -57,13 +58,10 @@ static void discard(const Services *io, Block **link, size_t keep) {
     io->release(old);
 }
 
-// Allocate both the block and its result before changing any live allocation.
-// REALLOC moves ownership of the retained cells, then invalidates the old ID.
-static int reserve(const Services *io, Heap *heap, Block **old, uintptr_t *top) {
-    Integer *size = (Integer *)top[0];
-    uint64_t count;
-    if (!unsigned_word(size, &count) || !count || count > UINT32_MAX)
-        return ERR_HEAP_SIZE;
+// Prepare a private block and its result. Do not issue an ID or link the
+// block into the live heap until every allocation for the operation succeeds.
+static int prepare_block(const Services *io, const Heap *heap, uint64_t count,
+                         Block **prepared, Integer **address) {
     if (heap->last_id == UINT32_MAX) return ERR_MEMORY;
     uint64_t id = heap->last_id + 1;
     if (count > (SIZE_MAX - sizeof(Block)) / sizeof(Integer *)) return ERR_MEMORY;
@@ -76,6 +74,27 @@ static int reserve(const Services *io, Heap *heap, Block **old, uintptr_t *top) 
     }
     block->id = (uint32_t)id;
     block->count = (uint32_t)count;
+    *prepared = block;
+    *address = result;
+    return 0;
+}
+
+static void publish_block(Heap *heap, Block *block) {
+    block->next = heap->head;
+    heap->head = block;
+    heap->last_id = block->id;
+}
+
+// REALLOC moves ownership of the retained cells, then invalidates the old ID.
+static int reserve(const Services *io, Heap *heap, Block **old, uintptr_t *top) {
+    Integer *size = (Integer *)top[0];
+    uint64_t count;
+    if (!unsigned_word(size, &count) || !count || count > UINT32_MAX)
+        return ERR_HEAP_SIZE;
+    Block *block;
+    Integer *result;
+    int err = prepare_block(io, heap, count, &block, &result);
+    if (err) return err;
     io->release(size);
     if (old) {
         block->used = (*old)->used < count ? (*old)->used : count;
@@ -85,38 +104,33 @@ static int reserve(const Services *io, Heap *heap, Block **old, uintptr_t *top) 
         ++top;
         io->release((Integer *)*top);
     }
-    block->next = heap->head;
-    heap->head = block;
-    heap->last_id = id;
+    publish_block(heap, block);
     *top = (uintptr_t)result;
     return 0;
 }
 
-// 102 decodes into scratch space. Return an independent heap allocation so
-// two consecutive reads can be compared, sliced and freed like other strings.
+// 102 decodes into scratch space. Build the independent allocation privately
+// so a failed cell allocation cannot consume an ID or expose a partial string.
 static int save_input(const Services *io, Heap *heap, uintptr_t *top) {
     size_t len = 0;
     while (len < sizeof heap->input && heap->input[len]) ++len;
     if (len == sizeof heap->input) return ERR_HEAP_BOUNDS;
-    uintptr_t slot = (uintptr_t)from_word(io, len + 1);
-    if (!slot) return ERR_MEMORY;
-    int err = reserve(io, heap, NULL, &slot);
-    if (err) {
-        io->release((Integer *)slot);
-        return err;
-    }
-    Block *block = heap->head;
+    Block *block;
+    Integer *address;
+    int err = prepare_block(io, heap, len + 1, &block, &address);
+    if (err) return err;
     while (block->used < len) {
         size_t i = block->used;
         block->cells[i] = from_word(io, (unsigned char)heap->input[i]);
         if (!block->cells[i]) {
-            discard(io, &heap->head, 0);
-            io->release((Integer *)slot);
+            discard(io, &block, 0);
+            io->release(address);
             return ERR_MEMORY;
         }
         ++block->used;
     }
-    *top = slot;
+    publish_block(heap, block);
+    *top = (uintptr_t)address;
     return 0;
 }
 
@@ -154,8 +168,8 @@ static int string_op(const Services *io, Heap *heap, int op, uintptr_t *top) {
     if (err) return err;
     if (op == 30) {
         for (size_t i = 0; i < left.len; ++i)
-            io->write_char((int)low_word(left.cells[i]));
-        io->write_char('\n');
+            if (io->write_char((int)low_word(left.cells[i])) == EOF) return ERR_WRITE;
+        if (write_newline(io)) return ERR_WRITE;
         io->release((Integer *)top[0]);
         return 0;
     }

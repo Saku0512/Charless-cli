@@ -8,7 +8,10 @@
 #else
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <fcntl.h>
 #include <io.h>
+#include <fcntl.h>
+#include <wchar.h>
 #endif
 #include "run.h"
 #include "vm.h"
@@ -17,9 +20,9 @@
 #include <stdint.h>
 #include <string.h>
 
-// Return diagnostics to the caller so the listing command can check the
+// Return diagnostics to the caller so read-only commands can check the
 // destination before reporting failures, including input and parse errors.
-static Diagnostic read_source_data(FILE *file, char **source) {
+Diagnostic read_source_data(FILE *file, char **source) {
     if (!file) return (Diagnostic){ERR_OPEN_INPUT, 0, 0};
     long len = fseek(file, 0, SEEK_END) ? -1 : ftell(file);
     if (len < 0 || fseek(file, 0, SEEK_SET)) {
@@ -54,6 +57,23 @@ char *read_source(FILE *file) {
     return code;
 }
 
+// Handwritten assembly must not go through the numeric language parser.
+int copy_assembly(FILE *input, FILE *output) {
+    char block[8192];
+    size_t n;
+    int error = 0;
+    while ((n = fread(block, 1, sizeof block, input))) {
+        if (fwrite(block, 1, n, output) != n) {
+            error = ERR_WRITE;
+            break;
+        }
+    }
+    if (ferror(input) && !error) error = ERR_READ;
+    if (fclose(input) && !error) error = ERR_READ;
+    if (fclose(output) && !error) error = ERR_WRITE;
+    return error;
+}
+
 static Diagnostic parse_source(FILE *file, Program *program) {
     char *code;
     Diagnostic d = read_source_data(file, &code);
@@ -70,12 +90,6 @@ static Program load_program(FILE *file) {
     return program;
 }
 
-int check_source(FILE *file) {
-    Program program = load_program(file);
-    free_program(&program);
-    return 0;
-}
-
 // Capture identities while input is open. The parser closes its stream.
 typedef struct {
     int regular;
@@ -84,9 +98,9 @@ typedef struct {
 #else
     struct stat info;
 #endif
-} ListingFile;
+} SourceFile;
 
-static int inspect_file(FILE *stream, ListingFile *file) {
+static int inspect_file(FILE *stream, SourceFile *file) {
 #ifdef _WIN32
     int fd = _fileno(stream);
     if (fd < 0) return 0;
@@ -94,7 +108,10 @@ static int inspect_file(FILE *stream, ListingFile *file) {
     DWORD type = GetFileType(handle);
     if (type == FILE_TYPE_UNKNOWN) return 0;
     file->regular = type == FILE_TYPE_DISK;
-    return !file->regular || GetFileInformationByHandle(handle, &file->info);
+    if (!file->regular) return 1;
+    if (!GetFileInformationByHandle(handle, &file->info)) return 0;
+    file->regular = !(file->info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    return 1;
 #else
     if (fstat(fileno(stream), &file->info)) return 0;
     file->regular = S_ISREG(file->info.st_mode);
@@ -102,7 +119,7 @@ static int inspect_file(FILE *stream, ListingFile *file) {
 #endif
 }
 
-static int same_file(const ListingFile *a, const ListingFile *b) {
+static int same_file(const SourceFile *a, const SourceFile *b) {
     if (!a->regular || !b->regular) return 0;
 #ifdef _WIN32
     return a->info.dwVolumeSerialNumber == b->info.dwVolumeSerialNumber &&
@@ -113,12 +130,49 @@ static int same_file(const ListingFile *a, const ListingFile *b) {
 #endif
 }
 
+#ifdef _WIN32
+// Direct device paths can make CreateFile talk to a driver or a named pipe.
+// Use ordinary drive, volume or UNC file paths for source files instead.
+int source_device_path(const wchar_t *path) {
+    wchar_t full[MAX_PATH];
+    DWORD len = GetFullPathNameW(path, MAX_PATH, full, NULL);
+    if (!len || len >= MAX_PATH) return 1;
+    const wchar_t *unc = NULL;
+    if (!wcsncmp(full, L"\\\\.\\", 4)) {
+        // A drive-qualified pathname in the DOS namespace is a file path.
+        return !(len >= 7 && full[5] == L':' && full[6] == L'\\');
+    }
+    if (!wcsncmp(full, L"\\\\?\\", 4)) {
+        if (len >= 7 && full[5] == L':' && full[6] == L'\\') return 0;
+        if (!_wcsnicmp(full + 4, L"Volume{", 7)) return 0;
+        if (_wcsnicmp(full + 4, L"UNC\\", 4)) return 1;
+        unc = full + 8;
+    } else if (!wcsncmp(full, L"\\\\", 2)) {
+        unc = full + 2;
+    }
+    if (unc) {
+        const wchar_t *share = wcschr(unc, L'\\');
+        if (share && !_wcsnicmp(share + 1, L"pipe\\", 5)) return 1;
+    }
+    return 0;
+}
+#endif
+
 // Argument and open errors have no input stream to compare. Check every
 // possible input by metadata, including unreadable files and hard links.
-static int separate_from_candidates(const ListingFile *dest, SourceChar *const *args) {
+static int separate_from_candidates(const SourceFile *dest, SourceChar *const *args) {
     for (; *args; ++args) {
-        ListingFile candidate = {.regular = 1};
+        SourceFile candidate = {0};
 #ifdef _WIN32
+        // Do not open a device or named pipe simply to report an error.
+        if (source_device_path(*args)) return 0;
+        DWORD attrs = GetFileAttributesW(*args);
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            DWORD error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
+            return 0;
+        }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) continue;
         HANDLE file = CreateFileW(*args, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
         if (file == INVALID_HANDLE_VALUE) {
@@ -126,7 +180,13 @@ static int separate_from_candidates(const ListingFile *dest, SourceChar *const *
             if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
             return 0;
         }
-        BOOL ok = GetFileInformationByHandle(file, &candidate.info);
+        DWORD type = GetFileType(file);
+        BOOL ok = type != FILE_TYPE_UNKNOWN;
+        candidate.regular = type == FILE_TYPE_DISK;
+        if (candidate.regular) {
+            ok = GetFileInformationByHandle(file, &candidate.info);
+            if (ok) candidate.regular = !(candidate.info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+        }
         CloseHandle(file);
         if (!ok) return 0;
 #else
@@ -134,6 +194,7 @@ static int separate_from_candidates(const ListingFile *dest, SourceChar *const *
             if (errno == ENOENT || errno == ENOTDIR) continue;
             return 0;
         }
+        candidate.regular = S_ISREG(candidate.info.st_mode);
 #endif
         if (same_file(&candidate, dest)) return 0;
     }
@@ -142,7 +203,7 @@ static int separate_from_candidates(const ListingFile *dest, SourceChar *const *
 
 // Lock the entire file, including future appends. Process-owned POSIX locks
 // also exclude siblings that inherited the same open file description.
-static int listing_lock(FILE *stream, int acquire) {
+static int source_output_lock(FILE *stream, int acquire) {
 #ifdef _WIN32
     HANDLE out = (HANDLE)_get_osfhandle(_fileno(stream));
     OVERLAPPED range = {0};
@@ -254,11 +315,11 @@ static int render_listing(const Program *program, uintmax_t *remaining) {
     return 1;
 }
 
-// Hold the diagnostic lock until fail_at exits. This also protects errors
-// raised before the listing writer runs, such as malformed source or options.
-static _Noreturn void listing_error(Diagnostic d, const ListingFile *input,
-                                    const ListingFile *rejected_output, SourceChar *const *args) {
-    ListingFile dest = {0};
+// Hold the diagnostic lock until fail_at exits. This protects every read-only
+// command, including parse, formatter, input and argument failures.
+static _Noreturn void protected_source_error(Diagnostic d, const SourceFile *input,
+                                              const SourceFile *rejected_output, SourceChar *const *args) {
+    SourceFile dest = {0};
     if (!inspect_file(stderr, &dest) || !prepare_source_output(stderr)) exit(EXIT_FAILURE);
     if (dest.regular) {
         if (args) {
@@ -266,10 +327,10 @@ static _Noreturn void listing_error(Diagnostic d, const ListingFile *input,
         } else if (!input || same_file(input, &dest)) {
             exit(EXIT_FAILURE);
         }
-        // Never retry a rejected listing destination via stderr, even if a
+        // Never retry a rejected output destination via stderr, even if a
         // competing writer has released its lock in the meantime.
         if ((rejected_output && same_file(rejected_output, &dest)) ||
-            !listing_lock(stderr, 1)) exit(EXIT_FAILURE);
+            !source_output_lock(stderr, 1)) exit(EXIT_FAILURE);
         uintmax_t budget;
         if (!output_budget(stderr, &budget)) exit(EXIT_FAILURE);
         if (budget != UINTMAX_MAX) {
@@ -280,104 +341,254 @@ static _Noreturn void listing_error(Diagnostic d, const ListingFile *input,
     fail_at(d.code, d.opcode, d.position);
 }
 
-_Noreturn void source_command_error(SourceChar *const *listing_args, int code) {
-    if (listing_args) listing_error((Diagnostic){code, 0, 0}, NULL, NULL, listing_args);
+_Noreturn void source_command_error(SourceChar *const *source_args, int code) {
+    if (source_args) protected_source_error((Diagnostic){code, 0, 0}, NULL, NULL, source_args);
     fail(code);
 }
 
-static int write_listing(const Program *program, int regular) {
-    if (!prepare_source_output(stdout)) return 0;
-    if (regular && !listing_lock(stdout, 1)) return 0;
-    uintmax_t budget = UINTMAX_MAX;
-    int ok = !regular || output_budget(stdout, &budget);
-    if (ok && budget != UINTMAX_MAX) ok = render_listing(program, &budget);
-    if (ok) ok = render_listing(program, NULL);
-    if (fflush(stdout) || ferror(stdout)) ok = 0;
-    if (regular && !listing_lock(stdout, 0)) ok = 0;
-    return ok;
+// Capture the source identity before parsing consumes/closes its FILE. Only
+// reject an alias if the command would actually write to that stream.
+static int capture_input(FILE *file, SourceFile *input) {
+    return !file || inspect_file(file, input);
 }
 
-int disassemble_source(FILE *file) {
-    ListingFile input = {0}, output = {0};
-    int input_ok = !file || inspect_file(file, &input);
-    int output_ok = inspect_file(stdout, &output);
-#ifndef _WIN32
-    // Opening input may have reused a closed standard descriptor.
-    if (file && fileno(file) == STDOUT_FILENO) output_ok = 0;
+static int capture_output(FILE *file, SourceFile *output) {
+    // Opening input can reuse a closed standard descriptor. Never treat it
+    // as an output even if the CRT still has a stdout stream for that number.
+#ifdef _WIN32
+    if (file && _fileno(file) == _fileno(stdout)) return 0;
+#else
+    if (file && fileno(file) == STDOUT_FILENO) return 0;
 #endif
+    return inspect_file(stdout, output);
+}
 
+static int source_output_error(int input_ok, int output_ok,
+                               const SourceFile *input, const SourceFile *output) {
+    if (!input_ok) return ERR_READ;
+    if (!output_ok) return ERR_WRITE;
+    if (same_file(input, output)) return ERR_SAME_FILE;
+    return 0;
+}
+
+int check_source(FILE *file) {
+    SourceFile input = {0};
+    int input_ok = capture_input(file, &input);
     Program program;
     Diagnostic d = parse_source(file, &program);
     if (!d.code) {
         if (!input_ok) d.code = ERR_READ;
-        else if (!output_ok) d.code = ERR_WRITE;
-        else if (same_file(&input, &output)) d.code = ERR_SAME_FILE;
-        else if (!write_listing(&program, output.regular)) d.code = ERR_WRITE;
         free_program(&program);
     }
-    if (d.code) listing_error(d, input_ok ? &input : NULL, d.code == ERR_WRITE ? &output : NULL, NULL);
+    if (d.code) protected_source_error(d, input_ok ? &input : NULL, NULL, NULL);
     return 0;
+}
+
+// Use the same whole-file lock and size preflight for listing and formatted
+// output, so the read-only writers also cooperate with each other.
+static int begin_source_output(int regular, uintmax_t *budget) {
+    *budget = UINTMAX_MAX;
+    if (!prepare_source_output(stdout)) return 0;
+    if (!regular) return 1;
+    if (!source_output_lock(stdout, 1)) return 0;
+    if (output_budget(stdout, budget)) return 1;
+    source_output_lock(stdout, 0);
+    return 0;
+}
+
+static int finish_source_output(int regular, int ok) {
+    if (fflush(stdout) || ferror(stdout)) ok = 0;
+    if (regular && !source_output_lock(stdout, 0)) ok = 0;
+    return ok;
+}
+
+static int write_listing(const Program *program, int regular) {
+    uintmax_t budget;
+    if (!begin_source_output(regular, &budget)) return 0;
+    int ok = budget == UINTMAX_MAX || render_listing(program, &budget);
+    if (ok) ok = render_listing(program, NULL);
+    return finish_source_output(regular, ok);
+}
+
+static int write_formatted(const char *formatted, int regular) {
+    uintmax_t budget;
+    if (!begin_source_output(regular, &budget)) return 0;
+    size_t size = strlen(formatted);
+    int ok = (uintmax_t)size <= budget && fwrite(formatted, 1, size, stdout) == size;
+    return finish_source_output(regular, ok);
+}
+
+int disassemble_source(FILE *file) {
+    SourceFile input = {0}, output = {0};
+    int input_ok = capture_input(file, &input);
+    int output_ok = capture_output(file, &output);
+    Program program;
+    Diagnostic d = parse_source(file, &program);
+    if (!d.code) {
+        d.code = source_output_error(input_ok, output_ok, &input, &output);
+        if (!d.code && !write_listing(&program, output.regular)) d.code = ERR_WRITE;
+        free_program(&program);
+    }
+    if (d.code) protected_source_error(d, input_ok ? &input : NULL, d.code == ERR_WRITE ? &output : NULL, NULL);
+    return 0;
+}
+
+int print_formatted(FILE *file) {
+    SourceFile input = {0}, output = {0};
+    int input_ok = capture_input(file, &input);
+    int output_ok = capture_output(file, &output);
+    char *formatted;
+    Diagnostic d = format_source_data(file, NULL, &formatted);
+    if (!d.code) {
+        d.code = source_output_error(input_ok, output_ok, &input, &output);
+        if (!d.code && !write_formatted(formatted, output.regular)) d.code = ERR_WRITE;
+        free(formatted);
+    }
+    if (d.code) protected_source_error(d, input_ok ? &input : NULL, d.code == ERR_WRITE ? &output : NULL, NULL);
+    return 0;
+}
+
+#ifdef _WIN32
+static int runtime_input_ready, runtime_output_ready;
+
+// At startup the CRT's standard descriptor may be detached (-2), or its
+// underlying Win32 standard handle may be absent. Don't invoke invalid-fd
+// CRT operations, and don't fail programs that never use that stream.
+static int runtime_stdio_mode(FILE *stream, DWORD standard, int input) {
+    HANDLE handle = GetStdHandle(standard);
+    if (GetFileType(handle) == FILE_TYPE_UNKNOWN) return 0;
+    int fd = _fileno(stream);
+    if (fd < 0) return 0;
+    DWORD mode;
+    return (input && GetConsoleMode(handle, &mode)) || _setmode(fd, _O_BINARY) != -1;
+}
+
+static int read_runtime_char(void) {
+    return runtime_input_ready ? getchar() : EOF;
+}
+
+static int write_runtime_char(int c) {
+    return runtime_output_ready ? putchar(c) : EOF;
+}
+#endif
+
+static int flush_runtime_output(void *unused) {
+    (void)unused;
+    return fflush(stdout);
 }
 
 int run_source(FILE *file) {
     Program program = load_program(file);
+#ifdef _WIN32
+    runtime_input_ready = runtime_stdio_mode(stdin, STD_INPUT_HANDLE, 1);
+    runtime_output_ready = runtime_stdio_mode(stdout, STD_OUTPUT_HANDLE, 0);
+    VM *vm = vm_create(&program, read_runtime_char, write_runtime_char);
+#else
+    if (!prepare_source_output(stdout)) fail(ERR_WRITE);
     VM *vm = vm_create(&program, getchar, putchar);
+#endif
     if (!vm) {
         free_program(&program);
         fail(ERR_MEMORY);
     }
+    vm_set_output_flush(vm, flush_runtime_output);
     while (vm_step(vm) == VM_RUNNING) {}
     Diagnostic d = vm_location(vm);
     vm_destroy(vm);
     free_program(&program);
+    // Every output instruction has already flushed before committing.
+    if (d.code == ERR_WRITE) fail(ERR_WRITE);
     if (d.code) fail_at(d.code, d.opcode, d.position);
     return 0;
 }
 
-#ifndef _WIN32
-// read_source needs a seekable file. Do not wait for a FIFO writer just to
-// reject the stream, and inspect the opened file rather than a path lookup.
-static FILE *open_regular_input(const char *path, char *const *listing_args) {
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
-    if (fd < 0) source_command_error(listing_args, ERR_OPEN_INPUT);
+// Check the path first to avoid opening known special devices. Check the
+// opened handle again; on POSIX nonblocking open also covers a FIFO swapped
+// in between the two checks.
+FILE *open_regular_input(const SourceChar *path, SourceChar *const *source_args) {
+#ifdef _WIN32
+    if (source_device_path(path)) source_command_error(source_args, ERR_READ);
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) source_command_error(source_args, ERR_OPEN_INPUT);
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) source_command_error(source_args, ERR_READ);
+    HANDLE handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, 0, NULL);
+    if (handle == INVALID_HANDLE_VALUE) source_command_error(source_args, ERR_OPEN_INPUT);
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileType(handle) != FILE_TYPE_DISK || !GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        CloseHandle(handle);
+        source_command_error(source_args, ERR_READ);
+    }
+    int fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(handle);
+        source_command_error(source_args, ERR_OPEN_INPUT);
+    }
+    // The CRT may allocate a closed standard slot. Reserve the low slots
+    // temporarily while duplicating the handle, then close them again.
+    int low[3], count = 0;
+    while (fd >= 0 && fd <= 2) {
+        low[count++] = fd;
+        fd = _dup(fd);
+    }
+    for (int i = 0; i < count; ++i) _close(low[i]);
+    if (fd < 0) source_command_error(source_args, ERR_OPEN_INPUT);
+    FILE *file = _fdopen(fd, "rb");
+    if (!file) {
+        _close(fd);
+        source_command_error(source_args, ERR_OPEN_INPUT);
+    }
+#else
     struct stat st;
+    if (stat(path, &st)) source_command_error(source_args, ERR_OPEN_INPUT);
+    if (!S_ISREG(st.st_mode)) source_command_error(source_args, ERR_READ);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) source_command_error(source_args, ERR_OPEN_INPUT);
     if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
         close(fd);
-        source_command_error(listing_args, ERR_READ);
+        source_command_error(source_args, ERR_READ);
+    }
+    // Do not reuse a closed standard descriptor for source reads.
+    if (fd <= STDERR_FILENO) {
+        int original = fd;
+        fd = fcntl(original, F_DUPFD, STDERR_FILENO + 1);
+        close(original);
+        if (fd < 0) source_command_error(source_args, ERR_OPEN_INPUT);
     }
     FILE *file = fdopen(fd, "rb");
     if (!file) {
         close(fd);
-        source_command_error(listing_args, ERR_OPEN_INPUT);
+        source_command_error(source_args, ERR_OPEN_INPUT);
     }
+#endif
     return file;
 }
 
+#ifndef _WIN32
 int source_command(int argc, char **argv) {
     if (argc < 2) fail(ERR_NO_INPUT);
     if (!strcmp(argv[1], CHARLESS_INTERACTIVE_COMMAND)) return run_interactive(argc);
     int check = !strcmp(argv[1], CHARLESS_CHECK_COMMAND);
     int disassemble = !strcmp(argv[1], CHARLESS_DISASSEMBLE_COMMAND);
-    char **listing_args = disassemble ? argv + 2 : NULL;
     int format = !strcmp(argv[1], CHARLESS_FORMAT_COMMAND);
     if (!check && !disassemble && !format && strcmp(argv[1], CHARLESS_RUN_COMMAND))
         fail(ERR_RUN_MODE);
     int write = format && argc > 2 && !strcmp(argv[2], CHARLESS_WRITE_OPTION);
     int first = 2 + write;
-    if (argc <= first) source_command_error(listing_args, ERR_NO_INPUT);
+    char **source_args = (check || disassemble || (format && !write)) ? argv + first : NULL;
+    if (argc <= first) source_command_error(source_args, ERR_NO_INPUT);
     for (int i = first; i < argc; ++i)
         if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "-o") || ends_with(argv[i], ".s"))
-            source_command_error(listing_args, ERR_RUN_MODE);
-    if (argc > first + 1) source_command_error(listing_args, ERR_MULTIPLE_INPUTS);
-    if (!ends_with(argv[first], ".63")) source_command_error(listing_args, ERR_EXTENSION);
+            source_command_error(source_args, ERR_RUN_MODE);
+    if (argc > first + 1) source_command_error(source_args, ERR_MULTIPLE_INPUTS);
+    if (!ends_with(argv[first], ".63")) source_command_error(source_args, ERR_EXTENSION);
     if (write) return format_in_place(argv[first]);
-    if (check || disassemble || format) {
-        FILE *input = open_regular_input(argv[first], listing_args);
-        if (check) return check_source(input);
-        if (disassemble) return disassemble_source(input);
-        return print_formatted(input);
-    }
-    return run_source(fopen(argv[first], "rb"));
+    FILE *input = open_regular_input(argv[first], source_args);
+    if (check) return check_source(input);
+    if (disassemble) return disassemble_source(input);
+    if (format) return print_formatted(input);
+    return run_source(input);
 }
 
 #ifdef CHARLESS_VM_ONLY

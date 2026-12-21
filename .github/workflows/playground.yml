@@ -47,6 +47,7 @@ jobs:
           echo "$RUNNER_TEMP/compiler/ziglang" >> "$GITHUB_PATH"
       - run: npm ci
       - run: npm run build
+      - run: node --test tests/runtime-wasm.mjs
       - run: npx playwright install --with-deps --only-shell chromium
       - run: npm test
       - uses: actions/upload-pages-artifact@v4

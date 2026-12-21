@@ -43,9 +43,9 @@ static FILE *open_assembly(const char *dest) {
     return stream;
 }
 
-static void check_output(const char *input, const char *output) {
+static void check_output(FILE *input, const char *output) {
     struct stat src, dst;
-    if (stat(input, &src) != 0) fail(ERR_OPEN_INPUT);
+    if (fstat(fileno(input), &src) != 0) fail(ERR_OPEN_INPUT);
     if (stat(output, &dst) == 0) {
         if (src.st_dev == dst.st_dev && src.st_ino == dst.st_ino) fail(ERR_SAME_FILE);
         if (!S_ISREG(dst.st_mode)) fail(ERR_OPEN_OUTPUT);
@@ -98,14 +98,21 @@ int main(int argc, char *argv[]) {
         output_filename = derived;
     }
     if (!output_filename) output_filename = "63.out";
-    check_output(input_filename, output_filename);
+    FILE *input = open_regular_input(input_filename, NULL);
+    check_output(input, output_filename);
+    if (atexit(cleanup) != 0) fail(ERR_OPEN_OUTPUT);
     if (assembly_input) {
-        link_assembly(input_filename, output_filename);
+        // Stage handwritten assembly from the validated handle rather than
+        // letting the external assembler reopen a path that might be a FIFO.
+        FILE *out = open_assembly(NULL);
+        int error = copy_assembly(input, out);
+        if (error) fail(error);
+        link_assembly(temporary, output_filename);
+        free(derived);
         return 0;
     }
 
-    char *code = read_source(fopen(input_filename, "rb"));
-    if (atexit(cleanup) != 0) fail(ERR_OPEN_OUTPUT);
+    char *code = read_source(input);
     FILE *out_file = open_assembly(output_asm ? output_filename : NULL);
     generate_code(out_file, code);
     free(code);

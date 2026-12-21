@@ -1,6 +1,13 @@
-import { type Text, EditorState, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import {
-  type ViewUpdate,
+  type ChangeSpec,
+  type Text,
+  type Transaction,
+  EditorState,
+  RangeSetBuilder,
+  StateEffect,
+  StateField,
+} from '@codemirror/state';
+import {
   type DecorationSet,
   Decoration,
   EditorView,
@@ -9,11 +16,114 @@ import {
   keymap,
   lineNumbers,
 } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
+import { defaultKeymap, history, historyKeymap, invertedEffects } from '@codemirror/commands';
+
+// CodeMirror represents every LF, CRLF and CR as a single newline. Preserve
+// the exact separators as document state, including when history groups edits
+// or inverts an undo for redo. New separators follow the file's first ending.
+// Encode CRLF as a single character, and omit metadata entirely when all separators
+// match the file preference. This avoids retaining an array per history event (a 1 MiB file can
+// have a million short lines). The preference is fixed for the open document.
+const crlf = 'B';
+type LineEndings = { readonly preferred: string; readonly mixed: string | null };
+const setEndings = StateEffect.define<LineEndings['mixed']>();
+const lineEndings = StateField.define<LineEndings>({
+  create: () => ({ preferred: '\n', mixed: null }),
+  update(value, tr) {
+    // Grouped history events apply their inverse effects in order, ending
+    // with the snapshot from before the first change in the group.
+    let mixed = value.mixed;
+    for (const effect of tr.effects) {
+      if (effect.is(setEndings)) mixed = effect.value;
+    }
+    return mixed === value.mixed ? value : { ...value, mixed };
+  },
+});
+
+function compact(endings: string, preferred: string) {
+  for (let i = 0; i < endings.length; i++) if (endings[i] !== preferred) return endings;
+  return null;
+}
+
+function endingAt(endings: LineEndings, index: number) {
+  return endings.mixed === null ? endings.preferred : endings.mixed[index];
+}
+
+function sourceChanged(tr: Transaction) {
+  return tr.docChanged || tr.effects.some((effect) => effect.is(setEndings));
+}
+
+function preserveEndings(source: string) {
+  const original = source.replace(/\r\n|[^\r\n]+/g, (part) => (part === '\r\n' ? crlf : ''));
+  const preferred = original[0] ?? '\n';
+  const mixed = compact(original, preferred);
+  return [
+    lineEndings.init(() => ({ preferred, mixed })),
+    invertedEffects.of((tr) =>
+      tr.effects.some((effect) => effect.is(setEndings))
+        ? [setEndings.of(tr.startState.field(lineEndings).mixed)]
+        : [],
+    ),
+    EditorState.transactionFilter.of((tr) => {
+      if (!tr.docChanged) return tr;
+      const previous = tr.startState.field(lineEndings).mixed;
+      // A document using only the preferred ending remains uniform when
+      // inserting and removing lines. Its history needs no separator effects.
+      if (previous === null) return tr;
+      let endings = '';
+      let cursor = 0;
+      tr.changes.iterChanges((from, to, _a, _b, insert) => {
+        const start = tr.startState.doc.lineAt(from).number - 1;
+        const end = tr.startState.doc.lineAt(to).number - 1;
+        if (start === end && insert.lines === 1) return;
+        endings += previous.slice(cursor, start) + preferred.repeat(insert.lines - 1);
+        cursor = end;
+      });
+      endings += previous.slice(cursor);
+
+      // Deleting all the text between a bare CR and an LF can create a
+      // single CRLF in the raw source. Collapse the corresponding two
+      // document newlines to one without changing either original byte.
+      // This keeps parser/debugger byte offsets aligned with the editor.
+      let canonical = '';
+      const changes: ChangeSpec[] = [];
+      cursor = 0;
+      for (let i = endings.indexOf('\r\n'); i >= 0; i = endings.indexOf('\r\n', i + 2)) {
+        const line = tr.newDoc.line(i + 2);
+        if (line.length === 0) {
+          canonical += endings.slice(cursor, i) + crlf;
+          changes.push({ from: line.to, to: line.to + 1 });
+          cursor = i + 2;
+        }
+      }
+      canonical += endings.slice(cursor);
+      if (!changes.length && canonical === previous) return tr;
+      return [tr, { changes, effects: setEndings.of(compact(canonical, preferred)), sequential: true }];
+    }),
+  ];
+}
+
+function rawSource(state: EditorState) {
+  const endings = state.field(lineEndings);
+  if (endings.mixed === null) {
+    const separator = endings.preferred === crlf ? '\r\n' : endings.preferred;
+    return state.doc.sliceString(0, state.doc.length, separator);
+  }
+  let source = '';
+  let index = 0;
+  const iter = state.doc.iter();
+  while (!iter.next().done) {
+    if (iter.lineBreak) {
+      const ending = endingAt(endings, index++);
+      source += ending === crlf ? '\r\n' : ending;
+    } else source += iter.value;
+  }
+  return source;
+}
 
 // Scan operands in context: "200" in a length-prefixed character is data.
 // The shared C parser is authoritative for diagnostics and execution.
-function highlight(doc: Text) {
+function highlight(doc: Text, endings: LineEndings) {
   const source = doc.toString();
   const ranges = new RangeSetBuilder<Decoration>();
   let i = 0;
@@ -30,7 +140,13 @@ function highlight(doc: Text) {
   while (i < source.length) {
     if (source.startsWith('900200', i) || source.startsWith('901200', i)) {
       const multi = source[i + 2] === '1';
-      const end = source.indexOf(multi ? '901200' : '\n', i + 6);
+      let end = source.indexOf(multi ? '901200' : '\n', i + 6);
+      if (!multi && end >= 0) {
+        // The C tokenizer terminates a line comment on LF, not bare CR.
+        // The latter is also a visual newline, so consult the raw ending.
+        let line = doc.lineAt(end).number - 1;
+        while (end >= 0 && endingAt(endings, line++) === '\r') end = source.indexOf('\n', end + 1);
+      }
       mark(end < 0 ? source.length : end + (multi ? 6 : 0), 'comment');
       continue;
     }
@@ -61,8 +177,9 @@ function highlight(doc: Text) {
 }
 
 const syntax = StateField.define<DecorationSet>({
-  create: (state) => highlight(state.doc),
-  update: (value, tr) => (tr.docChanged ? highlight(tr.newDoc) : value),
+  create: (state) => highlight(state.doc, state.field(lineEndings)),
+  update: (value, tr) =>
+    sourceChanged(tr) ? highlight(tr.newDoc, tr.state.field(lineEndings)) : value,
   provide: (field) => EditorView.decorations.from(field),
 });
 const showError = StateEffect.define<number | undefined>();
@@ -81,7 +198,7 @@ const errors = StateField.define<DecorationSet>({
       }
       return Decoration.set(marks, true);
     }
-    return tr.docChanged ? Decoration.none : value;
+    return sourceChanged(tr) ? Decoration.none : value;
   },
   provide: (field) => EditorView.decorations.from(field),
 });
@@ -91,7 +208,7 @@ function debugDecorations() {
   const field = StateField.define<DecorationSet>({
     create: () => Decoration.none,
     update(value, tr) {
-      if (tr.docChanged) return Decoration.none;
+      if (sourceChanged(tr)) return Decoration.none;
       return tr.effects.find((item) => item.is(effect))?.value ?? value;
     },
     provide: (field) => EditorView.decorations.from(field),
@@ -143,24 +260,6 @@ export function instructionAt(instructions: Instruction[], offset: number) {
   return ins && ins.from < ins.to && offset < ins.from + 3 ? lo - 1 : -1;
 }
 
-// Preserve original line endings, including mixed CRLF/LF files. Only
-// newly inserted lines use the first line ending of the original file.
-function applyEdits(raw: string, update: ViewUpdate, eol: string) {
-  const starts = [0];
-  for (const match of raw.matchAll(/\r\n?|\n/g)) starts.push(match.index + match[0].length);
-  const rawIndex = (pos: number) => {
-    const line = update.startState.doc.lineAt(pos);
-    return starts[line.number - 1] + pos - line.from;
-  };
-  let next = '',
-    cursor = 0;
-  update.changes.iterChanges((from, to, _a, _b, insert) => {
-    next += raw.slice(cursor, rawIndex(from)) + insert.sliceString(0, insert.length, eol);
-    cursor = rawIndex(to);
-  });
-  return next + raw.slice(cursor);
-}
-
 export function createEditor(
   parent: HTMLElement,
   source: string,
@@ -168,7 +267,6 @@ export function createEditor(
   cursor: (line: number, column: number, offset: number) => void,
   toggleBreakpoint: (index: number) => void,
 ) {
-  const eol = source.match(/\r\n?|\n/)?.[0] ?? '\n';
   const view = new EditorView({
     parent,
     state: EditorState.create({
@@ -177,6 +275,7 @@ export function createEditor(
         lineNumbers(),
         highlightActiveLine(),
         highlightActiveLineGutter(),
+        preserveEndings(source),
         history(),
         syntax,
         errors,
@@ -201,10 +300,7 @@ export function createEditor(
           },
         }),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
-            source = applyEdits(source, update, eol);
-            changed(source);
-          }
+          if (update.transactions.some(sourceChanged)) changed(rawSource(update.state));
           if (update.selectionSet || update.docChanged) {
             const pos = update.state.selection.main.head;
             const line = update.state.doc.lineAt(pos);

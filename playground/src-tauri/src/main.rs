@@ -1,8 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
@@ -10,60 +7,14 @@ use std::sync::{
 use tauri::{AppHandle, Manager, State, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
-const MAX_SOURCE: u64 = 1024 * 1024;
-type Error = String;
+mod document_files;
+use document_files::{DocumentFiles, Error};
 
 #[derive(Default)]
 struct Document {
-    path: Mutex<Option<PathBuf>>,
+    files: Mutex<DocumentFiles>,
     dirty: AtomicBool,
     confirming: AtomicBool,
-}
-
-fn check(path: &Path) -> Result<String, Error> {
-    if path.extension().and_then(|ext| ext.to_str()) != Some("63") {
-        return Err(".63 ファイルを選択してください。".into());
-    }
-    Ok(path.file_name().unwrap().to_string_lossy().into_owned())
-}
-
-fn read_source(path: &Path) -> Result<String, Error> {
-    check(path)?;
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("通常のファイルを選択してください。".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_SOURCE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_SOURCE {
-        return Err("1 MiB 以下のファイルを選択してください。".into());
-    }
-    String::from_utf8(bytes).map_err(|_| "UTF-8 のファイルを選択してください。".into())
-}
-
-fn write_source(path: &Path, source: &str) -> Result<(), Error> {
-    check(path)?;
-    if source.len() as u64 > MAX_SOURCE {
-        return Err("保存できるソースは 1 MiB までです。".into());
-    }
-    // Keep the existing file intact if writing fails. Stage beside the destination.
-    let parent = path.parent().ok_or("保存先が無効です。")?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if !meta.is_file() || meta.permissions().readonly() {
-            return Err("書き込み可能な通常のファイルを選択してください。".into());
-        }
-        temp.as_file()
-            .set_permissions(meta.permissions())
-            .map_err(|e| e.to_string())?;
-    }
-    temp.write_all(source.as_bytes())
-        .map_err(|e| e.to_string())?;
-    temp.as_file().sync_all().map_err(|e| e.to_string())?;
-    temp.persist(path).map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 #[tauri::command]
@@ -71,19 +22,27 @@ async fn open_document(
     app: AppHandle,
     doc: State<'_, Document>,
 ) -> Result<Option<(String, String)>, Error> {
+    // The native picker and its result are one serialized operation. A
+    // concurrent command cannot change the current backend document.
+    let mut files = doc.files.try_lock().map_err(|_| "ファイル操作中です。")?;
     let Some(file) = app
         .dialog()
         .file()
         .add_filter("Charless", &["63"])
         .blocking_pick_file()
     else {
-        return Ok(None);
+        return files.open(None);
     };
-    let path = file.into_path().map_err(|e| e.to_string())?;
-    let name = check(&path)?;
-    let source = read_source(&path)?;
-    *doc.path.lock().unwrap() = Some(path);
-    Ok(Some((name, source)))
+    files.open(Some(file.into_path().map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+fn close_document(doc: State<'_, Document>) -> Result<(), Error> {
+    doc.files
+        .try_lock()
+        .map_err(|_| "ファイル操作中です。")?
+        .clear();
+    Ok(())
 }
 
 // A suggested sample name may never specify a directory.
@@ -105,26 +64,20 @@ async fn save_document(
     save_as: bool,
     sample_name: Option<String>,
 ) -> Result<Option<String>, Error> {
-    let current = doc.path.lock().unwrap().clone();
-    let path = match current {
-        Some(path) if !save_as => path,
-        _ => {
-            let Some(file) = app
-                .dialog()
-                .file()
-                .add_filter("Charless", &["63"])
-                .set_file_name(suggested_name(sample_name.as_deref()))
-                .blocking_save_file()
-            else {
-                return Ok(None);
-            };
-            file.into_path().map_err(|e| e.to_string())?
-        }
+    let mut files = doc.files.try_lock().map_err(|_| "ファイル操作中です。")?;
+    if files.has_current() && !save_as {
+        return files.save(&source);
+    }
+    let Some(file) = app
+        .dialog()
+        .file()
+        .add_filter("Charless", &["63"])
+        .set_file_name(suggested_name(sample_name.as_deref()))
+        .blocking_save_file()
+    else {
+        return files.save_as(None, &source);
     };
-    let name = check(&path)?;
-    write_source(&path, &source)?;
-    *doc.path.lock().unwrap() = Some(path);
-    Ok(Some(name))
+    files.save_as(Some(file.into_path().map_err(|e| e.to_string())?), &source)
 }
 
 #[tauri::command]
@@ -178,6 +131,7 @@ fn main() {
         .manage(Document::default())
         .invoke_handler(tauri::generate_handler![
             open_document,
+            close_document,
             save_document,
             dirty,
             discard_changes,
@@ -213,23 +167,5 @@ mod tests {
         for name in [None, Some("../003.63"), Some("abc.63"), Some("003.txt")] {
             assert_eq!(suggested_name(name), "untitled.63");
         }
-    }
-
-    #[test]
-    fn preserves_bytes_and_failed_save() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("例 1.63");
-        let source = "\u{feff}900200 日本語\r\n000200\n";
-        write_source(&path, source).unwrap();
-        assert_eq!(read_source(&path).unwrap(), source);
-        assert!(write_source(&path, &"0".repeat(MAX_SOURCE as usize + 1)).is_err());
-        assert_eq!(read_source(&path).unwrap(), source);
-        write_source(&path, "000").unwrap();
-        assert_eq!(read_source(&path).unwrap(), "000");
-        assert!(write_source(&path.with_extension("txt"), "000").is_err());
-        fs::write(&path, [0xff]).unwrap();
-        assert!(read_source(&path).is_err());
-        fs::write(&path, vec![b'0'; MAX_SOURCE as usize + 1]).unwrap();
-        assert!(read_source(&path).is_err());
     }
 }

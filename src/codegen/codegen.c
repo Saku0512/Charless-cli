@@ -23,59 +23,45 @@ static void emit_literal(FILE *out, const Instruction *ins) {
     fprintf(out, ".Lpush%zu:\n    lea rcx, [rip + .Ldigits%zu]\n", pos, pos);
 }
 
-static void emit_instruction(FILE *out, const Program *program, const Instruction *ins) {
-    if (ins->inputs) {
-        fprintf(out, "    mov ecx, %d\n    mov r8, %zu\n", ins->opcode, ins->position);
-        fprintf(out, "    mov edx, %d\n", ERR_STACK_UNDERFLOW);
-        fprintf(out, "    lea rax, [rbp - %u]\n    cmp rsp, rax\n    ja .Lerror\n",
-                ins->inputs * 8);
+static void emit_bytes(FILE *out, const Instruction *ins) {
+    size_t pos = ins->position;
+    fprintf(out, "    jmp .Lprint%zu\n.Lbytes%zu:\n", pos, pos);
+#ifdef CHARLESS_PE64
+    const char *directive = "db";
+#else
+    const char *directive = ".byte";
+#endif
+    for (size_t i = 0; i < ins->length; ++i) {
+        if (!(i % 16)) fprintf(out, "    %s ", directive);
+        fprintf(out, "%u%c", (unsigned)(unsigned char)ins->data[i],
+                i % 16 == 15 || i + 1 == ins->length ? '\n' : ',');
     }
+    fprintf(out, ".Lprint%zu:\n    lea rcx, [rip + .Lbytes%zu]\n", pos, pos);
+}
+
+static void emit_instruction(FILE *out, const Program *program, const Instruction *ins) {
     switch (ins->opcode) {
         case 0:
             fputs("    jmp .Lhalt\n", out);
             return;
         case 10:
-            for (size_t i = 0; i < ins->length; ++i) {
-                fprintf(out, "    mov rsi, %u\n", (unsigned)(unsigned char)ins->data[i]);
-                fputs("    lea rdi, [rip + char_format]\n    call .Lprintf\n", out);
-            }
-            return;
-        case 40:
-            emit_integer(out, ins);
-            fputs("    pop rsi\n    lea rdi, [rip + char_format]\n    call .Lprintf\n", out);
-            return;
-        case 100:
-            emit_input(out, ins);
-            fputs("    call .Lread_byte\n    cmp byte ptr [rsi], 0\n"
-                  "    jne .Lerror\n    mov rcx, rax\n", out);
+            emit_bytes(out, ins);
             break;
-        case 102:
-            emit_input(out, ins);
-            fprintf(out, "    lea rdi, [rip + string_build_buffer]\n"
-                         ".Lstr%zu:\n    call .Lread_byte\n"
-                         "    mov [rdi], al\n    inc rdi\n"
-                         "    cmp byte ptr [rsi], 0\n    jne .Lstr%zu\n"
-                         "    mov byte ptr [rdi], 0\n", ins->position, ins->position);
-            break;
-        case 210:
-            fputs("    lea rdi, [rip + newline]\n    call .Lprintf\n", out);
-            return;
         case 500:
             emit_literal(out, ins);
             break;
         case 510: case 511:
             fprintf(out, "    lea rcx, [rip + memory + %zu]\n", ins->argument * 8);
             break;
-        case 700: case 701: case 702: {
-            const char *branch = "jmp";
-            if (ins->opcode != 700) {
-                emit_integer(out, ins);
-                fputs("    pop rax\n    cmp rax, 0\n", out);
-                branch = ins->opcode == 701 ? "je" : "jne";
-            }
-            fprintf(out, "    %s .Lop%zu\n", branch, program->items[ins->argument].position - 1);
+        case 700: case 701: case 702:
+            if (ins->opcode != 700) emit_integer(out, ins);
+            fprintf(out, "    %s .Lop%zu\n", ins->opcode == 700 ? "jmp" : "js",
+                    program->items[ins->argument].position - 1);
             return;
-        }
+        default:
+            // Unused arg is initialized for the runtime (including READ_CHAR).
+            fputs("    xor ecx, ecx\n", out);
+            break;
     }
     emit_integer(out, ins);
 }

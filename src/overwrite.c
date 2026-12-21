@@ -32,6 +32,9 @@ static int safe_target(const struct stat *st) {
 // Detect replacements and edits made while formatting, including same-size edits.
 static int same_target(int dir, const char *name, const struct stat *original,
                        const char *snapshot) {
+    struct stat candidate;
+    if (fstatat(dir, name, &candidate, AT_SYMLINK_NOFOLLOW) || !S_ISREG(candidate.st_mode) ||
+        candidate.st_dev != original->st_dev || candidate.st_ino != original->st_ino) return 0;
     int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
     if (fd < 0) return 0;
     FILE *file = fdopen(fd, "rb");
@@ -226,9 +229,14 @@ static int publish(int dir, const char *name, int source,
 int format_in_place(const char *path) {
     const char *name;
     int dir = parent_directory(path, &name);
+    struct stat original;
+    // Reject known special files before opening. Keep the descriptor check
+    // and nonblocking open to cover a path changed after this lookup.
+    if (fstatat(dir, name, &original, AT_SYMLINK_NOFOLLOW))
+        fail(errno == ENOENT ? ERR_OPEN_INPUT : ERR_UNSAFE_REPLACE);
+    if (!safe_target(&original)) fail(ERR_UNSAFE_REPLACE);
     int fd = openat(dir, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
     if (fd < 0) fail(errno == ENOENT ? ERR_OPEN_INPUT : ERR_UNSAFE_REPLACE);
-    struct stat original;
     if (fstat(fd, &original) || !safe_target(&original) || flock(fd, LOCK_EX | LOCK_NB))
         fail(ERR_UNSAFE_REPLACE);
 

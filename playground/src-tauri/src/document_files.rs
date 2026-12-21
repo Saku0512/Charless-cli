@@ -1,0 +1,437 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+
+const MAX_SOURCE: u64 = 1024 * 1024;
+const CONFLICT: &str = "保存先のファイルが外部で変更、置換、または削除されました。上書きを中止しました。名前を付けて保存してください。";
+pub type Error = String;
+
+fn check(path: &Path) -> Result<String, Error> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("63") {
+        return Err(".63 ファイルを選択してください。".into());
+    }
+    Ok(path.file_name().unwrap().to_string_lossy().into_owned())
+}
+
+fn open_regular(path: &Path) -> Result<File, Error> {
+    // In particular, do not open a FIFO and wait for a producer.
+    if !fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+        return Err("通常のファイルを選択してください。".into());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The path could be replaced by a FIFO after the metadata check.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("通常のファイルを選択してください。".into());
+    }
+    Ok(file)
+}
+
+// On Unix, holding the original file open keeps its inode from being reused
+// after external replacement. On Windows, an open destination can prevent
+// atomic replacement, so keep its persistent identity and creation time
+// instead of holding a handle between file operations.
+#[cfg(unix)]
+type Identity = same_file::Handle;
+
+#[cfg(unix)]
+fn identity(file: File) -> Result<Identity, Error> {
+    Identity::from_file(file).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+struct Identity {
+    id: FileId,
+    created: u64,
+}
+
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+enum FileId {
+    Extended(u64, [u8; 16]),
+    Legacy(u32, u64),
+}
+
+#[cfg(windows)]
+fn identity(file: File) -> Result<Identity, Error> {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
+    };
+
+    let created = file.metadata().map_err(|e| e.to_string())?.creation_time();
+    let handle = file.as_raw_handle();
+    let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    // Use the 128-bit identifier (including ReFS) when the filesystem supports it.
+    let id = if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0
+    {
+        let info = unsafe { info.assume_init() };
+        FileId::Extended(info.VolumeSerialNumber, info.FileId.Identifier)
+    } else {
+        let mut legacy = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        if unsafe { GetFileInformationByHandle(handle, legacy.as_mut_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let legacy = unsafe { legacy.assume_init() };
+        FileId::Legacy(
+            legacy.dwVolumeSerialNumber,
+            (u64::from(legacy.nFileIndexHigh) << 32) | u64::from(legacy.nFileIndexLow),
+        )
+    };
+    Ok(Identity { id, created })
+}
+
+struct Snapshot {
+    identity: Option<Identity>,
+    source: String,
+}
+
+fn read_source(path: &Path) -> Result<Snapshot, Error> {
+    check(path)?;
+    let mut file = open_regular(path)?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_SOURCE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_SOURCE {
+        return Err("1 MiB 以下のファイルを選択してください。".into());
+    }
+    let source =
+        String::from_utf8(bytes).map_err(|_| "UTF-8 のファイルを選択してください。".to_owned())?;
+    Ok(Snapshot {
+        identity: Some(identity(file)?),
+        source,
+    })
+}
+
+fn check_current(path: &Path, expected: &Snapshot) -> Result<(), Error> {
+    let meta = fs::symlink_metadata(path).map_err(|_| CONFLICT.to_owned())?;
+    if !meta.is_file() || meta.permissions().readonly() {
+        return Err(CONFLICT.into());
+    }
+    let current = read_source(path).map_err(|_| CONFLICT.to_owned())?;
+    if expected.identity.is_none()
+        || current.identity != expected.identity
+        || current.source != expected.source
+    {
+        return Err(CONFLICT.into());
+    }
+    Ok(())
+}
+
+fn write_source(path: &Path, source: &str, expected: Option<&Snapshot>) -> Result<Snapshot, Error> {
+    check(path)?;
+    if source.len() as u64 > MAX_SOURCE {
+        return Err("保存できるソースは 1 MiB までです。".into());
+    }
+    // Keep the existing file intact if writing fails. Stage beside the destination.
+    let parent = path.parent().ok_or("保存先が無効です。")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let exists = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.permissions().readonly() {
+                return Err("書き込み可能な通常のファイルを選択してください。".into());
+            }
+            temp.as_file()
+                .set_permissions(meta.permissions())
+                .map_err(|e| e.to_string())?;
+            true
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(err) => return Err(err.to_string()),
+    };
+    temp.write_all(source.as_bytes())
+        .map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    // Capture identity from the staged file, not a potentially replaced path
+    // after persist. No fallible read is needed after a successful write.
+    let next = Snapshot {
+        identity: Some(identity(
+            temp.as_file().try_clone().map_err(|e| e.to_string())?,
+        )?),
+        source: source.to_owned(),
+    };
+    if let Some(expected) = expected {
+        // Compare both identity and exact UTF-8 bytes after staging, immediately
+        // before replacement. A vanished/unreadable/invalid source is a conflict.
+        if !exists {
+            return Err(CONFLICT.into());
+        }
+        check_current(path, expected)?;
+    }
+    let persisted = if exists {
+        temp.persist(path).map_err(|e| e.to_string())?
+    } else {
+        // Do not overwrite a newly created file at a fresh Save As destination.
+        temp.persist_noclobber(path).map_err(|e| e.to_string())?
+    };
+    #[cfg(unix)]
+    drop(persisted);
+    // Windows may preserve the old creation time during replacement, and
+    // some filesystems update file IDs on rename. Refresh from the actual
+    // persisted handle, never from a newly opened path. If the identity
+    // cannot be refreshed, reject the next normal save until the document
+    // is reopened or saved through a native Save As picker.
+    #[cfg(windows)]
+    let next = Snapshot {
+        identity: identity(persisted).ok(),
+        source: next.source,
+    };
+    Ok(next)
+}
+
+struct LocalDocument {
+    path: PathBuf,
+    snapshot: Snapshot,
+}
+
+impl LocalDocument {
+    fn open(path: PathBuf) -> Result<(Self, String), Error> {
+        let snapshot = read_source(&path)?;
+        let source = snapshot.source.clone();
+        Ok((Self { path, snapshot }, source))
+    }
+
+    fn save(&mut self, source: &str) -> Result<String, Error> {
+        let name = check(&self.path)?;
+        self.snapshot = write_source(&self.path, source, Some(&self.snapshot))?;
+        Ok(name)
+    }
+
+    fn save_as(path: PathBuf, source: &str) -> Result<Self, Error> {
+        let snapshot = write_source(&path, source, None)?;
+        Ok(Self { path, snapshot })
+    }
+}
+
+// State is updated only after a successful file operation. None means the
+// native picker was canceled, not that the previous document was discarded.
+#[derive(Default)]
+pub struct DocumentFiles {
+    current: Option<LocalDocument>,
+}
+
+impl DocumentFiles {
+    pub fn has_current(&self) -> bool {
+        self.current.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.current = None;
+    }
+
+    pub fn open(&mut self, path: Option<PathBuf>) -> Result<Option<(String, String)>, Error> {
+        let Some(path) = path else { return Ok(None) };
+        let name = check(&path)?;
+        let (doc, source) = LocalDocument::open(path)?;
+        self.current = Some(doc);
+        Ok(Some((name, source)))
+    }
+
+    pub fn save(&mut self, source: &str) -> Result<Option<String>, Error> {
+        let doc = self.current.as_mut().ok_or("保存先が無効です。")?;
+        Ok(Some(doc.save(source)?))
+    }
+
+    pub fn save_as(
+        &mut self,
+        path: Option<PathBuf>,
+        source: &str,
+    ) -> Result<Option<String>, Error> {
+        let Some(path) = path else { return Ok(None) };
+        let name = check(&path)?;
+        self.current = Some(LocalDocument::save_as(path, source)?);
+        Ok(Some(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preserves_bytes_and_failed_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("例 1.63");
+        let source = "\u{feff}900200 日本語\r\n000200\n";
+        write_source(&path, source, None).unwrap();
+        assert_eq!(read_source(&path).unwrap().source, source);
+        assert!(write_source(&path, &"0".repeat(MAX_SOURCE as usize + 1), None).is_err());
+        assert_eq!(read_source(&path).unwrap().source, source);
+        write_source(&path, "000", None).unwrap();
+        assert_eq!(read_source(&path).unwrap().source, "000");
+        assert!(write_source(&path.with_extension("txt"), "000", None).is_err());
+        fs::write(&path, [0xff]).unwrap();
+        assert!(read_source(&path).is_err());
+        fs::write(&path, vec![b'0'; MAX_SOURCE as usize + 1]).unwrap();
+        assert!(read_source(&path).is_err());
+    }
+    #[test]
+    fn rejects_external_content_change_of_the_same_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        let (mut doc, source) = LocalDocument::open(path.clone()).unwrap();
+        assert_eq!(source, "000200");
+        fs::write(&path, "210200").unwrap();
+        assert!(doc.save("101200").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "210200");
+        // No failed save may reset the expected snapshot.
+        assert!(doc.save("102200").is_err());
+    }
+
+    #[test]
+    fn rejects_external_replacement_even_with_identical_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
+        let other = dir.path().join("other.63");
+        fs::write(&other, "000200").unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(&other, &path).unwrap();
+        assert!(doc.save("101200").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "000200");
+    }
+
+    #[test]
+    fn rejects_deleted_document_without_recreating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(doc.save("101200").is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn normal_and_save_as_refresh_the_snapshot_after_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
+        doc.save("101200").unwrap();
+        doc.save("102200").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "102200");
+
+        let other = dir.path().join("copy.63");
+        let mut doc = LocalDocument::save_as(other.clone(), "210200").unwrap();
+        doc.save("211200").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "102200");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "211200");
+        fs::write(&other, "100200").unwrap();
+        assert!(doc.save("101200").is_err());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "100200");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_fifo_and_symlink_and_directory_without_waiting() {
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.63");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let link = dir.path().join("link.63");
+        symlink(&fifo, &link).unwrap();
+        let folder = dir.path().join("folder.63");
+        fs::create_dir(&folder).unwrap();
+        let regular = dir.path().join("regular.63");
+        fs::write(&regular, "000200").unwrap();
+        for path in [fifo, link, folder] {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(read_source(&path).is_err());
+            });
+            assert!(rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("opening a special file blocked"));
+        }
+        assert_eq!(read_source(&regular).unwrap().source, "000200");
+    }
+    #[test]
+    fn picker_cancellation_and_failed_save_as_keep_previous_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        let mut files = DocumentFiles::default();
+        files.open(Some(path.clone())).unwrap();
+        assert!(files.has_current());
+        assert_eq!(files.save_as(None, "101200").unwrap(), None);
+        assert_eq!(files.open(None).unwrap(), None);
+        assert!(files
+            .save_as(Some(path.with_extension("txt")), "101200")
+            .is_err());
+        files.save("101200").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "101200");
+
+        files.clear();
+        assert!(!files.has_current());
+        assert!(files.save("102200").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "101200");
+    }
+
+    #[test]
+    fn source_limit_counts_utf8_bytes_and_preserves_previous_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        let prefix = " ".repeat(MAX_SOURCE as usize - 3);
+        let source = prefix.clone() + "あ";
+        let mut doc = LocalDocument::save_as(path.clone(), &source).unwrap();
+        assert_eq!(read_source(&path).unwrap().source, source);
+        assert!(doc.save(&(source.clone() + " ")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        let below = prefix + "é";
+        doc.save(&below).unwrap();
+        assert_eq!(read_source(&path).unwrap().source, below);
+    }
+    #[test]
+    fn invalid_or_oversized_external_content_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
+        for bytes in [vec![0xff], vec![b'0'; MAX_SOURCE as usize + 1]] {
+            fs::write(&path, &bytes).unwrap();
+            assert!(doc.save("101200").is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_replacement_even_if_the_target_is_the_original_file() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
+        let other = dir.path().join("other.63");
+        fs::rename(&path, &other).unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(doc.save("101200").is_err());
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "000200");
+    }
+}

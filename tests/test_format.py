@@ -333,6 +333,38 @@ class Formatter(unittest.TestCase):
                 self.assertLessEqual(dest.stat().st_size, 4)
                 self.assertEqual(self.source.read_bytes(), raw)
 
+    def test_regular_stdout_respects_output_lock(self):
+        raw = b"210200000"
+        self.source.write_bytes(raw)
+        dest = self.cwd / "out.63"
+        dest.write_bytes(b"keep")
+        with dest.open("r+b") as holder, dest.open("ab") as out:
+            if os.name == "nt":
+                import msvcrt
+                # A byte outside the append range must still block a writer:
+                # the entire regular file is locked, just as for a listing.
+                msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+                unlock = lambda: msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.lockf(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                unlock = lambda: fcntl.lockf(holder, fcntl.LOCK_UN)
+            try:
+                for stderr in (subprocess.PIPE, subprocess.STDOUT):
+                    result = subprocess.run([str(CLI), "66", self.source.name], cwd=self.cwd,
+                                            stdout=out, stderr=stderr, timeout=5)
+                    self.assertEqual(result.returncode, 1)
+                    if stderr == subprocess.PIPE:
+                        self.assertEqual(result.stderr, b"20050000" + EOL)
+            finally:
+                unlock()
+            self.assertEqual(dest.read_bytes(), b"keep")
+            result = subprocess.run([str(CLI), "66", self.source.name], cwd=self.cwd,
+                                    stdout=out, stderr=subprocess.PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stderr), (0, b""))
+        self.assertEqual(dest.read_bytes(), b"keep210200\n000\n")
+        self.assertEqual(self.source.read_bytes(), raw)
+
     @unittest.skipUnless(os.name == "posix", "POSIX closed pipe")
     def test_closed_pipe(self):
         self.source.write_bytes(b"210200000")
