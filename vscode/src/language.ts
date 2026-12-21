@@ -284,6 +284,48 @@ class Lookahead {
     return this.index().terminals[start]!;
   }
 
+  // The numeric scanner stops at the first 200. On malformed input, that
+  // marker can actually belong to a successor. Prefer the interpretation
+  // preserving the longest independently parsable suffix. If the original
+  // continuation is established, only offer a separate exact-boundary
+  // interpretation, never one consuming it.
+  numberBoundary(start: number, end: number, complete: boolean,
+      allowAlternative: boolean): { boundary: number; alternative: boolean; unverified: boolean } | undefined {
+    let possible = false;
+    for (let i = start; i < end; i++) {
+      if (opcodeAt(this.source, i) || commentAt(this.source, i)) { possible = true; break; }
+    }
+    if (!possible) return undefined;
+    const originalTerminal = this.terminal(end);
+    if (originalTerminal === this.source.length && complete && !allowAlternative) return undefined;
+    if (originalTerminal === this.source.length || this.hasEstablishedContinuation(end)) {
+      const boundary = this.exactBoundary(start, end);
+      if (boundary !== undefined && boundary < end) {
+        // If the greedy continuation works, both interpretations are valid.
+        // An incomplete numeric value can still have an overlapping bare HALT.
+        return { boundary, alternative: true, unverified: originalTerminal !== this.source.length };
+      }
+      if (originalTerminal === this.source.length) return undefined;
+    }
+    let boundary: number | undefined;
+    let bestTerminal = originalTerminal;
+    let bestSafe = false;
+    const { safeTerminals } = this.index();
+    for (let i = start; i < end; i++) {
+      if (this.successorEnd(i) === undefined) continue;
+      const terminal = this.terminal(i);
+      const safe = safeTerminals[i] === this.source.length;
+      if (terminal > bestTerminal || (terminal === bestTerminal && boundary !== undefined && safe && !bestSafe)) {
+        boundary = i;
+        bestTerminal = terminal;
+        bestSafe = safe;
+      }
+    }
+    if (boundary === undefined) return undefined;
+    return { boundary, alternative: false, unverified: !bestSafe };
+  }
+
+
   // Equal terminal positions are not enough: a comment or operand could
   // consume the established next command and end at exactly the same EOF.
   // In the reverse forest of strict, forward-only edges, reaching a specific
@@ -609,8 +651,9 @@ export interface CompletionEdit extends TextOffsets {
   readonly snippet: boolean;
   readonly alternative?: boolean;
   readonly unverified?: boolean;
-  readonly replacesInferredString?: boolean;
+  readonly replacesInferredOperand?: boolean;
   readonly restoresMissingSeparator?: boolean;
+  readonly preservesSuccessor?: boolean;
   readonly requiresOperandEdit?: boolean;
 }
 
@@ -693,15 +736,70 @@ function missingStringRecoveries(syntax: SourceScan, range: CompletionRange,
     }
     // If the very successor that justified a real insertion was disproved,
     // do not replace it with a different speculative command inside the data.
-    const boundary = unverified || (inserted && !preserveInsertion) ? undefined :
+    const boundary = knownCommand || unverified || (inserted && !preserveInsertion) ? undefined :
       lookahead.alternativeBoundary(operandStart, literal);
     recoveries.push({
       operandStart, literalEnd: literal.end, replacementEnd: boundary ?? literal.end,
-      alternative: knownCommand || preserveInsertion || establishedEnd !== undefined || recoveries.length > 0,
+      alternative: (!knownCommand && (preserveInsertion || establishedEnd !== undefined)) || recoveries.length > 0,
       ...(unverified ? { unverifiedSuccessorStart: operandStart } : {}),
     });
   }
   return recoveries;
+}
+
+interface NumberRecovery {
+  readonly preservesSuccessor?: boolean;
+  readonly value: string;
+  readonly boundary: number;
+  readonly alternative: boolean;
+  readonly unverified: boolean;
+}
+
+function numberRecoveries(syntax: SourceScan, command: Command | undefined): NumberRecovery[] {
+  if (!command) return [];
+  const { source, lookahead } = syntax;
+  const { opcodeEnd, hasSeparator, complete, end, start } = command;
+  const prefix = source.slice(start, opcodeEnd);
+  if (!instructions.some(([opcode, , , kind]) => opcode.startsWith(prefix) && kind === 'number')) return [];
+  const marker = opcodeEnd + (hasSeparator ? 3 : 0);
+  if (!source.startsWith('990', marker)) return [];
+  const valueStart = marker + 3;
+  // A recognized complete command in an already valid document is authoritative.
+  const recognized = byOpcode.has(prefix);
+  if (recognized && complete && hasSeparator && syntax.strict) return [];
+  const hasTerminator = complete || source.startsWith('200', valueStart);
+  const stop = hasTerminator ? end - 3 : end;
+  if (stop < valueStart) return [];
+  // The first 200 can straddle the value's last 2/20 and a successor's
+  // leading zeroes. A potential successor may begin INSIDE that marker.
+  const inferred = lookahead.numberBoundary(valueStart, end, complete, !recognized || !hasSeparator);
+  const fallback: NumberRecovery | undefined = !complete && stop > valueStart ? {
+    value: source.slice(valueStart, stop), boundary: stop, alternative: false,
+    unverified: !lookahead.hasEstablishedContinuation(stop),
+  } : undefined;
+  if (!inferred) return fallback ? [fallback] : [];
+  const recovered: NumberRecovery = { value: source.slice(valueStart, inferred.boundary), preservesSuccessor: true, ...inferred };
+  if (!inferred.alternative) return [recovered];
+  // A real value with no terminator may itself end in a valid bare HALT.
+  // Retain both interpretations; if there was no value, only recovery works.
+  if (fallback) return [fallback, recovered];
+  return [{ ...recovered, alternative: complete }];
+}
+
+function repairedNumberEdit(instruction: Instruction, start: number, recovery: NumberRecovery): CompletionEdit {
+  const [opcode, , , operand] = instruction;
+  const base = { instruction, start, end: recovery.boundary, alternative: recovery.alternative,
+    ...(recovery.unverified ? { unverified: true } : {}),
+    ...(recovery.preservesSuccessor ? { preservesSuccessor: true } : {}) };
+  if (operand !== 'number' || !recovery.value) {
+    return { ...base, replacesInferredOperand: !!recovery.value,
+      text: instructionSnippet(instruction), snippet: true };
+  }
+  const value = recovery.value;
+  if ((opcode === '510' || opcode === '511') && !safeNumber(value, opcode, 0, value.length)) {
+    return { ...base, text: opcode + '200990${1:' + value + '}200$0', snippet: true, requiresOperandEdit: true };
+  }
+  return { ...base, text: opcode + '200990' + value + '200', snippet: false, restoresMissingSeparator: true };
 }
 
 export function completionEdits(syntax: SourceScan, offset: number): CompletionEdit[] {
@@ -714,6 +812,9 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
     candidate.opcodeEnd >= offset && end >= candidate.opcodeEnd);
   const recoveries = missingStringRecoveries(syntax, range, command, offset);
   const primaryRecovery = recoveries.find((recovery) => !recovery.alternative);
+  const numerics = numberRecoveries(syntax, command);
+  const numeric = numerics.find((recovery) => !recovery.alternative);
+  const numericAlternative = numerics.find((recovery) => recovery.alternative);
   // Distinct interpretations can result in the very same conversion. Expose
   // the edit once, with the default candidate taking priority.
   function add(edit: CompletionEdit): void {
@@ -728,9 +829,17 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
     const unverified = command?.unverifiedSuccessorStart;
     // Use the inferred argument of this exact command, rather than matching
     // a particular textual prefix. Both 0 and 01 can restore PRINT_STRING.
-    if (primaryRecovery) {
+    if (numericAlternative && operand !== 'number') {
+      // Prefer keeping a plausible intact successor when discarding the
+      // numeric operand. The other interpretation is explicitly destructive.
+      add(repairedNumberEdit(instruction, start, { ...numericAlternative, alternative: false }));
+      add({ ...snippet, alternative: true, replacesInferredOperand: true });
+    } else if (numeric) {
+      add(repairedNumberEdit(instruction, start, numeric));
+    } else if (primaryRecovery) {
       if (opcode === '010') {
-        add({ instruction, start, end: primaryRecovery.operandStart, text: opcode + '200', snippet: false });
+        add({ instruction, start, end: primaryRecovery.operandStart, text: opcode + '200', snippet: false,
+          restoresMissingSeparator: true });
         if (primaryRecovery.replacementEnd < primaryRecovery.literalEnd) {
           add({ ...snippet, end: primaryRecovery.replacementEnd, alternative: true });
         }
@@ -739,11 +848,11 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
         // to replace any bytes after the recovered literal.
         if (command?.hasSeparator && !command.complete &&
             syntax.source.slice(start, command.opcodeEnd) === '010') {
-          add({ ...snippet, end: primaryRecovery.literalEnd, alternative: true, replacesInferredString: true });
+          add({ ...snippet, end: primaryRecovery.literalEnd, alternative: true, replacesInferredOperand: true });
         }
       } else {
         add({ ...snippet, end: primaryRecovery.replacementEnd,
-          ...(primaryRecovery.unverifiedSuccessorStart !== undefined ? { replacesInferredString: true } : {}) });
+          ...(primaryRecovery.unverifiedSuccessorStart !== undefined ? { replacesInferredOperand: true } : {}) });
       }
       if (primaryRecovery.unverifiedSuccessorStart !== undefined) {
         add({ ...snippet, end: primaryRecovery.unverifiedSuccessorStart, alternative: true, unverified: true });
@@ -765,8 +874,9 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
         add({ instruction, start, end: opcodeEnd, text: tail.needsSeparator ? opcode + '200' : opcode, snippet: false });
       }
     } else {
-      add(unverified === undefined ? snippet : { ...snippet, replacesInferredString: true });
+      add(unverified === undefined ? snippet : { ...snippet, replacesInferredOperand: true });
     }
+    if (numericAlternative && operand === 'number') add(repairedNumberEdit(instruction, start, numericAlternative));
     for (const recovery of recoveries) {
       if (!recovery.alternative) continue;
       if (opcode === '010') {
@@ -775,7 +885,7 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
       } else {
         // A separately offered literal interpretation explicitly replaces
         // the argument, while retaining the exact established continuation.
-        add({ ...snippet, end: recovery.literalEnd, alternative: true, replacesInferredString: true });
+        add({ ...snippet, end: recovery.literalEnd, alternative: true, replacesInferredOperand: true });
       }
     }
     if (unverified !== undefined) {

@@ -830,7 +830,7 @@ test('局所的に完全な命令と欠落した文字列区切りが重なる�
     for (const opcode of ['010', '020']) {
       const expected = opcode + '200' + (opcode === '010' ? body : '') + suffix;
       const candidates = completionEdits(scan(source), 1).filter((edit) => edit.instruction[0] === opcode);
-      assert(candidates.some((edit) => edit.alternative &&
+      assert(candidates.some((edit) => !edit.alternative &&
         source.slice(0, edit.start) + edit.text + source.slice(edit.end) === expected), source + ' / ' + opcode);
       assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined);
     }
@@ -894,5 +894,135 @@ test('固定seedの複数命令・複数文字フィールドで補完の境界�
       previous + '010200' + body + suffix);
   }
   assert(insertionChecks > 9000 && recoveryChecks > 9000, 'Insufficient malformed-source coverage');
+  assert.equal(await checkSource(cli, results.join('\n'), new AbortController().signal), undefined);
+});
+
+test('数値引数の末尾区切り欠落でも後続命令・コメントを維持する', async () => {
+  for (const prefix of ['5', '50', '500']) {
+    for (const separator of ['', '200']) {
+      for (const suffix of ['51020099023200', '511200990255200020200',
+        '900200 memo\n020200', '901200memo901200020200', ' 020200']) {
+        const source = prefix + separator + '9901' + suffix;
+        for (const opcode of ['500', '501', '510', '511', '520']) {
+          if (!opcode.startsWith(prefix)) continue;
+          const expected = opcode + (['500', '510', '511'].includes(opcode) ? '2009901200' : '200') + suffix;
+          const actual = completedSource(source, prefix.length, opcode);
+          assert.equal(actual, expected, source + ' / ' + opcode);
+          assert.equal(await checkSource(cli, actual, new AbortController().signal), undefined);
+        }
+      }
+    }
+  }
+  assert.equal(completedSource('5002009901510200', 2, '500'), '5002009901510200');
+});
+
+test('局所的な文字列の解釈が後続を壊す場合は全体が成立する補完を最優先する', async () => {
+  const source = '0102008052007012009900200';
+  for (const [opcode, expected] of [
+    ['010', '010200102008052007012009900200'],
+    ['020', '0202008052007012009900200'],
+    ['040', '0402008052007012009900200'],
+  ] as const) {
+    const actual = completedSource(source, 1, opcode);
+    assert.equal(actual, expected);
+    assert.equal(await checkSource(cli, actual, new AbortController().signal), undefined);
+  }
+});
+
+test('数値末尾の2・20と後続の0が区切りに重なっても復元する', async () => {
+  for (const [value, suffix] of [['2', '000520200'], ['20', '030200900200 memo'],
+    ['73157932', '000602200210200'], ['96519020', '020200901200memo901200501200']] as const) {
+    const source = '50200990' + value + suffix;
+    const expected = '500200990' + value + '200' + suffix;
+    assert.equal(completedSource(source, 2, '500'), expected);
+    assert.equal(completedSource(source, 2, '501'), '501200' + suffix);
+    assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined);
+  }
+});
+
+test('終端のない数値と裸HALTの両解釈を保存し、変換は後続保持を優先する', async () => {
+  const source = '509901000 \n020200';
+  assert.equal(completedSource(source, 2, '500'), '5002009901000200 \n020200');
+  assert.equal(completedSource(source, 2, '500', true), '5002009901200000 \n020200');
+  assert.equal(completedSource(source, 2, '501'), '501200000 \n020200');
+  // A partial opcode followed by a lexically complete but ambiguous number
+  // also permits a successor-preserving alternative, not an implicit guess.
+  const ambiguous = '502009901020200';
+  assert.equal(completedSource(ambiguous, 2, '500'), '5002009901020200');
+  assert.equal(completedSource(ambiguous, 2, '500', true), '5002009901200020200');
+  assert.equal(completedSource(ambiguous, 2, '501'), '501200020200');
+});
+
+test('曖昧な数値の復元と後続命令を保持する補完は識別可能な候補として返す', () => {
+  const source = '509901000 \n020200';
+  const edits = completionEdits(scan(source), 2);
+  const number = edits.filter((edit) => edit.instruction[0] === '500');
+  const conversion = edits.filter((edit) => edit.instruction[0] === '501');
+  assert.equal(number.length, 2);
+  assert.equal(conversion.length, 2);
+  assert.equal('preservesSuccessor' in number[0]! && number[0]!.preservesSuccessor, false);
+  assert.equal('preservesSuccessor' in number[1]! && number[1]!.preservesSuccessor, true);
+  assert.equal('preservesSuccessor' in conversion[0]! && conversion[0]!.preservesSuccessor, true);
+  assert.equal('preservesSuccessor' in conversion[1]! && conversion[1]!.preservesSuccessor, false);
+});
+
+test('固定seedの数値区切り欠落と後続命令をネイティブCLIで検証する', async () => {
+  let state = 0x63200199;
+  const random = (bound: number): number => {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    return (state >>> 0) % bound;
+  };
+  const number = (): string => String(random(100000000)).replace(/200/g, '201');
+  const literal = (): string => {
+    let value = '';
+    for (let i = 1 + random(4); i > 0; i--) {
+      const width = 1 + random(9);
+      const digits = String(random(10 ** Math.min(width, 8))).padStart(width, '0');
+      value += width === 2 && digits === '00' ? '201' : String(width) + digits;
+    }
+    return value + '200';
+  };
+  // Jump operands depend on the final byte positions; deliberately exclude
+  // them from the concatenated corpus, which is checked as one program.
+  const opcodes = instructions.filter(([opcode]) => !opcode.startsWith('7'));
+  const fragment = (): string => {
+    switch (random(8)) {
+      case 0: return '900200 あ🐈 010200 000 \r\n';
+      case 1: return '901200 コメント 900200 000\n010200901200';
+      case 2: return ' \r\n\t';
+    }
+    const [opcode, , , kind] = opcodes[random(opcodes.length)]!;
+    if (opcode === '000') return random(2) ? '000' : '000200';
+    if (kind === 'string') return opcode + '200' + literal();
+    if (kind === 'number') return opcode + '200990' + (opcode === '500' ? number() : random(200)) + '200';
+    return opcode + '200';
+  };
+  const results: string[] = [];
+  let checked = 0;
+  for (let i = 0; i < 12000; i++) {
+    const previous = random(2) ? fragment() + fragment() : '';
+    const suffix = fragment() + fragment() + fragment();
+    const value = number();
+    const prefix = ['5', '50', '500'][random(3)]!;
+    const separator = random(2) ? '200' : '';
+    const source = previous + prefix + separator + '990' + value + suffix;
+    const expected = previous + '500200990' + value + '200' + suffix;
+    const syntax = scan(source);
+    if (!scan(expected).strict || syntax.strict) continue;
+    const command = syntax.commands.find((candidate) => candidate.start === previous.length);
+    if (command?.complete && syntax.lookahead.terminal(command.end) === source.length) continue;
+    const candidates = completionEdits(syntax, previous.length + prefix.length)
+      .filter((edit) => edit.instruction[0] === '500')
+      .map((edit) => source.slice(0, edit.start) + edit.text.replace(/\$\{1:(\d+)\}/g, '$1')
+        .replace(/\$0/g, '') + source.slice(edit.end));
+    const preserving = candidates.find((candidate) => candidate.endsWith(suffix) && scan(candidate).strict);
+    assert(preserving, source);
+    assert(candidates[0] && scan(candidates[0]).strict, source);
+    results.push(candidates[0], preserving);
+    checked++;
+  }
+  assert(checked > 5000, 'Insufficient malformed numeric coverage');
   assert.equal(await checkSource(cli, results.join('\n'), new AbortController().signal), undefined);
 });

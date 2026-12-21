@@ -299,12 +299,27 @@ export async function run(): Promise<void> {
   assert(overlappingHalt?.range instanceof vscode.Range && overlappingHalt.insertText instanceof vscode.SnippetString);
   assert(await editor.insertSnippet(overlappingHalt.insertText, overlappingHalt.range));
   assert.equal(document.getText(), '020200000000');
-  const restoredLocal = (await complete('0102008052007012009900200', 1)).items.find((item) => item.sortText === '0101');
+  const restoredLocal = (await complete('0102008052007012009900200', 1)).items.find((item) => item.sortText === '0100');
   assert(restoredLocal && typeof restoredLocal.label !== 'string');
   assert(restoredLocal.label.detail?.includes('既存引数を保持して区切りを補う'));
   assert(restoredLocal.range instanceof vscode.Range && typeof restoredLocal.insertText === 'string');
   assert(await editor.edit((edit) => edit.replace(restoredLocal.range as vscode.Range, restoredLocal.insertText as string)));
   assert.equal(document.getText(), '010200102008052007012009900200');
+  const numericRecovery = (await complete('50200990151020099023200', 2)).items.find((item) => item.sortText === '5000');
+  assert(numericRecovery?.range instanceof vscode.Range && typeof numericRecovery.insertText === 'string');
+  assert(await editor.edit((edit) => edit.replace(numericRecovery.range as vscode.Range, numericRecovery.insertText as string)));
+  assert.equal(document.getText(), '500200990120051020099023200');
+  const numericConversion = (await complete('502009901900200 memo', 2)).items.find((item) => item.sortText === '5010');
+  assert(numericConversion?.range instanceof vscode.Range && numericConversion.insertText instanceof vscode.SnippetString);
+  assert(await editor.insertSnippet(numericConversion.insertText, numericConversion.range));
+  assert.equal(document.getText(), '501200900200 memo');
+  const ambiguousNumber = await complete('509901000 \n020200', 2);
+  for (const [sortText, preserves] of [['5000', false], ['5001', true],
+    ['5010', true], ['5011', false]] as const) {
+    const item = ambiguousNumber.items.find((candidate) => candidate.sortText === sortText);
+    assert(item && typeof item.label !== 'string', sortText);
+    assert.equal(item.label.detail?.includes('後続命令を保持'), preserves, sortText);
+  }
   const unverifiedInsertion = (await complete('0802200404200020200', 1)).items.find((item) => item.sortText === '0101');
   assert(unverifiedInsertion && typeof unverifiedInsertion.label !== 'string');
   assert(unverifiedInsertion.label.detail?.includes('構文未検証'));

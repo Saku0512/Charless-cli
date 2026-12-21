@@ -52,13 +52,16 @@ export function activate(context: vscode.ExtensionContext): void {
         const caret = document.offsetAt(position);
         const sortCounts = new Map<string, number>();
         const items = completionEdits(syntax, caret).map(({
-          instruction, start, end, text, snippet, alternative, unverified, replacesInferredString, restoresMissingSeparator, requiresOperandEdit,
+          instruction, start, end, text, snippet, alternative, unverified, replacesInferredOperand, restoresMissingSeparator, requiresOperandEdit, preservesSuccessor,
         }) => {
           const [opcode, name, description] = instruction;
-          const qualification = requiresOperandEdit ? '（変数 ID の修正が必要）'
+          const qualification = requiresOperandEdit ? '（変数 ID の修正が必要' +
+            (preservesSuccessor ? '・後続命令を保持' : '') + (unverified ? '・後続入力の構文未検証' : '') + '）'
             : unverified ? '（後続入力を保持・構文未検証）'
+            : preservesSuccessor ? restoresMissingSeparator ? '（後続命令を保持して区切りを補う）'
+              : replacesInferredOperand ? '（後続命令を保持して引数を置換）' : '（後続命令を保持して引数を挿入）'
             : restoresMissingSeparator ? '（既存引数を保持して区切りを補う）'
-            : replacesInferredString ? '（既存引数を置換）'
+            : replacesInferredOperand ? '（既存引数を置換）'
             : alternative ? '（後続命令を保持して引数を挿入）' : '';
           const detail = ' ' + name + qualification;
           const item = new vscode.CompletionItem({ label: opcode, detail, description },
@@ -88,6 +91,25 @@ export function activate(context: vscode.ExtensionContext): void {
   };
   const jobs = new Map<string, ValidationJob>();
   const scheduledVersions = new WeakMap<vscode.TextDocument, ValidationVersion>();
+  const validationStates = new WeakMap<vscode.TextDocument, {
+    severity: vscode.LanguageStatusSeverity;
+    detail: string;
+  }>();
+
+  function refreshStatus(): void {
+    const document = vscode.window.activeTextEditor?.document;
+    const state = document && document.languageId === language ? validationStates.get(document) : undefined;
+    status.severity = state?.severity ?? vscode.LanguageStatusSeverity.Information;
+    status.detail = !vscode.workspace.isTrusted
+      ? 'CLI による構文検査は信頼済みワークスペースで利用できます。'
+      : state?.detail ?? 'Charless CLI の構文検査を待機しています。';
+  }
+
+  function setStatus(document: vscode.TextDocument, severity: vscode.LanguageStatusSeverity, detail: string): void {
+    validationStates.set(document, { severity, detail });
+    refreshStatus();
+  }
+
 
   function cancel(key: string): void {
     const job = jobs.get(key);
@@ -107,7 +129,8 @@ export function activate(context: vscode.ExtensionContext): void {
     cancel(key);
     if (!vscode.workspace.isTrusted) {
       diagnostics.delete(document.uri);
-      status.detail = 'CLI による構文検査は信頼済みワークスペースで利用できます。';
+      validationStates.delete(document);
+      refreshStatus();
       return;
     }
     const job: ValidationJob = {
@@ -150,8 +173,7 @@ export function activate(context: vscode.ExtensionContext): void {
       } else {
         diagnostics.delete(document.uri);
       }
-      status.severity = vscode.LanguageStatusSeverity.Information;
-      status.detail = 'Charless CLI で構文を検査します。';
+      setStatus(document, vscode.LanguageStatusSeverity.Information, 'Charless CLI で構文を検査します。');
     } catch (error) {
       if (!isCurrent()) return;
       const message = error instanceof Error ? error.message : 'Charless CLI の構文検査に失敗しました。';
@@ -164,8 +186,7 @@ export function activate(context: vscode.ExtensionContext): void {
       } else {
         diagnostics.delete(document.uri);
       }
-      status.severity = vscode.LanguageStatusSeverity.Warning;
-      status.detail = message;
+      setStatus(document, vscode.LanguageStatusSeverity.Warning, message);
     } finally {
       if (jobs.get(key) === job) jobs.delete(key);
     }
@@ -178,17 +199,21 @@ export function activate(context: vscode.ExtensionContext): void {
     diagnostics,
     status,
     { dispose() { for (const key of jobs.keys()) cancel(key); } },
+    vscode.window.onDidChangeActiveTextEditor(refreshStatus),
     vscode.workspace.onDidOpenTextDocument((document) => schedule(document)),
     vscode.workspace.onDidChangeTextDocument(({ document }) => schedule(document)),
     vscode.workspace.onDidCloseTextDocument((document) => {
       cancel(document.uri.toString());
       scheduledVersions.delete(document);
+      validationStates.delete(document);
       diagnostics.delete(document.uri);
+      refreshStatus();
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('charless.cli.path')) scheduleOpenDocuments();
     }),
     vscode.workspace.onDidGrantWorkspaceTrust(scheduleOpenDocuments),
   );
+  refreshStatus();
   scheduleOpenDocuments();
 }
