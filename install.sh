@@ -6,7 +6,7 @@ install_charless() (
         echo 'Charless requires x86-64 Linux or the Windows x64 installer.' >&2
         exit 1
     fi
-    for tool in curl tar make gcc ld objcopy od awk mktemp install; do
+    for tool in curl tar make gcc ld objcopy od awk mktemp install bash; do
         command -v "$tool" >/dev/null || { echo "Missing command: $tool" >&2; exit 1; }
     done
     bin=$CHARLESS_PREFIX/bin
@@ -14,8 +14,25 @@ install_charless() (
     staged=
     trap 'rm -rf "$tmp"; if [ -n "$staged" ]; then rm -f "$staged"; fi' EXIT
     trap 'exit 1' HUP INT TERM
-    curl -fsSL --retry 3 "https://codeload.github.com/Saku0512/Charless-cli/tar.gz/$CHARLESS_REF" -o "$tmp/src.tgz"
+    # A tag names a release, but a branch or SHA is a development build.
+    # Resolve short release tags explicitly instead of accepting a same-named
+    # branch, and ignore metadata of the caller's unrelated CI build.
+    ref=$CHARLESS_REF
+    # This script can be downloaded by itself, so only identify the shape
+    # here. The fetched build's shared validator checks the actual tag.
+    if bash -c '[[ $1 =~ ^v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})(-rc\.[1-9][0-9]*)?$ ]]' _ "$ref"; then
+        ref=refs/tags/$ref
+    fi
+    curl -fsSL --retry 3 "https://codeload.github.com/Saku0512/Charless-cli/tar.gz/$ref" -o "$tmp/src.tgz"
     tar -xzf "$tmp/src.tgz" -C "$tmp" --strip-components=1
+    unset CHARLESS_VERSION CHARLESS_STABLE CHARLESS_RC GITHUB_REF_TYPE GITHUB_REF_NAME
+    # A parent make may export command-line overrides via these variables;
+    # they must not change the identity of the selected archive.
+    unset MAKEFLAGS MFLAGS MAKEOVERRIDES GNUMAKEFLAGS
+    case "$ref" in
+        refs/tags/v*)
+            export GITHUB_REF_TYPE=tag GITHUB_REF_NAME="${ref#refs/tags/}" ;;
+    esac
     make -s -C "$tmp" CC=gcc CFLAGS='-std=c11 -O2' all
     mkdir -p "$bin"
     staged=$(mktemp "$bin/.63-XXXXXX")

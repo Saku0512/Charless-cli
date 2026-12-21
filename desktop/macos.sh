@@ -2,10 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $(uname -m) == arm64 && $(uname -s) == Darwin ]]
-version=${1:-0.0.0}
+[[ $# -le 1 ]]
+if [[ $# == 1 ]]; then export CHARLESS_VERSION=$1; fi
+version=$(bash scripts/version.sh)
+# Pin the resolved version even under an outer make's variable overrides.
+version_args=(CHARLESS_VERSION="$version" CHARLESS_STABLE= CHARLESS_RC= GITHUB_REF_TYPE= GITHUB_REF_NAME=)
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-make -s CC=cc vm
+make -s "${version_args[@]}" CC=cc vm
 app="$stage/root/Applications/Charless.app"
 mkdir -p "$app/Contents/"{MacOS,Resources} "$stage/root/usr/local/bin" dist
 cp playground/src-tauri/target/release/charless-desktop "$app/Contents/MacOS/Charless"

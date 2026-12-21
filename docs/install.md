@@ -44,6 +44,10 @@ shasum -a 256 -c Charless-macos-arm64.pkg.sha256
 
 Windows x64・Linux amd64 の開発版CLIでは、インストール後に `63 61 001.63`（PowerShell: `63.exe 61 '001.63'`）でアセンブリの出力を試せます。Linux arm64・macOS の VM 専用版では非対応です。[出力ファイルの指定方法](usage.md#出力ファイルを指定する)を参照してください。
 
+## インストール後のヘルプとバージョン
+
+開発版・v1.1.0 以降は `63 68` と `63 76`（PowerShell: `63.exe 68`、`63.exe 76`）で対応機能とバージョンを確認できます。正式版は `Charless 1.1.0`、RC は `Charless 1.1.0-rc.1` のように表示し、開発版は `Charless 0.0.0-dev` と表示します。Git やネットワークには接続しません。
+
 ## Windows x64
 
 管理者権限、WSL、GCC、winget は不要です。インストーラーとコンパイラは Windows 上で直接動作します。
@@ -83,7 +87,7 @@ curl.exe -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/inst
 
 ## Linux x86-64
 
-curl、tar、make、GCC、binutils、awk、標準の開発用ヘッダーが必要です。GCC はインストール後も生成したプログラムのリンクに使います。
+curl、tar、make、Bash、GCC、binutils、awk、標準の開発用ヘッダーが必要です。GCC はインストール後も生成したプログラムのリンクに使います。
 
 ### バージョンと配置先を指定する
 
@@ -91,8 +95,10 @@ curl、tar、make、GCC、binutils、awk、標準の開発用ヘッダーが必�
 
 | 環境変数 | 既定値 | 指定できるもの |
 | --- | --- | --- |
-| `CHARLESS_REF` | `refs/heads/main` | タグ、ブランチの参照名、コミット SHA |
+| `CHARLESS_REF` | `refs/heads/main` | タグ（`vX.Y.Z`・`refs/tags/vX.Y.Z`・RC）、ブランチの参照名、コミット SHA |
 | `CHARLESS_PREFIX` | `$HOME/.local` | `bin/63` と `share/licenses/Charless/LICENSE` を配置する親ディレクトリ |
+
+バージョン表示に対応したソースでは、タグを指定したビルドにその版を組み込みます。ブランチや SHA からのビルドは `0.0.0-dev` と表示します。短い `vX.Y.Z` または `vX.Y.Z-rc.N` はタグとして解決し、同名のブランチは `refs/heads/...` で指定します。その他の短いブランチ名はそのまま扱います。
 
 例えば、`v1.0.0` を `$HOME/charless` にインストールするには、次のコマンドを使います。
 

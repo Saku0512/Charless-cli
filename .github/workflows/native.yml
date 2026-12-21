@@ -36,7 +36,11 @@ jobs:
         id: metadata
         run: |
           if [[ $GITHUB_REF_TYPE == tag ]]; then
-            echo "stable=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            if [[ $GITHUB_REF_NAME == *-rc.* ]]; then
+              echo "rc=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            else
+              echo "stable=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            fi
           elif [[ $GITHUB_EVENT_NAME != workflow_dispatch ]]; then
             tag=$(bash scripts/release-tag.sh)
             if [[ $tag == *-rc.* ]]; then
@@ -54,8 +58,7 @@ jobs:
           echo "build_tag=${CHARLESS_STABLE:-}" >> "$GITHUB_OUTPUT"
           version=$(bash windows/version.sh)
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          package=${version%.0}
-          if [[ -n ${CHARLESS_RC:-} ]]; then package=${CHARLESS_RC#v}; fi
+          package=$(bash scripts/version.sh)
           echo "package=$package" >> "$GITHUB_OUTPUT"
 
   desktop:
@@ -67,8 +70,11 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     needs: [version, desktop]
+    env:
+      CHARLESS_VERSION: ${{ needs.version.outputs.package }}
     outputs:
       version: ${{ needs.version.outputs.version }}
+      package: ${{ needs.version.outputs.package }}
       rc: ${{ needs.version.outputs.rc }}
       stable: ${{ needs.version.outputs.stable }}
       installer_id: ${{ steps.unsigned.outputs.artifact-id }}
@@ -87,6 +93,8 @@ jobs:
           make test-vm CFLAGS='-std=c11 -Wall -Wextra -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie'
           make clean
       - run: make test
+      - name: Rebuild and verify release/RC/development CLI versions
+        run: make test-version
       - name: Install and test Linux CLI
         env:
           CHARLESS_REF: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -95,6 +103,7 @@ jobs:
           sh install.sh
           cmp LICENSE "$CHARLESS_PREFIX/share/licenses/Charless/LICENSE"
           python3 tests/test_assembly.py "$CHARLESS_PREFIX/bin/63" --native
+          python3 tests/test_cli_info.py "$CHARLESS_PREFIX/bin/63" --native --version 0.0.0-dev
           cp tests/006.63 "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
           "$CHARLESS_PREFIX/bin/63" 006.63
@@ -109,6 +118,13 @@ jobs:
           CHARLESS_RC: ${{ needs.version.outputs.rc }}
           CHARLESS_GUI: '1'
         run: make windows-setup
+      - name: Build stable and RC Windows CLI test fixtures
+        run: bash tests/test_windows_cli_versions.sh "$RUNNER_TEMP/cli-version-fixtures"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-version-fixtures
+          path: ${{ runner.temp }}/cli-version-fixtures/*.exe
+          if-no-files-found: error
       - name: Rehearse the release offline
         run: |
           bash tests/test_release.sh
@@ -126,6 +142,7 @@ jobs:
     needs: build
     env:
       CHARLESS_EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+      CHARLESS_EXPECTED_CLI_VERSION: ${{ needs.build.outputs.package }}
       CHARLESS_RC: ${{ needs.build.outputs.rc }}
     steps:
       - uses: actions/checkout@v4
@@ -136,6 +153,17 @@ jobs:
         with:
           name: Charless-Setup
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-version-fixtures
+          path: version-fixtures
+      - name: Verify stable and RC embedded Windows versions
+        shell: pwsh
+        run: |
+          python tests/test_cli_info.py version-fixtures/stable.exe --native --version 2.12.65535 Info.test_version_is_embedded_not_runtime_environment Info.test_help_lists_supported_commands_and_only_native_compilation_when_available
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/test_cli_info.py version-fixtures/rc.exe --native --version 2.12.65535-rc.17 Info.test_version_is_embedded_not_runtime_environment Info.test_help_lists_supported_commands_and_only_native_compilation_when_available
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - run: ./tests/windows.ps1
         shell: pwsh
 

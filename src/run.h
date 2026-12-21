@@ -10,6 +10,8 @@
 #define CHARLESS_CHECK_COMMAND "63"
 #define CHARLESS_DISASSEMBLE_COMMAND "64"
 #define CHARLESS_FORMAT_COMMAND "66"
+#define CHARLESS_HELP_COMMAND "68"
+#define CHARLESS_VERSION_COMMAND "76"
 #define CHARLESS_INTERACTIVE_COMMAND "69"
 #define CHARLESS_RUN_COMMAND "72"
 #define CHARLESS_WRITE_OPTION "77"
@@ -24,6 +26,9 @@ typedef struct {
     SourceChar *input;
     SourceChar *output;
 } AssemblyArguments;
+
+// Help/version return 0 on success, -1 for any other first argument.
+int info_command(int argc, SourceChar *const *argv);
 
 // Parse only the numeric assembly command, shared by both native frontends.
 AssemblyArguments assembly_arguments(SourceChar *const *args);

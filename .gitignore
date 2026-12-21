@@ -22,6 +22,8 @@ tests/*_runner
 /src/codegen/integer.inc
 
 /build/vm/63
+/build/cli-version.h
+/build/cli-version.h.*
 
 /playground/node_modules/
 /playground/.svelte-kit/

@@ -4,7 +4,12 @@ $PSNativeCommandUseErrorActionPreference = $false
 $setup = (Resolve-Path "$PSScriptRoot\..\dist\Charless-Setup.exe").Path
 $version = $env:CHARLESS_EXPECTED_VERSION
 if (!$version) { $version = '0.0.0.0' }
-$display = if ($env:CHARLESS_RC) { $env:CHARLESS_RC.Substring(1) } else { $version }
+$display = $env:CHARLESS_EXPECTED_CLI_VERSION
+if (!$display) {
+    $display = if ($env:CHARLESS_RC) { $env:CHARLESS_RC.Substring(1) }
+               elseif ($version -eq '0.0.0.0') { '0.0.0-dev' }
+               else { $version.Substring(0, $version.Length - 2) }
+}
 $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($setup)
 if ($info.ProductName -cne 'Charless' -or $info.OriginalFilename -cne 'Charless-Setup.exe' -or
     $info.ProductVersion -cne $display -or $info.FileVersion -cne $version -or
@@ -66,6 +71,8 @@ try {
     if ($LASTEXITCODE) { throw 'Interactive tests failed' }
     & $python "$PSScriptRoot\test_runtime_io.py" $cc --native
     if ($LASTEXITCODE) { throw 'Runtime byte I/O tests failed' }
+    & $python "$PSScriptRoot\test_cli_info.py" $cc --native --version $display
+    if ($LASTEXITCODE) { throw 'CLI help/version tests failed' }
     & $python "$PSScriptRoot\test_assembly.py" $cc --native
     if ($LASTEXITCODE) { throw 'Assembly command tests failed' }
     & $python "$PSScriptRoot\test_format.py" $cc

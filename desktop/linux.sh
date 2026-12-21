@@ -2,13 +2,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 arch=$(dpkg --print-architecture)
-version=${1:-0.0.0}
+[[ $# -le 1 ]]
+if [[ $# == 1 ]]; then export CHARLESS_VERSION=$1; fi
+version=$(bash scripts/version.sh)
+# Pin the resolved version even under an outer make's variable overrides.
+version_args=(CHARLESS_VERSION="$version" CHARLESS_STABLE= CHARLESS_RC= GITHUB_REF_TYPE= GITHUB_REF_NAME=)
+package_version=${version/-rc./~rc.}
+package_version=${package_version/-dev/~dev}
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p dist "$stage/DEBIAN"
 case $arch in
-  amd64) make -s all; cli=63; extra=', gcc, libc6-dev' ;;
-  arm64) make -s vm; cli=build/vm/63; extra='' ;;
+  amd64) make -s "${version_args[@]}" all; cli=63; extra=', gcc, libc6-dev' ;;
+  arm64) make -s "${version_args[@]}" vm; cli=build/vm/63; extra='' ;;
   *) exit 1 ;;
 esac
 gui=playground/src-tauri/target/release/charless-desktop
@@ -21,7 +27,7 @@ deps=$(dpkg-shlibdeps -O -e"$gui" -e"$cli" | sed -n 's/^shlibs:Depends=//p')
 test -n "$deps"
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: charless
-Version: ${version/-rc./~rc.}
+Version: $package_version
 Architecture: $arch
 Section: devel
 Priority: optional
