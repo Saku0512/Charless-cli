@@ -62,10 +62,11 @@ static int same_target(int dir, const char *name, const struct stat *original,
 
 #ifdef __linux__
 #define ACCESS_ACL "system.posix_acl_access"
+#define PRESERVED_INODE_FLAGS (FS_NODUMP_FL | FS_NOATIME_FL | FS_SYNC_FL)
 
 // Only transfer user settings. Keep the new inode's own filesystem flags.
 static int copy_inode_flags(int source, int dest) {
-    const int mask = FS_NODUMP_FL | FS_NOATIME_FL | FS_SYNC_FL;
+    const int mask = PRESERVED_INODE_FLAGS;
     int original, current;
     if (ioctl(source, FS_IOC_GETFLAGS, &original) < 0) {
         if (errno != ENOTTY && errno != EOPNOTSUPP) return 0;
@@ -79,6 +80,19 @@ static int copy_inode_flags(int source, int dest) {
     if (ioctl(dest, FS_IOC_SETFLAGS, &wanted) < 0 ||
         ioctl(dest, FS_IOC_GETFLAGS, &current) < 0) return 0;
     return (current & mask) == (original & mask);
+}
+
+// Verify after the final flush, not merely after copying the flags. A
+// change before recording the pre-flush revision must not become baseline.
+static int same_inode_flags(int source, int dest) {
+    int original, current;
+    if (ioctl(source, FS_IOC_GETFLAGS, &original) < 0) {
+        if (errno != ENOTTY && errno != EOPNOTSUPP) return 0;
+        return ioctl(dest, FS_IOC_GETFLAGS, &current) < 0 &&
+               (errno == ENOTTY || errno == EOPNOTSUPP);
+    }
+    return ioctl(dest, FS_IOC_GETFLAGS, &current) == 0 &&
+           (original & PRESERVED_INODE_FLAGS) == (current & PRESERVED_INODE_FLAGS);
 }
 
 static int copy_attribute(int source, int dest, const char *name) {
@@ -256,7 +270,9 @@ static int stage(int source, int fd, const char *output,
              saved->st_uid != original->st_uid || saved->st_gid != original->st_gid ||
              !same_attributes(source, fd))
         error = ERR_UNSAFE_REPLACE;
-#ifdef __APPLE__
+#ifdef __linux__
+    if (!error && !same_inode_flags(source, fd)) error = ERR_UNSAFE_REPLACE;
+#elif defined(__APPLE__)
     if (!error && !same_acl(source, fd)) error = ERR_UNSAFE_REPLACE;
 #endif
     if (fclose(stream) && !error) error = ERR_WRITE;
