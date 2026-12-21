@@ -523,7 +523,9 @@ pub(super) mod win {
             INVALID_HANDLE_VALUE,
         },
         Security::{
-            Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT},
+            Authorization::{
+                GetSecurityInfo, SetNamedSecurityInfoW, SetSecurityInfo, SE_FILE_OBJECT,
+            },
             *,
         },
         Storage::FileSystem::*,
@@ -788,6 +790,30 @@ pub(super) mod win {
         true
     }
 
+    // NULL and an empty ACL returned by a LABEL_SECURITY_INFORMATION query
+    // both mean no explicit integrity ACE. Do not treat that representation
+    // difference as a reason to request WRITE_OWNER or label-setting rights.
+    // Unlike labels, a NULL DACL and an empty DACL have opposite semantics.
+    fn equal_label(a: *const ACL, b: *const ACL) -> bool {
+        fn absent(acl: *const ACL) -> bool {
+            acl.is_null() || unsafe { (*acl).AceCount == 0 }
+        }
+        (absent(a) && absent(b)) || equal_acl(a, b)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn absent_integrity_label_is_not_a_null_dacl() {
+        let mut empty = ACL::default();
+        assert_ne!(
+            unsafe { InitializeAcl(&mut empty, std::mem::size_of::<ACL>() as u32, ACL_REVISION) },
+            0
+        );
+        assert!(equal_label(ptr::null(), &empty));
+        // Never make this normalization for discretionary access control.
+        assert!(!equal_acl(ptr::null(), &empty));
+    }
+
     impl Security {
         pub(crate) fn read(file: &File) -> Result<Self, Error> {
             let mut security = Self {
@@ -842,58 +868,165 @@ pub(super) mod win {
                 && equal_sid(self.group, other.group)
                 && equal_acl(self.dacl, other.dacl)
                 && self.protected() == other.protected()
-                && equal_acl(self.label, other.label)
+                && equal_label(self.label, other.label)
         }
 
-        fn apply(&self, path: &Path, current: &Self) -> Result<(), Error> {
-            let mut info = 0;
-            let mut access = 0;
-            if !equal_sid(self.owner, current.owner) {
-                info |= OWNER_SECURITY_INFORMATION;
-                access |= WRITE_OWNER;
+        fn apply(&self, path: &Path, current: &Self, stage: &str) -> Result<(), Error> {
+            let owner_changed = !equal_sid(self.owner, current.owner);
+            let group_changed = !equal_sid(self.group, current.group);
+            let label_changed = !equal_label(self.label, current.label);
+            let dacl_changed =
+                !equal_acl(self.dacl, current.dacl) || self.protected() != current.protected();
+            let open = |access, field: &str| {
+                // Acquire the necessary rights on the temporary file before
+                // changing ownership or its ACL. READ_CONTROL is available
+                // from the already verified readable security descriptor and
+                // also permits the API to resolve inherited DACL entries.
+                OpenOptions::new()
+                    .access_mode(access | READ_CONTROL)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .open(path)
+                    .map_err(|e| phase(&format!("{stage}: {field}の設定用ファイルを開く"), e))
+            };
+            let owner = if owner_changed || group_changed || label_changed {
+                Some(open(WRITE_OWNER, "所有者・グループ・整合性ラベル")?)
+            } else {
+                None
+            };
+            let dacl = if dacl_changed {
+                Some(open(WRITE_DAC, "DACL")?)
+            } else {
+                None
+            };
+
+            // Set only the changed component and pass a NULL pointer for all
+            // other fields. SetSecurityInfo requires the matching flag for a
+            // non-NULL owner, group or SACL argument. Providing unrequested
+            // components (as before) can demand rights absent for normal users.
+            let apply =
+                |file: &File, info, sid_owner, sid_group, access_acl, label_acl, field: &str| {
+                    let code = unsafe {
+                        SetSecurityInfo(
+                            file.as_raw_handle(),
+                            SE_FILE_OBJECT,
+                            info,
+                            sid_owner,
+                            sid_group,
+                            access_acl,
+                            label_acl,
+                        )
+                    };
+                    if code != 0 {
+                        return Err(phase(
+                            &format!("{stage}: {field}を設定"),
+                            io::Error::from_raw_os_error(code as i32),
+                        ));
+                    }
+                    Ok(())
+                };
+            if let Some(file) = &owner {
+                if owner_changed {
+                    apply(
+                        file,
+                        OWNER_SECURITY_INFORMATION,
+                        self.owner,
+                        ptr::null_mut(),
+                        ptr::null(),
+                        ptr::null(),
+                        "所有者",
+                    )?;
+                }
+                if group_changed {
+                    apply(
+                        file,
+                        GROUP_SECURITY_INFORMATION,
+                        ptr::null_mut(),
+                        self.group,
+                        ptr::null(),
+                        ptr::null(),
+                        "グループ",
+                    )?;
+                }
+                if label_changed {
+                    // NULL is only appropriate for fields not being updated.
+                    // An empty ACL represents removal of an explicit label.
+                    let mut empty = ACL::default();
+                    let label = if self.label.is_null() {
+                        if unsafe {
+                            InitializeAcl(
+                                &mut empty,
+                                std::mem::size_of::<ACL>() as u32,
+                                ACL_REVISION,
+                            )
+                        } == 0
+                        {
+                            return Err(phase(
+                                &format!("{stage}: 空の整合性ラベルを初期化"),
+                                io::Error::last_os_error(),
+                            ));
+                        }
+                        &empty as *const ACL
+                    } else {
+                        self.label
+                    };
+                    apply(
+                        file,
+                        LABEL_SECURITY_INFORMATION,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null(),
+                        label,
+                        "整合性ラベル",
+                    )?;
+                }
             }
-            if !equal_sid(self.group, current.group) {
-                info |= GROUP_SECURITY_INFORMATION;
-                access |= WRITE_OWNER;
-            }
-            if !equal_acl(self.dacl, current.dacl) || self.protected() != current.protected() {
-                info |= DACL_SECURITY_INFORMATION
+
+            if let Some(file) = &dacl {
+                let info = DACL_SECURITY_INFORMATION
                     | if self.protected() {
                         PROTECTED_DACL_SECURITY_INFORMATION
                     } else {
                         UNPROTECTED_DACL_SECURITY_INFORMATION
                     };
-                access |= WRITE_DAC;
-            }
-            if !equal_acl(self.label, current.label) {
-                info |= LABEL_SECURITY_INFORMATION;
-                access |= WRITE_OWNER;
-            }
-            if info == 0 {
-                return Ok(());
-            }
-            // Request only the rights needed on the *staged* file. Do not
-            // enable privileges to modify owner, ACL or integrity labels.
-            let file = OpenOptions::new()
-                .access_mode(access)
-                .open(path)
-                .map_err(|e| phase("一時ファイルのアクセス制御を開く", e))?;
-            let code = unsafe {
-                SetSecurityInfo(
-                    file.as_raw_handle(),
-                    SE_FILE_OBJECT,
-                    info,
-                    self.owner,
-                    self.group,
-                    self.dacl,
-                    self.label,
-                )
-            };
-            if code != 0 {
-                return Err(phase(
-                    "一時ファイルのアクセス制御を設定",
-                    io::Error::from_raw_os_error(code as i32),
-                ));
+                let code = unsafe {
+                    SetSecurityInfo(
+                        file.as_raw_handle(),
+                        SE_FILE_OBJECT,
+                        info,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        self.dacl,
+                        ptr::null(),
+                    )
+                };
+                if code != 0 {
+                    // The documented file-specific named API can handle
+                    // protection/inheritance when the generic handle API
+                    // rejects it. Keep the no-delete-share handle alive to
+                    // prevent a different file from taking its path, and do
+                    // not request backup/restore or SACL privileges.
+                    if code != ERROR_ACCESS_DENIED {
+                        return Err(phase(
+                            &format!("{stage}: DACL を設定 (SetSecurityInfo)"),
+                            io::Error::from_raw_os_error(code as i32),
+                        ));
+                    }
+                    let fallback = unsafe {
+                        SetNamedSecurityInfoW(
+                            wide(path).as_ptr(),
+                            SE_FILE_OBJECT,
+                            info,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            self.dacl,
+                            ptr::null(),
+                        )
+                    };
+                    if fallback != 0 {
+                        return Err(format!("{stage}: DACL を設定 (SetSecurityInfo: {code}, SetNamedSecurityInfoW: {})",
+                            io::Error::from_raw_os_error(fallback as i32)));
+                    }
+                }
             }
             Ok(())
         }
@@ -922,7 +1055,7 @@ pub(super) mod win {
         // named streams and supported file attributes; it does not guarantee
         // the original DACL/owner, so verify them again after staging.
         if let Some(security) = &security {
-            security.apply(temp.path(), &Security::read(temp.as_file())?)?;
+            security.apply(temp.path(), &Security::read(temp.as_file())?, "コピー前")?;
             if !security.equivalent(&Security::read(temp.as_file())?) {
                 return Err(UNSAFE_METADATA.into());
             }
@@ -1004,7 +1137,7 @@ pub(super) mod win {
             return Err(UNSAFE_METADATA.into());
         }
         if let Some(security) = security {
-            security.apply(&temp_path, &Security::read(&file)?)?;
+            security.apply(&temp_path, &Security::read(&file)?, "コピー後")?;
             if !security.equivalent(&Security::read(&file)?) {
                 return Err(UNSAFE_METADATA.into());
             }
