@@ -13,6 +13,9 @@ VM *vm_create(const Program *program, int (*read_char)(void), int (*write_char)(
 // Reset only the instruction cursor and diagnostic. NULL detaches the program
 // and leaves a halted VM with no current instruction, also valid at creation.
 void vm_set_program(VM *vm, const Program *program);
+// Optional flush callback: called with NULL before an output opcode commits.
+// Return 0 on success, nonzero on failure; NULL means the sink is unbuffered.
+void vm_set_output_flush(VM *vm, int (*flush)(void *));
 void vm_destroy(VM *vm);
 VMStatus vm_step(VM *vm);
 const Instruction *vm_instruction(const VM *vm);

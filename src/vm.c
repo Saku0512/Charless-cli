@@ -4,8 +4,8 @@
 
 struct VM {
     const Program *program;
-    size_t pc, depth, capacity;
-    uintptr_t *stack;
+    size_t pc;
+    OperandStack stack;
     uintptr_t variables[MEMORY_SIZE];
     Heap heap;
     Services io;
@@ -17,7 +17,7 @@ VM *vm_create(const Program *program, int (*read_char)(void), int (*write_char)(
     VM *vm = calloc(1, sizeof(*vm));
     if (vm) {
         vm_set_program(vm, program);
-        vm->io = (Services){calloc, free, read_char, write_char};
+        vm->io = (Services){calloc, free, read_char, write_char, NULL};
     }
     return vm;
 }
@@ -29,87 +29,34 @@ void vm_set_program(VM *vm, const Program *program) {
     vm->error = 0;
 }
 
+void vm_set_output_flush(VM *vm, int (*flush)(void *)) {
+    vm->io.flush = flush;
+}
+
 void vm_destroy(VM *vm) {
     if (!vm) return;
     while (vm->heap.head) discard(&vm->io, &vm->heap.head, 0);
     for (size_t i = 0; i < MEMORY_SIZE; ++i) free((void *)vm->variables[i]);
-    for (size_t i = 0; i < vm->depth; ++i) free((void *)vm->stack[i]);
-    free(vm->stack);
+    for (size_t i = 0; i < vm->stack.depth; ++i) free((void *)vm->stack.items[i]);
+    free(vm->stack.items);
     free(vm);
-}
-
-// Match the native %1023s token and its length-prefixed byte decoder.
-static int input_bytes(VM *vm, int op, uintptr_t *arg) {
-    char token[1024];
-    int c;
-    do { c = vm->io.read_char(); } while (space(c));
-    if (c == EOF) return ERR_INPUT;
-    size_t n = 0;
-    while (c != EOF && !space(c)) {
-        token[n++] = (char)c;
-        if (n == sizeof token - 1) break;
-        c = vm->io.read_char();
-    }
-    token[n] = 0;
-    const char *s = token;
-    size_t used = 0;
-    do {
-        if (*s < '1' || *s > '9') return ERR_INPUT;
-        int digits = *s++ - '0', value = 0;
-        while (digits--) {
-            if (*s < '0' || *s > '9') return ERR_INPUT;
-            value = value * 10 + (*s++ - '0');
-        }
-        if (value > 255) return ERR_INPUT;
-        if (op == 100) {
-            *arg = (uintptr_t)value;
-            return *s ? ERR_INPUT : 0;
-        }
-        vm->heap.input[used++] = (char)value;
-    } while (*s);
-    vm->heap.input[used] = 0;
-    return 0;
 }
 
 static int execute(VM *vm, const Instruction *ins, size_t *next) {
     int op = ins->opcode;
-    if (vm->depth < ins->inputs) return ERR_STACK_UNDERFLOW;
-    if (vm->depth == vm->capacity && ins->outputs > ins->inputs) {
-        if (vm->capacity > SIZE_MAX / sizeof(uintptr_t) / 2) return ERR_STACK_OVERFLOW;
-        size_t capacity = vm->capacity ? vm->capacity * 2 : 32;
-        uintptr_t *stack = realloc(vm->stack, capacity * sizeof(*stack));
-        if (!stack) return ERR_MEMORY;
-        vm->stack = stack;
-        vm->capacity = capacity;
-    }
-
     uintptr_t arg = (uintptr_t)&vm->heap;
     switch (op) {
-        case 10:
-            for (size_t i = 0; i < ins->length; ++i)
-                vm->io.write_char((unsigned char)ins->data[i]);
-            return 0;
-        case 210: vm->io.write_char('\n'); return 0;
+        case 10: return write_bytes(&vm->io, (const unsigned char *)ins->data, ins->length);
+        case 210: return write_newline(&vm->io);
         case 700: *next = ins->argument; return 0;
-        case 100: case 102:
-            if (input_bytes(vm, op, &arg)) return ERR_INPUT;
-            break;
         case 500: arg = (uintptr_t)ins->data; break;
         case 510: case 511: arg = (uintptr_t)&vm->variables[ins->argument]; break;
     }
-
-    // The shared runtime expects a downward-growing operand stack, with
-    // a zero slot for pushes. Commit ownership only after a successful call.
-    uintptr_t slots[2] = {0};
-    for (unsigned i = 0; i < ins->inputs; ++i)
-        slots[i] = vm->stack[vm->depth - 1 - i];
-    int err = integer_op(&vm->io, op, slots, arg);
-    if (err) return err;
-    vm->depth -= ins->inputs;
-    if (ins->outputs) vm->stack[vm->depth++] = slots[ins->inputs == 2];
-    if (op == 40) vm->io.write_char((unsigned char)slots[0]);
-    if ((op == 701 && !slots[0]) || (op == 702 && slots[0])) *next = ins->argument;
-    return 0;
+    bool branch = false;
+    int err = stack_step(&vm->io, &vm->stack, op, arg,
+                         ins->inputs, ins->outputs, &branch);
+    if (!err && branch) *next = ins->argument;
+    return err;
 }
 
 VMStatus vm_step(VM *vm) {
@@ -134,7 +81,7 @@ Diagnostic vm_location(const VM *vm) {
 }
 
 size_t vm_depth(const VM *vm) {
-    return vm->depth;
+    return vm->stack.depth;
 }
 
 static size_t decimal(const Integer *n, char *buf, size_t size) {
@@ -151,8 +98,8 @@ static size_t decimal(const Integer *n, char *buf, size_t size) {
 }
 
 size_t vm_stack(const VM *vm, size_t offset, char *buf, size_t size) {
-    if (offset >= vm->depth) return 0;
-    return decimal((Integer *)vm->stack[vm->depth - 1 - offset], buf, size);
+    if (offset >= vm->stack.depth) return 0;
+    return decimal((Integer *)vm->stack.items[vm->stack.depth - 1 - offset], buf, size);
 }
 
 size_t vm_variable(const VM *vm, size_t id, char *buf, size_t size) {

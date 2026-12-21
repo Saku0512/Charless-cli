@@ -1,5 +1,6 @@
 """Check the numeric syntax command on native and VM-only installations."""
 import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -91,6 +92,8 @@ class Check(unittest.TestCase):
             (b"5009901200", b"32005004"),
             (b"123200", b"40001231"),
             (b"5102001", b"39905107"),
+            (b"0102003256200", b"30640108"),
+            (b"0002000102003999200", b"306401014"),
             (b"511200990256200", b"525651110"),
             (b"901200 x", b"39019011"),
             (b"000200123200", b"40001237"),
@@ -106,6 +109,26 @@ class Check(unittest.TestCase):
                     # Use the compiler front end without invoking the assembler.
                     self.invoke("-s", self.source.name, error=error)
                     self.assertEqual(list(self.cwd.iterdir()), [self.source])
+
+    def test_invalid_byte_rejected_by_all_source_commands(self):
+        error = b"306401020"
+        for invalid in (b"3256", b"3999", b"9000000256", b"9999999999"):
+            raw = b"010200265200010200" + invalid + b"200"
+            self.source.write_bytes(raw)
+            for mode in ("63", "64", "66", "72"):
+                with self.subTest(mode=mode, invalid=invalid):
+                    self.invoke(mode, self.source.name, error=error)
+                    self.assertEqual(self.source.read_bytes(), raw)
+            if NATIVE:
+                self.invoke("-s", self.source.name, error=error)
+                self.assertEqual(list(self.cwd.iterdir()), [self.source])
+            # Even an earlier output instruction must not run before validation.
+            with tempfile.TemporaryFile() as stdin:
+                stdin.write(raw + b"\n")
+                stdin.seek(0)
+                proc = self.run_cli("69", stdin=stdin)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(proc.stderr, error + EOL)
 
     def test_arguments(self):
         self.source = self.cwd / "63.63"
@@ -149,13 +172,189 @@ class Check(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), b"000")
         self.assertEqual(list(self.cwd.iterdir()), [self.source])
 
-    @unittest.skipUnless(os.name == "posix", "POSIX file types")
+    def test_readonly_output_aliases(self):
+        valid = b"5002009901200020200"
+        invalid = b"5009901200"
+        collision = b"700200990198200" + b"901200" + b"x" * 171 + b"901200"
+        self.source.write_bytes(valid)
+        alias = self.cwd / "alias.63"
+        os.link(self.source, alias)
+        paths = [self.source, alias]
+        if os.name == "posix":
+            symlink = self.cwd / "symlink.63"
+            symlink.symlink_to(self.source)
+            paths.append(symlink)
+        for path in paths:
+            for mode in ("ab", "r+b"):
+                for command, raw, stdout_error, parse_error, normal in (
+                    ("63", valid, b"", b"", b""),
+                    ("63", invalid, b"32005004", b"32005004", b""),
+                    ("64", valid, b"20060000", b"", b"0000  PUSH 1\n0013  PRINT\n"),
+                    ("64", invalid, b"32005004", b"32005004", b""),
+                    ("66", valid, b"20060000", b"", b"5002009901200\n020200\n"),
+                    ("66", invalid, b"32005004", b"32005004", b""),
+                    ("66", collision, b"47017001", b"47017001", b""),
+                ):
+                    for redirect in ("stdout", "stderr", "merged"):
+                        self.source.write_bytes(raw)
+                        with self.subTest(path=path.name, mode=mode, command=command,
+                                          redirect=redirect, raw=raw[:20]), path.open(mode) as output:
+                            result = subprocess.run(
+                                [str(CLI), command, self.source.name], cwd=self.cwd,
+                                stdout=output if redirect != "stderr" else subprocess.PIPE,
+                                stderr=(subprocess.STDOUT if redirect == "merged" else
+                                        output if redirect == "stderr" else subprocess.PIPE),
+                                timeout=5,
+                            )
+                            error = parse_error if redirect == "stderr" else stdout_error
+                            self.assertEqual(self.source.read_bytes(), raw)
+                            self.assertEqual(result.returncode, int(bool(error)))
+                            if redirect == "stdout":
+                                self.assertEqual(result.stderr, error + EOL if error else b"")
+                            elif redirect == "stderr":
+                                self.assertEqual(result.stdout, normal)
+
+    def test_readonly_argument_errors_preserve_all_candidates(self):
+        self.source.write_bytes(b"000")
+        alias = self.cwd / "alias.txt"
+        os.link(self.source, alias)
+        for command in ("63", "64", "66"):
+            for args, error in (
+                (("-o", self.source.name), b"10050000"),
+                (("missing.63", self.source.name), b"10020000"),
+                ((alias.name,), b"10630000"),
+                ((self.source.name, "-s"), b"10050000"),
+            ):
+                with self.subTest(command=command, args=args):
+                    self.source.write_bytes(b"000")
+                    with alias.open("ab") as err:
+                        result = subprocess.run([str(CLI), command, *args], cwd=self.cwd,
+                                                stdout=subprocess.PIPE, stderr=err, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout), (1, b""))
+                    self.assertEqual(self.source.read_bytes(), b"000")
+                    # The same diagnostic must still reach an independent file.
+                    with tempfile.TemporaryFile() as err:
+                        result = subprocess.run([str(CLI), command, *args], cwd=self.cwd,
+                                                stdout=subprocess.PIPE, stderr=err, timeout=5)
+                        err.seek(0)
+                        self.assertEqual(err.read(), error + EOL)
+                    self.assertEqual(result.returncode, 1)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX unreadable input")
+    def test_readonly_open_errors_preserve_input(self):
+        self.source.write_bytes(b"000")
+        alias = self.cwd / "alias"
+        alias.symlink_to(self.source)
+        self.source.chmod(0o200)
+        try:
+            if os.access(self.source, os.R_OK):
+                self.skipTest("user can read write-only files")
+            for command in ("63", "64", "66"):
+                with self.subTest(command=command), alias.open("ab") as err:
+                    result = subprocess.run([str(CLI), command, self.source.name],
+                                            cwd=self.cwd, stdout=subprocess.PIPE,
+                                            stderr=err, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout), (1, b""))
+        finally:
+            self.source.chmod(0o600)
+        self.assertEqual(self.source.read_bytes(), b"000")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX closed descriptors")
+    def test_readonly_closed_descriptors(self):
+        for command in ("63", "64", "66"):
+            for raw, descriptor in ((b"000", 1), (b"5009901200", 2)):
+                with self.subTest(command=command, raw=raw, descriptor=descriptor):
+                    self.source.write_bytes(raw)
+                    result = subprocess.run([str(CLI), command, self.source.name],
+                                            cwd=self.cwd, capture_output=True, timeout=5,
+                                            preexec_fn=lambda: os.close(descriptor))
+                    success = command == "63" and descriptor == 1
+                    self.assertEqual(result.returncode, 0 if success else 1)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertEqual(result.stderr, b"20050000\n" if descriptor == 1 and not success else b"")
+                    self.assertEqual(self.source.read_bytes(), raw)
+
     def test_input_types(self):
-        pipe = self.cwd / "pipe.63"
-        os.mkfifo(pipe)
-        self.invoke("63", pipe.name, error=b"20040000")
-        self.source.mkdir()
-        self.invoke("63", self.source.name, error=b"20040000")
+        directory = self.cwd / "directory.63"
+        directory.mkdir()
+        paths = [directory]
+        if os.name == "posix":
+            pipe = self.cwd / "pipe.63"
+            os.mkfifo(pipe)
+            link = self.cwd / "link.63"
+            link.symlink_to(pipe)
+            device = self.cwd / "device.63"
+            device.symlink_to("/dev/null")
+            paths.extend((pipe, link, device))
+        commands = [("63",), ("64",), ("66",), ("72",)]
+        if NATIVE:
+            commands.extend(((), ("-s",)))
+        for command in commands:
+            for path in paths:
+                with self.subTest(command=command, path=path.name):
+                    # No writer will ever open the FIFO. run_cli has a strict timeout.
+                    self.invoke(*command, path.name, error=b"20040000")
+        self.assertTrue(directory.is_dir())
+        if os.name == "posix":
+            self.assertTrue(stat.S_ISFIFO(pipe.stat().st_mode))
+            self.assertTrue(link.is_symlink())
+            self.assertTrue(device.is_symlink())
+        self.source.write_bytes(b"000")
+        for command in ("63", "72"):
+            self.invoke(command, self.source.name)
+        if os.name == "posix":
+            regular_link = self.cwd / "regular.63"
+            regular_link.symlink_to(self.source)
+            for command in ("63", "72"):
+                self.invoke(command, regular_link.name)
+        self.assertEqual(self.source.read_bytes(), b"000")
+
+    @unittest.skipUnless(os.name == "nt", "Windows named pipes and devices")
+    def test_windows_non_disk_input(self):
+        import ctypes
+        from ctypes import wintypes
+        import uuid
+
+        # A real named pipe with no client/writer. Never permit a stream read
+        # from it, even if opening the pipe would itself succeed.
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateNamedPipeW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                           wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                           wintypes.DWORD, wintypes.LPVOID]
+        create.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        pipe = r"\\.\pipe\charless-" + uuid.uuid4().hex + ".63"
+        handle = create(pipe, 3, 0, 1, 4096, 4096, 0, None)
+        self.assertNotEqual(handle, ctypes.c_void_p(-1).value)
+        try:
+            commands = [("63",), ("64",), ("66",), ("72",)]
+            if NATIVE:
+                commands.extend(((), ("-s",)))
+            for command in commands:
+                for path in (pipe, "NUL.63"):
+                    with self.subTest(command=command, path=path):
+                        result = self.run_cli(*command, path)
+                        self.assertEqual(result.returncode, 1)
+                        self.assertIn(result.stderr, (b"20010000" + EOL, b"20040000" + EOL))
+        finally:
+            kernel.CloseHandle(handle)
+
+    def test_assembly_input_types(self):
+        if not NATIVE:
+            self.skipTest("native compiler required")
+        directory = self.cwd / "directory.s"
+        directory.mkdir()
+        paths = [directory]
+        if os.name == "posix":
+            pipe = self.cwd / "pipe.s"
+            os.mkfifo(pipe)
+            link = self.cwd / "link.s"
+            link.symlink_to(pipe)
+            paths.extend((pipe, link))
+        for path in paths:
+            with self.subTest(path=path.name):
+                self.invoke(path.name, error=b"20040000")
 
 
 if __name__ == "__main__":

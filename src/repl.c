@@ -42,9 +42,13 @@ static BOOL WINAPI interrupt_console(DWORD event) {
     return TRUE;
 }
 
-static int is_console(int fd) {
+static int is_console(DWORD standard) {
     DWORD mode;
-    return fd >= 0 && GetConsoleMode((HANDLE)_get_osfhandle(fd), &mode);
+    return GetConsoleMode(GetStdHandle(standard), &mode);
+}
+
+static int standard_stream_available(DWORD standard, FILE *stream) {
+    return GetFileType(GetStdHandle(standard)) != FILE_TYPE_UNKNOWN && _fileno(stream) >= 0;
 }
 #else
 enum { SIGNAL_INTERRUPT = 1, TERMINAL_INTERRUPT };
@@ -367,9 +371,9 @@ static int read_value(Line *line, int op) {
     return 0;
 }
 
-// Keep pending bytes within one instruction. A VM output operation may call
-// the callback again after a failure, so latch the first error until vm_step
-// returns. Never flush an interrupted suffix on the next command.
+// Keep pending bytes within one instruction and latch the first failure.
+// For historical REPL interrupt semantics, a started but interrupted print
+// still consumes its operand. A true sink failure leaves it on the stack.
 static struct {
     unsigned char bytes[512];
     size_t used;
@@ -378,7 +382,17 @@ static struct {
 
 static void flush_output(void) {
     size_t sent = 0;
-#ifndef _WIN32
+#ifdef _WIN32
+    static int binary_mode;
+    if (!binary_mode) {
+        if (!standard_stream_available(STD_OUTPUT_HANDLE, stdout) || !prepare_source_output(stdout)) {
+            output.error = ERR_WRITE;
+            output.used = 0;
+            return;
+        }
+        binary_mode = 1;
+    }
+#else
     output.error = prepare_io(STDOUT_FILENO);
     if (output.error) {
         output.used = 0;
@@ -410,10 +424,17 @@ static void flush_output(void) {
 }
 
 static int write_output(int c) {
-    if (output.error) return EOF;
-    output.bytes[output.used++] = (unsigned char)c;
-    if (output.used == sizeof output.bytes) flush_output();
-    return output.error ? EOF : c;
+    if (!output.error) {
+        output.bytes[output.used++] = (unsigned char)c;
+        if (output.used == sizeof output.bytes) flush_output();
+    }
+    return output.error && output.error != ERR_INTERRUPTED ? EOF : c;
+}
+
+static int finish_output(void *unused) {
+    (void)unused;
+    if (output.used && !output.error) flush_output();
+    return output.error && output.error != ERR_INTERRUPTED ? EOF : 0;
 }
 
 // parse_program owns its copy, so runtime data can reuse the source buffer.
@@ -439,7 +460,6 @@ static Diagnostic execute_line(VM *vm, Line *line) {
         }
         VMStatus status = vm_step(vm);
         operand = NULL;
-        if (output.used) flush_output();
         if (output.error) {
             d = output.error == ERR_INTERRUPTED
                 ? (Diagnostic){ERR_INTERRUPTED, ins->opcode, ins->position}
@@ -488,8 +508,9 @@ int run_interactive(int argc) {
     if (argc != 2) fail(ERR_RUN_MODE);
     Line line = {0};
 #ifdef _WIN32
-    line.input_tty = is_console(_fileno(stdin));
-    line.prompt = line.input_tty && is_console(_fileno(stderr));
+    if (!standard_stream_available(STD_INPUT_HANDLE, stdin)) fail(ERR_READ);
+    line.input_tty = is_console(STD_INPUT_HANDLE);
+    line.prompt = line.input_tty && is_console(STD_ERROR_HANDLE);
     if (!line.input_tty && _setmode(_fileno(stdin), _O_BINARY) == -1)
         fail(ERR_READ);
     if (!SetConsoleCtrlHandler(interrupt_console, TRUE)) fail(ERR_READ);
@@ -505,10 +526,11 @@ int run_interactive(int argc) {
 #endif
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGINT, &action, NULL)) fail(ERR_READ);
-#endif
     if (!prepare_source_output(stdout)) fail(ERR_WRITE);
+#endif
 
     VM *vm = vm_create(NULL, read_operand, write_output);
+    if (vm) vm_set_output_flush(vm, finish_output);
     int result = EXIT_SUCCESS;
     for (;;) {
         Diagnostic d = {0};
@@ -524,6 +546,7 @@ int run_interactive(int argc) {
             else if (trimmed(&line, &token) == 2 && !memcmp(token, "63", 2)) {
                 vm_destroy(vm);
                 vm = vm_create(NULL, read_operand, write_output);
+                if (vm) vm_set_output_flush(vm, finish_output);
             } else {
                 d = execute_line(vm, &line);
             }

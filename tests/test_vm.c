@@ -5,12 +5,21 @@
 static const char *input;
 static char output[32];
 static size_t used;
+static int reject_write;
+static int flush_calls;
 
 static int read_byte(void) { return *input ? (unsigned char)*input++ : EOF; }
 static int write_byte(int c) {
+    if (reject_write && !--reject_write) return EOF;
     assert(used < sizeof output);
     output[used++] = (char)c;
     return c;
+}
+
+static int reject_flush(void *unused) {
+    (void)unused;
+    ++flush_calls;
+    return EOF;
 }
 
 int main(void) {
@@ -90,5 +99,50 @@ int main(void) {
     assert(used == 3 && !memcmp(output, "42\n", 3));
     vm_destroy(a);
     free_program(&next);
+    // Output failure must not release the operand or advance the instruction.
+    const char *programs[] = {
+        "50020099042200020200", "50020099065200040200", "102200030200",
+        "010200265200", "210200"
+    };
+    const char *values[] = {"42", "65", "4294967296", NULL, NULL};
+    for (size_t i = 0; i < sizeof programs / sizeof programs[0]; ++i) {
+        assert(!parse_program(&p, programs[i]).code);
+        // Fail at the first write, the second write (where present), or flush.
+        for (int point = 0; point <= (i == 0 || i == 2 ? 2 : 1); ++point) {
+            input = "265";
+            used = 0;
+            flush_calls = 0;
+            reject_write = point;
+            a = vm_create(&p, read_byte, write_byte);
+            assert(a);
+            vm_set_output_flush(a, reject_flush);
+            if (values[i]) assert(vm_step(a) == VM_RUNNING);
+            Diagnostic before = vm_location(a);
+            assert(vm_step(a) == VM_ERROR);
+            Diagnostic after = vm_location(a);
+            assert(after.code == ERR_WRITE && before.opcode == after.opcode &&
+                   before.position == after.position);
+            assert(flush_calls == !point);
+            if (point) assert(used == (size_t)point - 1);
+            assert(vm_depth(a) == (values[i] != NULL));
+            if (values[i]) {
+                assert(vm_stack(a, 0, buffer, sizeof buffer) && !strcmp(buffer, values[i]));
+            }
+            if (i == 2) assert(vm_cell(a, 1ULL << 32, buffer, sizeof buffer) && !strcmp(buffer, "65"));
+            vm_destroy(a);
+        }
+        free_program(&p);
+        reject_write = 0;
+    }
+    // An empty PRINT_STRING emits no bytes and must not flush a closed sink.
+    assert(!parse_program(&p, "010200200").code);
+    a = vm_create(&p, read_byte, write_byte);
+    assert(a);
+    flush_calls = 0;
+    vm_set_output_flush(a, reject_flush);
+    assert(vm_step(a) == VM_RUNNING && !flush_calls);
+    assert(vm_step(a) == VM_HALTED);
+    vm_destroy(a);
+    free_program(&p);
     puts("All VM step tests passed!");
 }

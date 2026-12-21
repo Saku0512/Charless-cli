@@ -118,11 +118,13 @@ static int read_string(Parser *p) {
         if (*p->cursor < '1' || *p->cursor > '9')
             return error_at(p, ERR_CHAR_LENGTH, position(p));
         int digits = *p->cursor++ - '0', value = 0;
+        size_t value_position = position(p);
         while (digits--) {
             if (!isdigit((unsigned char)*p->cursor))
                 return error_at(p, ERR_DIGIT, position(p));
             value = value * 10 + (*p->cursor++ - '0');
         }
+        if (value > 255) return error_at(p, ERR_LITERAL_RANGE, value_position);
         *out++ = (char)(unsigned char)value;
     }
     p->current->length = (size_t)(out - p->current->data);

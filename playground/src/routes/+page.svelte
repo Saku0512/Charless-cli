@@ -114,6 +114,7 @@
     expanded = false;
   let timer: ReturnType<typeof setTimeout>;
   let saved = source;
+  let openGeneration = 0;
   $: modified = source !== saved;
   $: executing = ['starting', 'running', 'waiting'].includes(status);
   $: paused = status === 'paused' || status === 'breakpoint';
@@ -174,6 +175,7 @@
       editorHost,
       source,
       (next) => {
+        if (!desktop) invalidateOpen();
         source = next;
         reset(true);
       },
@@ -186,11 +188,13 @@
     );
   }
 
-  async function safeToReplace() {
-    if (!modified) return true;
-    return desktop
-      ? await invoke<boolean>('discard_changes')
-      : confirm('保存していない編集内容を破棄しますか？');
+  function invalidateOpen() {
+    // A newer selection, cancellation or edit supersedes a pending Web read.
+    return ++openGeneration;
+  }
+
+  function safeToReplaceWeb() {
+    return source === saved || confirm('保存していない編集内容を破棄しますか？');
   }
 
   function loadFile(next: SourceFile) {
@@ -205,11 +209,18 @@
 
   async function replace(next?: SourceFile) {
     if (busy) return;
+    if (!desktop) {
+      invalidateOpen();
+      if (next && safeToReplaceWeb()) loadFile(next);
+      return;
+    }
     busy = true;
     try {
-      if (!(await safeToReplace())) return;
-      if (next) loadFile(next);
-      else {
+      if (source !== saved && !(await invoke<boolean>('discard_changes'))) return;
+      if (next) {
+        await invoke('close_document');
+        loadFile(next);
+      } else {
         const picked = await invoke<[string, string] | null>('open_document');
         if (picked) loadFile({ name: picked[0], source: picked[1], local: true });
       }
@@ -233,14 +244,23 @@
     }, 2200);
   }
 
+  function chooseFile() {
+    if (desktop) return replace();
+    invalidateOpen();
+    upload.click();
+  }
+
   async function open() {
+    if (desktop) return;
+    const request = invalidateOpen();
     const picked = upload.files?.[0];
     upload.value = '';
     if (!picked) return;
     try {
-      await replace(await openSource(picked));
+      const next = await openSource(picked);
+      if (request === openGeneration && safeToReplaceWeb()) loadFile(next);
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err));
+      if (request === openGeneration) notify(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -268,9 +288,14 @@
       }
       return;
     }
-    saveSource(file.name, source);
-    saved = source;
-    notify(file.name + ' をダウンロードしました');
+    invalidateOpen();
+    try {
+      saveSource(file.name, source);
+      saved = source;
+      notify(file.name + ' をダウンロードしました');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err));
+    }
   }
 
   async function copy(text: string, target: 'source' | 'output') {
@@ -459,6 +484,7 @@
     mountEditor();
     run();
     return () => {
+      invalidateOpen();
       stop();
       editor.destroy();
       clearTimeout(timer);
@@ -543,13 +569,13 @@
         </div>
       </details>
       <div class="files">
-        <input hidden type="file" accept=".63" bind:this={upload} on:change={open} />
+        <input hidden type="file" accept=".63" bind:this={upload} on:change={open} on:cancel={invalidateOpen} />
         {#if desktop}
           <button title="新規作成" disabled={busy} on:click={newFile}>
             <FilePlus2 size={17} /><span>新規</span>
           </button>
         {/if}
-        <button title="開く" disabled={busy} on:click={() => (desktop ? replace() : upload.click())}>
+        <button title="開く" disabled={busy} on:click={chooseFile}>
           <FolderOpen size={18} /><span>開く</span>
         </button>
         <button title="保存" disabled={busy} on:click={() => save()}>

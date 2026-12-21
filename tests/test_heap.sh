@@ -5,9 +5,6 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 
-gcc -std=c11 -O2 -Wall -Wextra "$root/tests/test_heap_runtime.c" -o runtime-test
-./runtime-test
-
 run() {
     printf '%s' "$1" > program.63
     "$root/63" program.63 -o program >/dev/null

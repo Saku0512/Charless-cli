@@ -155,7 +155,7 @@ function completedSource(source: string, caret: number, opcode: string, alternat
 
 test('部分文字列命令を元に戻す補完は完全な長さ付き引数を変更しない', async () => {
   for (const original of ['01020040001200', '0102003210200', '010200210200',
-    '010200297298210200', '01020032003990200']) {
+    '010200297298210200', '010200320040099200']) {
     assert.equal(await checkSource(cli, original, new AbortController().signal), undefined, original);
     const partial = original.slice(0, 2) + original.slice(3);
     const result = completedSource(partial, 2, '010');
@@ -167,7 +167,7 @@ test('部分文字列命令を元に戻す補完は完全な長さ付き引数�
 test('1桁まで削った文字列命令を復元しても元の引数が重複しない', async () => {
   for (const original of [
     '010200297298200', '010200210200', '010200200', '01020040001200',
-    '01020010200020200', '0102009900000000200', '020200010200297298200210200',
+    '01020010200020200', '0102009000000000200', '020200010200297298200210200',
   ]) {
     const start = original.startsWith('020200') ? 6 : 0;
     const partial = original.slice(0, start + 1) + original.slice(start + 3);
@@ -195,6 +195,27 @@ test('代替境界が元の後続命令の途中に食い込む場合は採用�
   }
 });
 
+test('範囲内の文字列を別命令に変換しても後続の逆アセンブルを維持する', async () => {
+  for (const suffix of ['020200', '5002009901200', '000200', '020200\n210200', '020200901200900200 x901200']) {
+    const original = '0102009000000255200' + suffix;
+    const partial = original.slice(0, 2) + original.slice(3);
+    const result = completedSource(partial, 1, '020');
+    assert.equal(result, '020200' + suffix);
+    const directory = await mkdtemp(join(tmpdir(), 'charless-boundary-'));
+    try {
+      const file = join(directory, 'sample.63');
+      await writeFile(file, original);
+      const before = execFileSync(cli, ['64', file], { encoding: 'utf8' }).trim().split(/\r?\n/);
+      await writeFile(file, result);
+      const after = execFileSync(cli, ['64', file], { encoding: 'utf8' }).trim().split(/\r?\n/);
+      assert.deepEqual(after.slice(1).map((line) => line.replace(/^\d+\s+/, '')),
+        before.slice(1).map((line) => line.replace(/^\d+\s+/, '')));
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+});
+
 test('同じEOFへ到達するコメントでも確定済みの後続命令は隠さない', async () => {
   for (const [field, suffix] of [
     ...['020200', '5002009901200', '000200', '020200\n210200', '020200999200'].map((suffix) => ['6900200', suffix]),
@@ -203,34 +224,23 @@ test('同じEOFへ到達するコメントでも確定済みの後続命令は�
     const original = '010200' + field + '200' + suffix;
     const partial = original.slice(0, 2) + original.slice(3);
     const diagnosis = await checkSource(cli, original, new AbortController().signal);
-    if (suffix.endsWith('999200')) assert(diagnosis); else assert.equal(diagnosis, undefined);
+    assert.equal(diagnosis?.code, '3064', original);
     assert.equal(completedSource(partial, 1, '010'), original);
     const result = completedSource(partial, 1, '020');
     assert.equal(result, '020200' + suffix);
-    if (!diagnosis) {
-      const directory = await mkdtemp(join(tmpdir(), 'charless-boundary-'));
-      try {
-        const file = join(directory, 'sample.63');
-        await writeFile(file, original);
-        const before = execFileSync(cli, ['64', file], { encoding: 'utf8' }).trim().split(/\r?\n/);
-        await writeFile(file, result);
-        const after = execFileSync(cli, ['64', file], { encoding: 'utf8' }).trim().split(/\r?\n/);
-        // Compare the native listing without the intentionally moved addresses.
-        assert.deepEqual(after.slice(1).map((line) => line.replace(/^\d+\s+/, '')),
-          before.slice(1).map((line) => line.replace(/^\d+\s+/, '')));
-      } finally {
-        await rm(directory, { recursive: true, force: true });
-      }
-    }
+    if (suffix.endsWith('999200')) assert.equal((await checkSource(cli, result, new AbortController().signal))?.code, '4000');
+    else assert.equal(await checkSource(cli, result, new AbortController().signal), undefined);
     assert(!completionEdits(scan(partial), 1).some((edit) => edit.alternative), partial);
   }
 });
 
+// Keep these overlap fixtures lexically intact even though their original byte
+// values are now diagnosed by the CLI. Completion must not rewrite user data.
 test('文字列内の範囲外の変数IDや未検証ジャンプを後続命令と誤認しない', async () => {
   for (const opcode of ['510', '511', '700', '701', '702']) {
     const original = '0102009' + opcode + '200990256200';
     const partial = original.slice(0, 2) + original.slice(3);
-    assert.equal(await checkSource(cli, original, new AbortController().signal), undefined, original);
+    assert.equal((await checkSource(cli, original, new AbortController().signal))?.code, '3064', original);
     assert.equal(completedSource(partial, 1, '010'), original);
     assert.equal(completedSource(partial, 1, '020'), '020200', partial);
     assert(!completionEdits(scan(partial), 1).some((edit) => edit.alternative), partial);
@@ -297,7 +307,7 @@ test('区切り欠落時に文字コードが命令番号と重なる場合も�
 test('区切りを欠いた暫定010と1桁prefixの両方の文字列を復元できる', async () => {
   for (const previous of ['', '020200', '901200x901200']) {
     for (const suffix of ['', '020200', '5002009901200']) {
-      for (const body of ['297200', '297298200', '210200', '9900000000200']) {
+      for (const body of ['297200', '297298200', '210200', '9000000000200']) {
         // 10 is a length-one NUL character, not necessarily part of 010.
         const source = previous + '010' + body + suffix;
         const expected = previous + '01020010' + body + suffix;
@@ -374,7 +384,7 @@ test('区切り欠落の直接の後続候補が不正なら完全な文字列�
     const suffix = '020200';
     const source = prefix + body + suffix;
     assert.equal(completedSource(source, prefix.length, '010'), '010200' + body + suffix);
-    assert.equal(await checkSource(cli, '010200' + body + suffix, new AbortController().signal), undefined);
+    assert.equal((await checkSource(cli, '010200' + body + suffix, new AbortController().signal))?.code, '3064');
     const edits = completionEdits(scan(source), prefix.length);
     const raw = edits.find((edit) => edit.instruction[0] === '010' && edit.unverified);
     assert(raw?.alternative);
@@ -389,7 +399,7 @@ test('区切り欠落でも直接のコメント候補に確定した後続命�
   for (const prefix of ['0', '01']) {
     const source = prefix + body + suffix;
     assert.equal(completedSource(source, prefix.length, '010'), '010200' + body + suffix);
-    assert.equal(await checkSource(cli, '010200' + body + suffix, new AbortController().signal), undefined);
+    assert.equal((await checkSource(cli, '010200' + body + suffix, new AbortController().signal))?.code, '3064');
     if (prefix === '0') assert.equal(completedSource(source, 1, '020'), '020200' + suffix);
     assert(!completionEdits(scan(source), prefix.length).some((edit) => edit.alternative), source);
   }
@@ -505,10 +515,10 @@ test('後続命令のさらに後に別の構文エラーがあっても無関�
   }
 });
 
-test('有効な文字列とエラーの残る後続入力の両解釈を明示的に区別する', async () => {
+test('字句上完全な文字列とエラーの残る後続入力の両解釈を明示的に区別する', async () => {
   const source = '012005002009901200999200';
   const literal = '0102005002009901200999200';
-  assert.equal(await checkSource(cli, literal, new AbortController().signal), undefined);
+  assert.equal((await checkSource(cli, literal, new AbortController().signal))?.code, '3064');
   assert.equal(completedSource(source, 1, '010'), literal);
   assert.equal(completedSource(source, 1, '020'), '020200');
   assert.equal(completedSource(source, 1, '020', true), '0202005002009901200999200');
@@ -823,7 +833,7 @@ test('連続する区切りなしHALTの直前に入力したprefixは完全な�
 
 test('局所的に完全な命令と欠落した文字列区切りが重なる場合も妥当な復元を選択できる', async () => {
   for (const [body, suffix] of [['10200', '8052007012009900200'],
-    ['40200297200', ''], ['10200', '60020001020018284550993200']] as const) {
+    ['40200297200', ''], ['10200', '6002000102004016030989000000120200']] as const) {
     const source = '0' + body + suffix;
     // The greedy first command is complete, but the remainder is malformed.
     assert(await checkSource(cli, source, new AbortController().signal), source);
@@ -852,7 +862,7 @@ test('固定seedの複数命令・複数文字フィールドで補完の境界�
     const fields = 1 + random(8);
     for (let i = 0; i < fields; i++) {
       const width = 1 + random(9);
-      const digits = String(random(10 ** Math.min(width, 8))).padStart(width, '0');
+      const digits = String(random(Math.min(10 ** width, 256))).padStart(width, '0');
       // 200 is reserved at a field boundary.
       value += width === 2 && digits === '00' ? '201' : String(width) + digits;
     }
@@ -979,7 +989,7 @@ test('固定seedの数値区切り欠落と後続命令をネイティブCLIで�
     let value = '';
     for (let i = 1 + random(4); i > 0; i--) {
       const width = 1 + random(9);
-      const digits = String(random(10 ** Math.min(width, 8))).padStart(width, '0');
+      const digits = String(random(Math.min(10 ** width, 256))).padStart(width, '0');
       value += width === 2 && digits === '00' ? '201' : String(width) + digits;
     }
     return value + '200';

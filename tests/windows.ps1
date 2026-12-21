@@ -64,6 +64,8 @@ try {
     if ($LASTEXITCODE) { throw 'Disassembly tests failed' }
     & $python "$PSScriptRoot\test_repl.py" $cc
     if ($LASTEXITCODE) { throw 'Interactive tests failed' }
+    & $python "$PSScriptRoot\test_runtime_io.py" $cc --native
+    if ($LASTEXITCODE) { throw 'Runtime byte I/O tests failed' }
     & $python "$PSScriptRoot\test_format.py" $cc
     if ($LASTEXITCODE) { throw 'Formatter tests failed' }
     $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Charless.lnk'

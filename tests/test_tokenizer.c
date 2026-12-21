@@ -42,6 +42,15 @@ int main(void) {
     assert(!parse_program(&p, "70020099015200\n000").code);
     assert(p.items[0].argument == 1 && p.items[1].position == 16);
     free_program(&p);
+    // PRINT_STRING encodes bytes, not integers modulo 256.
+    assert(!parse_program(&p, "0102001032559000000255200").code);
+    assert(p.items[0].length == 3);
+    assert(!memcmp(p.items[0].data, "\0\xff\xff", 3));
+    free_program(&p);
+    invalid("0102003256200", ERR_LITERAL_RANGE, 10, 8);
+    invalid("0102003999200", ERR_LITERAL_RANGE, 10, 8);
+    invalid("0102009999999999200", ERR_LITERAL_RANGE, 10, 8);
+    invalid("01020029740256200", ERR_LITERAL_RANGE, 10, 11);
     invalid("01900200comment200", ERR_COMMENT, 0, 3);
     invalid("01901200comment901200200", ERR_COMMENT, 0, 3);
     invalid("01200", ERR_OPCODE_LENGTH, 0, 3);

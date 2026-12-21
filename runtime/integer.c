@@ -16,6 +16,7 @@ typedef struct {
     void (CRT *release)(void *);
     int (CRT *read_char)(void);
     int (CRT *write_char)(int);
+    int (CRT *flush)(void *); // optional; native passes fflush(NULL)
 } Services;
 
 // Each stack slot and initialized variable owns its value. Decimal digits
@@ -60,6 +61,25 @@ static uintptr_t low_word(const Integer *n) {
     uintptr_t word = 0;
     for (size_t i = n->len; i; --i) word = word * 10 + n->digit[i - 1];
     return n->negative ? 0 - word : word;
+}
+
+// Commit an output instruction only after its complete byte sequence and
+// any buffered bytes reach the sink. A callback without buffering may leave
+// flush unset (e.g. the browser worker).
+static int finish_output(const Services *io) {
+    return io->flush && io->flush(NULL) != 0 ? ERR_WRITE : 0;
+}
+
+static int write_bytes(const Services *io, const unsigned char *data, size_t len) {
+    if (!len) return 0; // An empty literal does not use the output device.
+    for (size_t i = 0; i < len; ++i)
+        if (io->write_char(data[i]) == EOF) return ERR_WRITE;
+    return finish_output(io);
+}
+
+static int write_newline(const Services *io) {
+    if (io->write_char('\n') == EOF) return ERR_WRITE;
+    return finish_output(io);
 }
 
 #include "heap.h"
@@ -223,11 +243,7 @@ static Integer *binary(const Services *io, int op, Integer *a, Integer *b) {
     return from_word(io, value);
 }
 
-// Internal SysV calling convention on both targets. Only calls through
-// Services cross into the platform CRT. The emitter handles stack depth.
-#ifndef CHARLESS_PORTABLE
-__attribute__((section(".text.entry")))
-#endif
+// The operand slots are topmost first. On failure no value ownership changes.
 int integer_op(const Services *io, int op, uintptr_t *top, uintptr_t arg) {
     Integer *b = (Integer *)top[0];
     Integer *n = NULL;
@@ -247,12 +263,16 @@ int integer_op(const Services *io, int op, uintptr_t *top, uintptr_t arg) {
         }
         case 511: n = copy(io, (Integer *)*(uintptr_t *)arg); break;
         case 20:
-            if (b->negative) io->write_char('-');
-            if (!b->len) io->write_char('0');
-            for (size_t i = b->len; i; --i) io->write_char('0' + b->digit[i-1]);
-            io->write_char('\n');
+            if (b->negative && io->write_char('-') == EOF) return ERR_WRITE;
+            if (!b->len && io->write_char('0') == EOF) return ERR_WRITE;
+            for (size_t i = b->len; i; --i)
+                if (io->write_char('0' + b->digit[i-1]) == EOF) return ERR_WRITE;
+            if (write_newline(io)) return ERR_WRITE;
             break;
-        case 40: *top = low_word(b); break;
+        case 40:
+            if (io->write_char((unsigned char)low_word(b)) == EOF || finish_output(io))
+                return ERR_WRITE;
+            break;
         case 701: case 702: *top = b->len != 0; break;
         case 501: break;
         case 600: case 601: case 602: case 603: case 604:
@@ -280,3 +300,105 @@ int integer_op(const Services *io, int op, uintptr_t *top, uintptr_t arg) {
     *top = (uintptr_t)n;
     return 0;
 }
+
+// Decode a complete whitespace-delimited encoded token by byte count, not
+// C-string length. A raw NUL is invalid; the encoded byte 10 is valid.
+// Even an overlong token is consumed to its real delimiter.
+static int read_bytes(const Services *io, int op, uintptr_t *arg) {
+    unsigned char token[1023];
+    size_t n = 0;
+    bool overflow = false;
+    int c;
+    do { c = io->read_char(); } while (space(c));
+    if (c == EOF) return ERR_INPUT;
+    while (c != EOF && !space(c)) {
+        if (n < sizeof token) token[n++] = (unsigned char)c;
+        else overflow = true;
+        c = io->read_char();
+    }
+    if (overflow) return ERR_INPUT;
+
+    size_t pos = 0, used = 0;
+    Heap *heap = (Heap *)*arg;
+    while (pos < n) {
+        int digits = token[pos++] - '0';
+        if (digits < 1 || digits > 9 || (size_t)digits > n - pos)
+            return ERR_INPUT;
+        unsigned value = 0;
+        while (digits--) {
+            int d = token[pos++] - '0';
+            if (d < 0 || d > 9) return ERR_INPUT;
+            value = value * 10 + (unsigned)d;
+        }
+        if (value > 255) return ERR_INPUT;
+        if (op == 100) {
+            if (pos != n) return ERR_INPUT;
+            *arg = value;
+            return 0;
+        }
+        heap->input[used++] = (char)value;
+    }
+    heap->input[used] = 0;
+    return 0;
+}
+
+// Both execution engines grow their operand stack on the heap. Host stack
+// depth is now independent of the number of Charless values in the program.
+typedef struct {
+    uintptr_t *items;
+    size_t depth, capacity;
+} OperandStack;
+
+static int stack_reserve(const Services *io, OperandStack *stack) {
+    if (stack->depth < stack->capacity) return 0;
+    if (stack->capacity > SIZE_MAX / sizeof(uintptr_t) / 2)
+        return ERR_STACK_OVERFLOW;
+    size_t capacity = stack->capacity ? stack->capacity * 2 : 32;
+    uintptr_t *items = io->allocate(capacity, sizeof(*items));
+    if (!items) return ERR_MEMORY;
+    for (size_t i = 0; i < stack->depth; ++i) items[i] = stack->items[i];
+    io->release(stack->items);
+    stack->items = items;
+    stack->capacity = capacity;
+    return 0;
+}
+
+// The shared numeric runtime expects a zero slot for a push. Work on local
+// slots and only commit them to the main operand stack after a successful call.
+static int stack_step(const Services *io, OperandStack *stack, int op,
+                      uintptr_t arg, unsigned inputs, unsigned outputs, bool *branch) {
+    if (stack->depth < inputs) return ERR_STACK_UNDERFLOW;
+    if (outputs > inputs) {
+        int err = stack_reserve(io, stack);
+        if (err) return err;
+    }
+    if (op == 100 || op == 102) {
+        int err = read_bytes(io, op, &arg);
+        if (err) return err;
+    }
+    uintptr_t slots[2] = {0};
+    for (unsigned i = 0; i < inputs; ++i)
+        slots[i] = stack->items[stack->depth - 1 - i];
+    int err = integer_op(io, op, slots, arg);
+    if (err) return err;
+    stack->depth -= inputs;
+    if (outputs) stack->items[stack->depth++] = slots[inputs == 2];
+    *branch = (op == 701 && !slots[0]) || (op == 702 && slots[0]);
+    return 0;
+}
+
+#ifndef CHARLESS_PORTABLE
+_Static_assert(sizeof(OperandStack) == 24, "operand state layout must match the emitter");
+// Internal SysV ABI on both targets. The emitted code supplies stack effects
+// from the parsed instruction; 010 instead supplies its byte length in outputs.
+// Return -1 for a taken branch, 0 for success, or a positive diagnostic code.
+__attribute__((section(".text.entry")))
+int native_op(const Services *io, int op, OperandStack *stack, uintptr_t arg,
+              unsigned inputs, size_t outputs) {
+    if (op == 10) return write_bytes(io, (const unsigned char *)arg, outputs);
+    if (op == 210) return write_newline(io);
+    bool branch = false;
+    int err = stack_step(io, stack, op, arg, inputs, (unsigned)outputs, &branch);
+    return err ? err : branch ? -1 : 0;
+}
+#endif
