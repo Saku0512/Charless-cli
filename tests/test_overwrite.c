@@ -1,6 +1,19 @@
 // Exercise the real publication path without timing two processes or adding
 // fault-injection options to the installed CLI.
+#ifdef __linux__
+#define _GNU_SOURCE
+#elif defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
+#define _POSIX_C_SOURCE 200809L
+#include <unistd.h>
+#include <dirent.h>
+// glibc expands this definition while including unistd.h.
+#undef _DEFAULT_SOURCE
+static int stage_fsync(int fd);
+#define fsync stage_fsync
 #include "../src/overwrite.c"
+#undef fsync
 #include "test_assert.h"
 #include <sys/mman.h>
 #ifdef __linux__
@@ -8,7 +21,40 @@
 #include <sys/ioctl.h>
 #endif
 
-static void check_edit(int dir, size_t offset) {
+// Intercept staging fsync after all bytes have been written. Mutating the
+// directory in-process avoids scheduling races and works without LD_PRELOAD.
+static int attack_dir = -1;
+static char substitute[32];
+static const char *redirect_link, *redirect_target;
+static int stage_fsync(int fd) {
+    int result = fsync(fd);
+    if (result != 0) return result;
+    if (attack_dir >= 0) {
+        DIR *listing = fdopendir(dup(attack_dir));
+        assert(listing);
+        rewinddir(listing);
+        struct dirent *entry;
+        while ((entry = readdir(listing))) {
+            if (!strncmp(entry->d_name, ".63-", 4)) {
+                assert(strlen(entry->d_name) < sizeof substitute);
+                strcpy(substitute, entry->d_name);
+                break;
+            }
+        }
+        assert(closedir(listing) == 0 && *substitute);
+        assert(renameat(attack_dir, substitute, attack_dir, "moved") == 0);
+        int foreign = openat(attack_dir, substitute, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        assert(foreign >= 0 && write(foreign, "foreign", 7) == 7 && close(foreign) == 0);
+        attack_dir = -1;
+    }
+    if (redirect_link) {
+        assert(unlink(redirect_link) == 0 && symlink(redirect_target, redirect_link) == 0);
+        redirect_link = NULL;
+    }
+    return result;
+}
+
+static void check_edit(int dir, const char *parent, size_t offset) {
     const char *name = "input.63";
     int fd = openat(dir, name, O_RDWR | O_CREAT | O_EXCL, 0600);
     assert(fd >= 0);
@@ -27,7 +73,7 @@ static void check_edit(int dir, size_t offset) {
     // mapped write. Only the comparison with the parsed bytes can catch this.
     struct stat current, after;
     assert(fstat(fd, &current) == 0);
-    assert(publish(dir, name, fd, &current, snapshot, output) == ERR_UNSAFE_REPLACE);
+    assert(publish(dir, parent, name, fd, &current, snapshot, output) == ERR_UNSAFE_REPLACE);
     assert(fstatat(dir, name, &after, 0) == 0 && after.st_ino == current.st_ino);
     raw[offset] = '0';
     assert(!memcmp(view, raw, sizeof raw));
@@ -36,6 +82,71 @@ static void check_edit(int dir, size_t offset) {
     assert(munmap(view, sizeof raw) == 0);
     assert(close(fd) == 0);
     assert(unlinkat(dir, name, 0) == 0);
+}
+
+static void check_replaced_stage(int dir, const char *parent) {
+    const char *name = "input.63";
+    int fd = openat(dir, name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && write(fd, "210200000", 9) == 9);
+    struct stat original;
+    assert(fstat(fd, &original) == 0);
+    char *snapshot, *output = format_source(fdopen(dup(fd), "rb"), &snapshot);
+    assert(output && snapshot);
+    attack_dir = dir;
+    *substitute = 0;
+    assert(publish(dir, parent, name, fd, &original, snapshot, output) == ERR_UNSAFE_REPLACE);
+    assert(attack_dir < 0 && *substitute);
+    int foreign = openat(dir, substitute, O_RDONLY);
+    char data[8];
+    assert(foreign >= 0 && read(foreign, data, sizeof data) == 7 && !memcmp(data, "foreign", 7));
+    assert(close(foreign) == 0);
+    struct stat now;
+    assert(fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) == 0 &&
+           now.st_dev == original.st_dev && now.st_ino == original.st_ino);
+    assert(lseek(fd, 0, SEEK_SET) == 0);
+    FILE *source = fdopen(dup(fd), "rb");
+    assert(source && source_matches(source, snapshot) && fclose(source) == 0);
+    free(snapshot);
+    free(output);
+    assert(close(fd) == 0);
+    assert(unlinkat(dir, substitute, 0) == 0 && unlinkat(dir, "moved", 0) == 0);
+    assert(unlinkat(dir, name, 0) == 0);
+}
+
+static void check_redirected_parent(int dir, const char *parent) {
+    const char *name = "input.63";
+    char alias[128], alternate[128];
+    assert(snprintf(alias, sizeof alias, "%s/alias", parent) > 0);
+    assert(snprintf(alternate, sizeof alternate, "%s/alternate", parent) > 0);
+    // Relative symlink targets are evaluated from the alias location.
+    assert(mkdir(alternate, 0700) == 0 && symlink(".", alias) == 0);
+    int fd = openat(dir, name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && write(fd, "210200000", 9) == 9);
+    int other = openat(dir, "alternate/input.63", O_RDWR | O_CREAT | O_EXCL, 0600);
+    assert(other >= 0 && write(other, "210200000", 9) == 9);
+    struct stat original;
+    assert(fstat(fd, &original) == 0);
+    char *snapshot, *output = format_source(fdopen(dup(fd), "rb"), &snapshot);
+    assert(output && snapshot);
+    redirect_link = alias;
+    redirect_target = "alternate";
+    assert(publish(dir, alias, name, fd, &original, snapshot, output) == ERR_UNSAFE_REPLACE);
+    assert(!redirect_link);
+    struct stat now, previous_other;
+    assert(fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) == 0 &&
+           now.st_dev == original.st_dev && now.st_ino == original.st_ino);
+    assert(fstat(other, &previous_other) == 0 &&
+           fstatat(dir, "alternate/input.63", &now, AT_SYMLINK_NOFOLLOW) == 0 &&
+           now.st_dev == previous_other.st_dev && now.st_ino == previous_other.st_ino);
+    assert(lseek(fd, 0, SEEK_SET) == 0 && lseek(other, 0, SEEK_SET) == 0);
+    FILE *a = fdopen(dup(fd), "rb"), *b = fdopen(dup(other), "rb");
+    assert(a && b && source_matches(a, snapshot) && source_matches(b, snapshot));
+    assert(fclose(a) == 0 && fclose(b) == 0);
+    free(snapshot);
+    free(output);
+    assert(close(fd) == 0 && close(other) == 0);
+    assert(unlinkat(dir, name, 0) == 0 && unlinkat(dir, "alternate/input.63", 0) == 0);
+    assert(unlink(alias) == 0 && rmdir(alternate) == 0);
 }
 
 #ifdef __linux__
@@ -79,9 +190,11 @@ int main(void) {
     assert(mkdtemp(path));
     int dir = open(path, O_RDONLY | O_DIRECTORY);
     assert(dir >= 0);
-    check_edit(dir, 0);
-    check_edit(dir, 8192);
-    check_edit(dir, 16384);
+    check_edit(dir, path, 0);
+    check_edit(dir, path, 8192);
+    check_edit(dir, path, 16384);
+    check_replaced_stage(dir, path);
+    check_redirected_parent(dir, path);
 #ifdef __linux__
     for (int i = 0; i < 8; ++i) {
         int bits = (i & 1 ? FS_NODUMP_FL : 0) | (i & 2 ? FS_NOATIME_FL : 0) |

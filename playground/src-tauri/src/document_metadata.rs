@@ -3,10 +3,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
-#[cfg(unix)]
-use tempfile::NamedTempFile;
-#[cfg(unix)]
-pub(super) type StagedFile = NamedTempFile;
 
 use super::Error;
 
@@ -50,23 +46,23 @@ pub(super) fn open_for_save(path: &Path) -> Result<File, Error> {
 }
 
 // No symlink/reparse-point traversal at the staged leaf. This read-only
-// check must also work with a Windows staging handle that denies write/delete
-// sharing and already has DELETE access for the final handle-based rename.
-pub(super) fn open_staged_name(path: &Path) -> Result<File, Error> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path).map_err(message)?;
+// check must also work with a Windows staging handle that denies data and
+// delete sharing and already has DELETE access for the final handle-based
+// rename. Metadata-only access is independent of data sharing.
+#[cfg(windows)]
+pub(super) fn open_staged_name(staged: &StagedFile) -> Result<File, Error> {
+    staged.verify_revision()?;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(staged.path())
+        .map_err(message)?;
     if !file.metadata().map_err(message)?.is_file() {
         return Err(UNSAFE_METADATA.into());
     }
@@ -138,24 +134,6 @@ fn validate(file: &File) -> Result<(), Error> {
 }
 
 #[cfg(unix)]
-pub(super) fn private_directory(parent: &Path) -> Result<tempfile::TempDir, Error> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let dir = tempfile::Builder::new()
-        .prefix(".charless-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(parent)
-        .map_err(message)?;
-    let handle = File::open(dir.path()).map_err(message)?;
-    let meta = handle.metadata().map_err(message)?;
-    if meta.mode() & 0o777 != 0o700 {
-        return Err(UNSAFE_METADATA.into());
-    }
-    #[cfg(target_os = "macos")]
-    macos::verify_private_directory(&handle)?;
-    Ok(dir)
-}
-
-#[cfg(unix)]
 pub(super) fn verify(
     original: &File,
     staged: &File,
@@ -175,51 +153,371 @@ pub(super) fn verify(
 }
 
 #[cfg(unix)]
-pub(super) fn stage(
-    mut temp: NamedTempFile,
-    _path: &Path,
-    original: Option<&File>,
-    source: &str,
-) -> Result<NamedTempFile, Error> {
-    if let Some(original) = original {
-        use std::os::unix::{fs::MetadataExt, io::AsRawFd};
-        let meta = original.metadata().map_err(message)?;
-        let staged = temp.as_file();
-        let current = staged.metadata().map_err(message)?;
-        // Owner/group must be correct before an ACL grants access. A private
-        // directory additionally prevents traversal while metadata is staged.
-        if meta.uid() != current.uid() || meta.gid() != current.gid() {
-            if unsafe { libc::fchown(staged.as_raw_fd(), meta.uid(), meta.gid()) } != 0 {
-                return Err(message(io::Error::last_os_error()));
+mod unix_staging {
+    use super::*;
+    use std::ffi::{CStr, CString};
+    use std::fs::{Metadata, Permissions};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    };
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    const LEAF: &CStr = c"stage";
+
+    fn filename(path: &Path) -> Result<CString, Error> {
+        CString::new(path.file_name().ok_or(UNSAFE_METADATA)?.as_bytes())
+            .map_err(|_| UNSAFE_METADATA.into())
+    }
+
+    fn open_at(
+        dir: &File,
+        name: &CStr,
+        flags: libc::c_int,
+        mode: libc::mode_t,
+    ) -> io::Result<File> {
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                // mode_t is u16 on Darwin; C varargs promote it to int.
+                mode as libc::c_int,
+            )
+        };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    }
+
+    fn directory(path: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(path)
+    }
+
+    fn same(a: &Metadata, b: &Metadata) -> bool {
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+
+    // Match the held inode with a name in the held parent, without following
+    // links. Cleanup must not recursively traverse a substituted directory.
+    fn named(dir: &File, name: &CStr, held: &File) -> bool {
+        let Ok(meta) = held.metadata() else {
+            return false;
+        };
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return false;
+        }
+        let stat = unsafe { stat.assume_init() };
+        stat.st_dev as u64 == meta.dev() && stat.st_ino as u64 == meta.ino()
+    }
+
+    pub(crate) struct PrivateDirectory {
+        file: File,
+        parent: File,
+        parent_path: PathBuf,
+        name: CString,
+        path: PathBuf,
+    }
+
+    impl PrivateDirectory {
+        pub(crate) fn verify_path(&self) -> Result<(), Error> {
+            let meta = self.file.metadata().map_err(message)?;
+            if !meta.is_dir()
+                || meta.uid() != unsafe { libc::geteuid() }
+                || meta.mode() & 0o777 != 0o700
+                || !named(&self.parent, &self.name, &self.file)
+                || !same(
+                    &self.parent.metadata().map_err(message)?,
+                    &directory(&self.parent_path)
+                        .map_err(message)?
+                        .metadata()
+                        .map_err(message)?,
+                )
+            {
+                return Err(UNSAFE_METADATA.into());
+            }
+            #[cfg(target_os = "macos")]
+            macos::verify_private_directory(&self.file)?;
+            Ok(())
+        }
+    }
+
+    impl Drop for PrivateDirectory {
+        fn drop(&mut self) {
+            // The parent can permit directory renames. Remove only the empty,
+            // still-matching directory; never walk a possibly foreign tree.
+            if named(&self.parent, &self.name, &self.file) {
+                unsafe {
+                    libc::unlinkat(
+                        self.parent.as_raw_fd(),
+                        self.name.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    );
+                }
             }
         }
-        #[cfg(target_os = "linux")]
-        linux::copy_inode_flags(original, staged)?;
-        #[cfg(target_os = "macos")]
-        macos::copy_acl(original, staged)?;
     }
-    temp.write_all(source.as_bytes()).map_err(message)?;
-    if let Some(original) = original {
-        let meta = original.metadata().map_err(message)?;
-        let staged = temp.as_file();
-        copy_extended(original, staged)?;
-        staged
-            .set_permissions(meta.permissions())
+
+    pub(crate) fn private_directory(parent: &Path) -> Result<Arc<PrivateDirectory>, Error> {
+        let parent_path = std::path::absolute(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })
+        .map_err(message)?;
+        let parent = directory(&parent_path).map_err(message)?;
+        // Use tempfile only as a random-name generator with cleanup disabled.
+        // All directory/file operations, including publication and cleanup,
+        // are relative to the held descriptors, not to this generated path.
+        let created = tempfile::Builder::new()
+            .prefix(".charless-")
+            .disable_cleanup(true)
+            .make_in(&parent_path, |path| {
+                let name = filename(path).map_err(io::Error::other)?;
+                if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // If this open fails, don't remove an unverified name.
+                open_at(&parent, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+            })
             .map_err(message)?;
-        verify(original, staged, _path, temp.path())?;
+        let (file, path) = created.into_parts();
+        let private = Arc::new(PrivateDirectory {
+            file,
+            parent,
+            name: filename(&path)?,
+            path: path.to_path_buf(),
+            parent_path,
+        });
+        private.verify_path()?;
+        Ok(private)
     }
-    temp.as_file().sync_all().map_err(message)?;
-    Ok(temp)
+
+    pub(crate) struct StagedFile {
+        file: Option<File>,
+        private: Arc<PrivateDirectory>,
+        path: PathBuf,
+        revision: Option<Revision>,
+        fresh: bool,
+    }
+
+    impl StagedFile {
+        pub(crate) fn as_file(&self) -> &File {
+            self.file.as_ref().expect("stage handle")
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn verify_revision(&self) -> Result<(), Error> {
+            let file = self.as_file();
+            if Some(revision(file)?) != self.revision || !named(&self.private.file, LEAF, file) {
+                return Err(UNSAFE_METADATA.into());
+            }
+            if self.fresh {
+                let meta = file.metadata().map_err(message)?;
+                if meta.mode() & 0o7777 != 0o600 || meta.uid() != unsafe { libc::geteuid() } {
+                    return Err(UNSAFE_METADATA.into());
+                }
+                #[cfg(target_os = "macos")]
+                macos::verify_private_directory(file)?;
+            }
+            Ok(())
+        }
+
+        fn cleanup(&self) {
+            if let Some(file) = &self.file {
+                // Even a same-user substitution must not cause us to delete
+                // someone else's file in the staging location.
+                if named(&self.private.file, LEAF, file) {
+                    unsafe {
+                        libc::unlinkat(self.private.file.as_raw_fd(), LEAF.as_ptr(), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for StagedFile {
+        fn drop(&mut self) {
+            self.cleanup();
+        }
+    }
+
+    pub(crate) fn open_staged_name(staged: &StagedFile) -> Result<File, Error> {
+        staged.private.verify_path()?;
+        staged.verify_revision()?;
+        let file = open_at(
+            &staged.private.file,
+            LEAF,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        )
+        .map_err(message)?;
+        if !file.metadata().map_err(message)?.is_file() {
+            return Err(UNSAFE_METADATA.into());
+        }
+        validate(&file)?;
+        Ok(file)
+    }
+
+    pub(crate) fn stage(
+        private: &Arc<PrivateDirectory>,
+        path: &Path,
+        original: Option<&File>,
+        source: &str,
+    ) -> Result<StagedFile, Error> {
+        private.verify_path()?;
+        let file = open_at(
+            &private.file,
+            LEAF,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+        .map_err(message)?;
+        let mut temp = StagedFile {
+            file: Some(file),
+            path: private.path.join("stage"),
+            private: private.clone(),
+            revision: None,
+            fresh: original.is_none(),
+        };
+        let staged = temp.as_file();
+        // Start with exact owner-only mode (even under inherited defaults).
+        staged
+            .set_permissions(Permissions::from_mode(0o600))
+            .map_err(message)?;
+        if let Some(original) = original {
+            let meta = original.metadata().map_err(message)?;
+            let current = staged.metadata().map_err(message)?;
+            // Owner/group must be correct before an ACL grants access. The
+            // held private directory prevents traversal during staging.
+            if meta.uid() != current.uid() || meta.gid() != current.gid() {
+                if unsafe { libc::fchown(staged.as_raw_fd(), meta.uid(), meta.gid()) } != 0 {
+                    return Err(message(io::Error::last_os_error()));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            linux::copy_inode_flags(original, staged)?;
+            #[cfg(target_os = "macos")]
+            macos::copy_acl(original, staged)?;
+        } else {
+            let meta = staged.metadata().map_err(message)?;
+            if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o600 {
+                return Err(UNSAFE_METADATA.into());
+            }
+            #[cfg(target_os = "macos")]
+            macos::verify_private_directory(staged)?;
+        }
+        let mut writer = staged;
+        writer.write_all(source.as_bytes()).map_err(message)?;
+        if let Some(original) = original {
+            let meta = original.metadata().map_err(message)?;
+            copy_extended(original, staged)?;
+            staged
+                .set_permissions(meta.permissions())
+                .map_err(message)?;
+            verify(original, staged, path, temp.path())?;
+        }
+        // Record the intended inode revision *before* flushing. An unrelated
+        // chmod, ACL/xattr edit, or write during fsync is not a new baseline.
+        temp.revision = Some(revision(staged)?);
+        temp.as_file().sync_all().map_err(message)?;
+        temp.verify_revision()?;
+        Ok(temp)
+    }
+
+    // Atomic no-replace rename on the supported platforms, with a hardlink
+    // fallback for filesystems lacking an exclusive rename operation. The
+    // fallback publishes only if the destination name is absent.
+    fn rename_new(dir: &File, parent: &File, name: &CStr) -> io::Result<()> {
+        let a = dir.as_raw_fd();
+        let b = parent.as_raw_fd();
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                a,
+                LEAF.as_ptr(),
+                b,
+                name.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let result =
+            unsafe { libc::renameatx_np(a, LEAF.as_ptr(), b, name.as_ptr(), libc::RENAME_EXCL) };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let result = -1;
+        if result == 0 {
+            return Ok(());
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let error = io::Error::last_os_error();
+            let unsupported = matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+            );
+            #[cfg(target_os = "macos")]
+            let unsupported = unsupported || error.raw_os_error() == Some(libc::ENOTSUP);
+            if !unsupported {
+                return Err(error);
+            }
+        }
+        if unsafe { libc::linkat(a, LEAF.as_ptr(), b, name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replace(mut temp: StagedFile, path: &Path, exists: bool) -> Result<File, Error> {
+        let name = filename(path)?;
+        temp.private.verify_path()?;
+        temp.verify_revision()?;
+        let dir = &temp.private.file;
+        let parent = &temp.private.parent;
+        if exists {
+            if unsafe {
+                libc::renameat(
+                    dir.as_raw_fd(),
+                    LEAF.as_ptr(),
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(message(io::Error::last_os_error()));
+            }
+        } else {
+            rename_new(dir, parent, &name).map_err(message)?;
+        }
+        // If publishing used linkat, remove the extra name in the owned dir;
+        // rename already consumed the old name. Never clean up by path.
+        temp.cleanup();
+        Ok(temp.file.take().expect("stage handle"))
+    }
 }
 
 #[cfg(unix)]
-pub(super) fn replace(temp: StagedFile, path: &Path, exists: bool) -> Result<File, Error> {
-    if exists {
-        temp.persist(path).map_err(|e| e.to_string())
-    } else {
-        temp.persist_noclobber(path).map_err(|e| e.to_string())
-    }
-}
+pub(super) use unix_staging::{open_staged_name, private_directory, replace, stage, StagedFile};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -878,27 +1176,55 @@ pub(super) mod win {
     pub(crate) struct StagedFile {
         file: Option<File>,
         path: tempfile::TempPath,
+        revision: Option<Revision>,
+        fresh_descriptor: Option<PrivateDescriptor>,
     }
 
     impl StagedFile {
-        fn open(path: tempfile::TempPath, create: bool) -> Result<Self, Error> {
+        fn open(mut path: tempfile::TempPath, create: bool) -> Result<Self, Error> {
             // Hold the actual final inode through flush, verification and
-            // commit. A restrictive share mode excludes competing writes and
-            // rename/delete, even if the final ACL permits those operations.
+            // commit. Deny all data sharing: an authorized reader of the old
+            // document must not see the unpublished source even after the
+            // final ACL is restored. This also excludes competing unnamed
+            // stream data writes and rename/delete. Metadata-only access and
+            // other streams can have independent sharing semantics.
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | WRITE_DAC)
-                .share_mode(FILE_SHARE_READ)
+                .share_mode(0)
                 .create_new(create)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(&path)
                 .map_err(|e| phase("一時ファイルを固定", e))?;
+            // Once acquired, use handle-based deletion only. A later pathname
+            // cleanup could target a replacement created after handle close.
+            path.disable_cleanup(true);
             Ok(Self {
                 file: Some(file),
                 path,
+                revision: None,
+                fresh_descriptor: None,
             })
         }
+        fn record_revision(&mut self) -> Result<(), Error> {
+            self.revision = Some(revision(self.as_file())?);
+            self.verify_revision()
+        }
+
+        pub(crate) fn verify_revision(&self) -> Result<(), Error> {
+            if Some(revision(self.as_file())?) != self.revision {
+                return Err(UNSAFE_METADATA.into());
+            }
+            if let Some(descriptor) = &self.fresh_descriptor {
+                let security = Security::read(self.as_file())?;
+                if !security.protected() || !equal_acl(security.dacl, descriptor.dacl()?) {
+                    return Err(UNSAFE_METADATA.into());
+                }
+            }
+            Ok(())
+        }
+
         pub(crate) fn as_file(&self) -> &File {
             self.file.as_ref().expect("stage handle")
         }
@@ -913,8 +1239,8 @@ pub(super) mod win {
     impl Drop for StagedFile {
         fn drop(&mut self) {
             if let Some(file) = self.file.take() {
-                // Close the non-delete-sharing handle before TempPath
-                // cleanup; mark the actual owned stage for deletion first.
+                // Mark and close the owned stage by handle; the pathname
+                // cleanup was disabled when the handle was acquired.
                 mark_delete(&file);
                 drop(file);
             }
@@ -1482,11 +1808,13 @@ pub(super) mod win {
             if !applied.protected() || !equal_acl(applied.dacl, descriptor.dacl()?) {
                 return Err(UNSAFE_METADATA.into());
             }
+            staged.fresh_descriptor = Some(descriptor);
             staged
                 .as_file_mut()
                 .write_all(source.as_bytes())
                 .map_err(message)?;
             staged.as_file().sync_all().map_err(message)?;
+            staged.record_revision()?;
             return Ok(staged);
         };
         let meta = original.metadata().map_err(message)?;
@@ -1571,7 +1899,21 @@ pub(super) mod win {
         } else {
             settable
         };
-        if unsafe { SetFileAttributesW(wide(&stage_path).as_ptr(), attr) } == 0 {
+        // Set attributes on the held inode, not by opening the stage path.
+        // Zero timestamps in FILE_BASIC_INFO leave those times unchanged.
+        let basic = FILE_BASIC_INFO {
+            FileAttributes: attr,
+            ..Default::default()
+        };
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&basic as *const FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+        {
             return Err(phase(
                 "一時ファイルの属性を設定",
                 io::Error::last_os_error(),
@@ -1593,13 +1935,15 @@ pub(super) mod win {
         }
         file.sync_all()
             .map_err(|e| phase("一時ファイルの書き込みを確定", e))?;
+        staged.record_revision()?;
         Ok(staged)
     }
 
     pub(crate) fn replace(mut temp: StagedFile, path: &Path, exists: bool) -> Result<File, Error> {
         // Never rename a pathname that could designate a different source.
-        // The staged file has DELETE access and denies write/delete sharing
-        // until this same-volume rename commits the handle itself.
+        // The staged file has DELETE access and denies unnamed-stream data
+        // and delete sharing until this same-volume rename commits the handle.
+        temp.verify_revision()?;
         let path = std::path::absolute(path).map_err(|e| phase("保存先の絶対パス", e))?;
         let name = wide(&path);
         let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);

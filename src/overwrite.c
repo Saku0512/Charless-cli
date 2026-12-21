@@ -189,9 +189,9 @@ static int stage(int source, int fd, const char *output,
     return error;
 }
 
-// Resolve the parent only once. All file operations stay relative to that
-// directory, even if a parent symlink is redirected while we format.
-static int parent_directory(const char *path, const char **name) {
+// Resolve the parent once and keep its original spelling for the last
+// comparison before publishing. File operations stay relative to the handle.
+static int parent_directory(const char *path, const char **name, char **parent_path) {
     const char *slash = strrchr(path, '/');
     *name = slash ? slash + 1 : path;
     char *parent = slash ? strndup(path, (size_t)(*name - path)) : strdup(".");
@@ -203,13 +203,70 @@ static int parent_directory(const char *path, const char **name) {
 #else
     int dir = open(parent, O_RDONLY | O_DIRECTORY);
 #endif
-    free(parent);
     if (dir < 0) fail(ERR_OPEN_INPUT);
+    *parent_path = parent;
     return dir;
 }
 
-static int publish(int dir, const char *name, int source,
+static int protected_parent(int dir) {
+    struct stat st;
+    if (fstat(dir, &st) || (st.st_uid != geteuid() && st.st_uid != 0) ||
+        ((st.st_mode & 0022) && !(st.st_mode & S_ISVTX))) return 0;
+#ifdef __APPLE__
+    // Darwin's extended ACLs are not represented by the group/mode bits.
+    // Reject grants that can permit namespace or security changes, including
+    // inheritable grants on the staged child. Other ACLs still go through the
+    // ordinary, exact ACL comparison in stage().
+    errno = 0;
+    acl_t acl = acl_get_fd(dir);
+    if (!acl) return errno == ENOENT || errno == ENOTSUP;
+    acl_entry_t entry, last;
+    int ok = !acl_get_entry(acl, ACL_LAST_ENTRY, &last) &&
+             !acl_get_entry(acl, ACL_FIRST_ENTRY, &entry);
+    while (ok) {
+        acl_tag_t tag;
+        acl_permset_t perms;
+        if (acl_get_tag_type(entry, &tag) || acl_get_permset(entry, &perms) ||
+            (tag != ACL_EXTENDED_ALLOW && tag != ACL_EXTENDED_DENY)) {
+            ok = 0;
+            break;
+        }
+        if (tag == ACL_EXTENDED_ALLOW &&
+            (acl_get_perm_np(perms, ACL_DELETE) || acl_get_perm_np(perms, ACL_DELETE_CHILD) ||
+             acl_get_perm_np(perms, ACL_WRITE_SECURITY) || acl_get_perm_np(perms, ACL_CHANGE_OWNER))) {
+            ok = 0;
+            break;
+        }
+        if (entry == last) break;
+        if (acl_get_entry(acl, ACL_NEXT_ENTRY, &entry)) ok = 0;
+    }
+    acl_free(acl);
+    return ok;
+#else
+    return 1;
+#endif
+}
+
+static int same_parent(int dir, const char *path) {
+    struct stat held, named;
+    return !fstat(dir, &held) && !stat(path, &named) &&
+           S_ISDIR(named.st_mode) && held.st_dev == named.st_dev && held.st_ino == named.st_ino;
+}
+
+// Keep the original staged inode open even when stage() closes its stream.
+// If another directory writer substituted the name, never unlink that file.
+static void discard_staged(int dir, const char *name, int fd) {
+    struct stat held, named;
+    if (!fstat(fd, &held) && !fstatat(dir, name, &named, AT_SYMLINK_NOFOLLOW) &&
+        S_ISREG(named.st_mode) && named.st_dev == held.st_dev && named.st_ino == held.st_ino)
+        unlinkat(dir, name, 0);
+}
+
+static int publish(int dir, const char *parent, const char *name, int source,
                    const struct stat *original, const char *snapshot, const char *output) {
+    // A nonsticky shared directory allows another user to remove a stage
+    // even when the file is private. Do not expose that publication race.
+    if (!protected_parent(dir) || !same_parent(dir, parent)) return ERR_UNSAFE_REPLACE;
     unsigned long long nonce;
     if (getentropy(&nonce, sizeof(nonce))) return ERR_OPEN_OUTPUT;
     char temp[32];
@@ -217,18 +274,22 @@ static int publish(int dir, const char *name, int source,
     int fd = openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) return ERR_OPEN_OUTPUT;
     struct stat saved;
-    int error = stage(source, fd, output, original, &saved);
+    int stream = dup(fd);
+    int error = stream < 0 ? ERR_OPEN_OUTPUT : stage(source, stream, output, original, &saved);
     if (!error && (!same_target(dir, temp, &saved, output) ||
-                   !same_target(dir, name, original, snapshot)))
+                   !same_target(dir, name, original, snapshot) ||
+                   !protected_parent(dir) || !same_parent(dir, parent)))
         error = ERR_UNSAFE_REPLACE;
     if (!error && renameat(dir, temp, dir, name)) error = ERR_RENAME;
-    if (error) unlinkat(dir, temp, 0);
+    if (error) discard_staged(dir, temp, fd);
+    close(fd);
     return error;
 }
 
 int format_in_place(const char *path) {
     const char *name;
-    int dir = parent_directory(path, &name);
+    char *parent;
+    int dir = parent_directory(path, &name, &parent);
     struct stat original;
     // Reject known special files before opening. Keep the descriptor check
     // and nonblocking open to cover a path changed after this lookup.
@@ -250,12 +311,18 @@ int format_in_place(const char *path) {
     if (output) {
         // Let the write report EFBIG so we can remove the staging file.
         if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR) fail(ERR_WRITE);
-        error = publish(dir, name, fd, &original, snapshot, output);
+        error = publish(dir, parent, name, fd, &original, snapshot, output);
         free(snapshot);
         free(output);
     }
     close(fd);
     close(dir);
-    if (error) fail(error);
+    free(parent);
+    if (error) {
+        // A retargeted path might now name an inherited diagnostic stream.
+        char *paths[] = {(char *)path, NULL};
+        guard_diagnostic_paths(paths);
+        fail(error);
+    }
     return 0;
 }

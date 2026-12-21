@@ -482,6 +482,20 @@ class Formatter(unittest.TestCase):
         finally:
             subprocess.run(["/bin/chmod", "-N", self.cwd], check=True, timeout=10)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS parent ACL protection")
+    def test_parent_acl_that_grants_child_deletion_is_unsafe(self):
+        self.source.write_bytes(b"210200000")
+        original = self.source.stat()
+        subprocess.run(["/bin/chmod", "+a", "everyone allow delete_child", self.cwd],
+                       check=True, timeout=10)
+        try:
+            self.invoke("66", "77", self.source.name, error=b"20070000")
+            self.assertEqual(self.source.stat().st_ino, original.st_ino)
+            self.assertEqual(self.source.read_bytes(), b"210200000")
+            self.assertEqual(list(self.cwd.iterdir()), [self.source])
+        finally:
+            subprocess.run(["/bin/chmod", "-N", self.cwd], check=True, timeout=10)
+
     @unittest.skipUnless(sys.platform == "linux", "Linux directory permissions")
     def test_searchable_parent(self):
         self.source.write_bytes(b"210200000")
@@ -489,6 +503,27 @@ class Formatter(unittest.TestCase):
         try:
             if os.access(self.cwd, os.R_OK):
                 self.skipTest("privileged user can still list the directory")
+            self.invoke("66", "77", str(self.source))
+            self.assertEqual(self.source.read_bytes(), b"210200\n000\n")
+        finally:
+            self.cwd.chmod(0o700)
+        self.assertEqual(list(self.cwd.iterdir()), [self.source])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX parent protection")
+    def test_unsafe_shared_parent_rejects_changes_but_not_noop(self):
+        self.source.write_bytes(b"210200000")
+        original = self.source.stat()
+        self.cwd.chmod(0o777)
+        try:
+            self.invoke("66", "77", str(self.source), error=b"20070000")
+            self.assertEqual(self.source.stat().st_ino, original.st_ino)
+            self.assertEqual(self.source.read_bytes(), b"210200000")
+            self.assertEqual(list(self.cwd.iterdir()), [self.source])
+            self.source.write_bytes(b"210200\n000\n")
+            self.invoke("66", "77", str(self.source))
+            self.assertEqual(self.source.stat().st_ino, original.st_ino)
+            self.source.write_bytes(b"210200000")
+            self.cwd.chmod(0o1777)
             self.invoke("66", "77", str(self.source))
             self.assertEqual(self.source.read_bytes(), b"210200\n000\n")
         finally:

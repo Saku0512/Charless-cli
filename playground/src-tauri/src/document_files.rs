@@ -134,7 +134,7 @@ fn verify_stage(staged: &document_metadata::StagedFile, source: &str) -> Result<
     if read_bytes(&mut held).map_err(|_| bad())? != source.as_bytes() {
         return Err(bad());
     }
-    let named = document_metadata::open_staged_name(staged.path()).map_err(|_| bad())?;
+    let named = document_metadata::open_staged_name(staged).map_err(|_| bad())?;
     if document_metadata::revision(&named).map_err(|_| bad())? != revision
         || identity(named).map_err(|_| bad())? != expected
         || document_metadata::revision(&held).map_err(|_| bad())? != revision
@@ -224,12 +224,6 @@ fn write_source(path: &Path, source: &str, expected: Option<&Snapshot>) -> Resul
     // ACL/mode. On Windows the directory is atomically secured and pinned.
     let private = document_metadata::private_directory(parent)?;
     let exists = original.is_some();
-    #[cfg(unix)]
-    let temp = {
-        let temp = tempfile::NamedTempFile::new_in(private.path()).map_err(|e| e.to_string())?;
-        document_metadata::stage(temp, path, original.as_ref().map(|f| &f.file), source)?
-    };
-    #[cfg(windows)]
     let temp =
         document_metadata::stage(&private, path, original.as_ref().map(|f| &f.file), source)?;
     #[cfg(all(windows, test))]
@@ -237,7 +231,6 @@ fn write_source(path: &Path, source: &str, expected: Option<&Snapshot>) -> Resul
     if let Some(original) = &original {
         original.verify(path, &temp)?;
     }
-    #[cfg(windows)]
     private.verify_path()?;
     let next = Snapshot {
         identity: Some(verify_stage(&temp, source)?),
@@ -362,6 +355,120 @@ mod tests {
             }
             rc
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn do_not_delete_unrelated_replacement_directory_on_conflict() {
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("source.63");
+        fs::write(&dest, "000200").unwrap();
+        let mut doc = LocalDocument::open(dest.clone()).unwrap().0;
+        let other = parent.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("precious"), "unrelated important data").unwrap();
+        let root = parent.path().to_owned();
+        let other_hook = other.clone();
+        at_sync::arm(move || {
+            let stage = fs::read_dir(&root)
+                .unwrap()
+                .map(|r| r.unwrap().path())
+                .find(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".charless-")
+                })
+                .unwrap();
+            fs::rename(&stage, root.join("moved-original-stage")).unwrap();
+            fs::rename(&other_hook, &stage).unwrap();
+            fs::write(
+                root.join("stage-path"),
+                stage.as_os_str().as_encoded_bytes(),
+            )
+            .unwrap();
+        });
+        assert!(doc.save("101200").is_err());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "000200");
+        let replacement =
+            PathBuf::from(fs::read_to_string(parent.path().join("stage-path")).unwrap());
+        assert_eq!(
+            fs::read_to_string(replacement.join("precious")).unwrap(),
+            "unrelated important data"
+        );
+        // The actual staged leaf was removed through the held directory,
+        // not through the foreign replacement pathname.
+        assert_eq!(
+            fs::read_dir(parent.path().join("moved-original-stage"))
+                .unwrap()
+                .count(),
+            0
+        );
+        doc.save("102200").unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "102200");
+        assert_eq!(
+            fs::read_to_string(replacement.join("precious")).unwrap(),
+            "unrelated important data"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fresh_save_does_not_publish_stage_with_changed_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("source.63");
+        let root = parent.path().to_owned();
+        at_sync::arm(move || {
+            let stage = fs::read_dir(&root)
+                .unwrap()
+                .map(|r| r.unwrap().path())
+                .find(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".charless-")
+                })
+                .unwrap();
+            let file = fs::read_dir(&stage)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o666)).unwrap();
+        });
+        let result = LocalDocument::save_as(dest.clone(), "101200");
+        assert!(
+            result.is_err(),
+            "published mode {:o}",
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777
+        );
+        assert!(!dest.exists());
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+        let mut doc = LocalDocument::save_as(dest.clone(), "101200").unwrap();
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        doc.save("102200").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fresh_save_never_clobbers_a_destination_created_during_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        let external = path.clone();
+        at_sync::arm(move || fs::write(external, "999200").unwrap());
+        assert!(LocalDocument::save_as(path.clone(), "101200").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "999200");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        // Explicitly choosing the now-existing file allows a new save.
+        LocalDocument::save_as(path.clone(), "102200").unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "102200");
     }
 
     #[cfg(target_os = "linux")]
@@ -500,6 +607,13 @@ mod tests {
         let security = document_metadata::win::Security::read(&File::open(&path).unwrap()).unwrap();
         assert!(!security.protected());
         let mut doc = LocalDocument::open(path.clone()).unwrap().0;
+        at_windows_sync::arm(|stage| {
+            // The final DACL already grants shared reads, but the new
+            // unnamed source may not be opened even by this same user
+            // while the save is pending.
+            assert!(File::open(stage.path()).is_err());
+            assert!(document_metadata::open_staged_name(stage).is_ok());
+        });
         doc.save("101200").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "101200");
         let next = document_metadata::win::Security::read(&File::open(&path).unwrap()).unwrap();
