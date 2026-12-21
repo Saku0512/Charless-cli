@@ -26,6 +26,19 @@ static int stage_fsync(int fd);
 static int attack_dir = -1;
 static char substitute[32];
 static const char *redirect_link, *redirect_target;
+enum MetadataAttack { NONE, CHANGE_MODE, CHANGE_XATTR };
+static enum MetadataAttack metadata_attack;
+#ifdef __APPLE__
+#define ATTACK_ATTR "com.charless.conflict"
+static int add_attack_attr(int fd) {
+    return fsetxattr(fd, ATTACK_ATTR, "injected", 8, 0, 0);
+}
+#else
+#define ATTACK_ATTR "user.charless-conflict"
+static int add_attack_attr(int fd) {
+    return fsetxattr(fd, ATTACK_ATTR, "injected", 8, 0);
+}
+#endif
 static int stage_fsync(int fd) {
     int result = fsync(fd);
     if (result != 0) return result;
@@ -51,6 +64,9 @@ static int stage_fsync(int fd) {
         assert(unlink(redirect_link) == 0 && symlink(redirect_target, redirect_link) == 0);
         redirect_link = NULL;
     }
+    if (metadata_attack == CHANGE_MODE) assert(fchmod(fd, 0644) == 0);
+    if (metadata_attack == CHANGE_XATTR) assert(add_attack_attr(fd) == 0);
+    metadata_attack = NONE;
     return result;
 }
 
@@ -149,6 +165,42 @@ static void check_redirected_parent(int dir, const char *parent) {
     assert(unlink(alias) == 0 && rmdir(alternate) == 0);
 }
 
+static void check_changed_metadata(int dir, const char *parent, enum MetadataAttack attack) {
+    const char *name = "input.63";
+    int fd = openat(dir, name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && write(fd, "210200000", 9) == 9);
+    if (attack == CHANGE_XATTR) {
+        // Check that this filesystem supports the test attribute.
+        int probe = openat(dir, "probe", O_RDWR | O_CREAT | O_EXCL, 0600);
+        assert(probe >= 0);
+        int supported = add_attack_attr(probe) == 0;
+        int err = errno;
+        assert(close(probe) == 0 && unlinkat(dir, "probe", 0) == 0);
+        if (!supported) {
+            assert(err == ENOTSUP || err == EOPNOTSUPP);
+            puts("Skipping unsupported extended attributes");
+            assert(close(fd) == 0 && unlinkat(dir, name, 0) == 0);
+            return;
+        }
+    }
+    struct stat original, now;
+    assert(fstat(fd, &original) == 0);
+    char *snapshot, *output = format_source(fdopen(dup(fd), "rb"), &snapshot);
+    assert(output && snapshot);
+    metadata_attack = attack;
+    assert(publish(dir, parent, name, fd, &original, snapshot, output) == ERR_UNSAFE_REPLACE);
+    assert(metadata_attack == NONE);
+    assert(fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) == 0 &&
+           same_revision(&original, &now));
+    assert(get_attribute(fd, ATTACK_ATTR, NULL, 0) < 0);
+    assert(lseek(fd, 0, SEEK_SET) == 0);
+    FILE *source = fdopen(dup(fd), "rb");
+    assert(source && source_matches(source, snapshot) && fclose(source) == 0);
+    free(snapshot);
+    free(output);
+    assert(close(fd) == 0 && unlinkat(dir, name, 0) == 0);
+}
+
 #ifdef __linux__
 static void check_flags(const char *directory, int bits) {
     char path[128];
@@ -195,6 +247,8 @@ int main(void) {
     check_edit(dir, path, 16384);
     check_replaced_stage(dir, path);
     check_redirected_parent(dir, path);
+    check_changed_metadata(dir, path, CHANGE_MODE);
+    check_changed_metadata(dir, path, CHANGE_XATTR);
 #ifdef __linux__
     for (int i = 0; i < 8; ++i) {
         int bits = (i & 1 ? FS_NODUMP_FL : 0) | (i & 2 ? FS_NOATIME_FL : 0) |

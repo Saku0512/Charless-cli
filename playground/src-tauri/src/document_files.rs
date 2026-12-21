@@ -992,6 +992,12 @@ mod tests {
         let mut stream = path.as_os_str().to_owned();
         stream.push(":audit");
         fs::write(&stream, b"reviewed\0binary").unwrap();
+        let mut second_stream = path.as_os_str().to_owned();
+        second_stream.push(":checks");
+        fs::write(&second_stream, b"\xff\0\x01").unwrap();
+        let mut empty_stream = path.as_os_str().to_owned();
+        empty_stream.push(":empty");
+        fs::write(&empty_stream, []).unwrap();
         // Make the original DACL protected (convert inherited ACEs to
         // explicit ones). A default temporary-file ACL is no substitute.
         assert!(std::process::Command::new("icacls")
@@ -1012,6 +1018,8 @@ mod tests {
         let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
         doc.save("101200").unwrap();
         assert_eq!(fs::read(&stream).unwrap(), b"reviewed\0binary");
+        assert_eq!(fs::read(&second_stream).unwrap(), b"\xff\0\x01");
+        assert!(fs::read(&empty_stream).unwrap().is_empty());
         assert_ne!(
             fs::metadata(&path).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN,
             0
@@ -1021,6 +1029,9 @@ mod tests {
         assert!(security.equivalent(&document_metadata::win::Security::read(&saved).unwrap()));
         drop(saved);
         doc.save("102200").unwrap();
+        assert_eq!(fs::read(&stream).unwrap(), b"reviewed\0binary");
+        assert_eq!(fs::read(&second_stream).unwrap(), b"\xff\0\x01");
+        assert!(fs::read(&empty_stream).unwrap().is_empty());
     }
 
     #[test]

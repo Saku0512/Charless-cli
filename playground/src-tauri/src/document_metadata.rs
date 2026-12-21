@@ -1377,6 +1377,16 @@ pub(super) mod win {
     struct CopyGuard {
         id: super::super::Identity,
         stage_id: std::sync::Mutex<Option<super::super::FileId>>,
+        cancelled: std::sync::Mutex<Option<String>>,
+    }
+
+    impl CopyGuard {
+        fn cancel(&self, stream: u32, reason: u32, detail: &str) -> u32 {
+            if let Ok(mut cancelled) = self.cancelled.lock() {
+                *cancelled = Some(format!("stream {stream}, callback {reason}: {detail}"));
+            }
+            PROGRESS_CANCEL
+        }
     }
 
     unsafe extern "system" fn copy_progress(
@@ -1385,11 +1395,12 @@ pub(super) mod win {
         stream_size: i64,
         stream_transferred: i64,
         stream: u32,
-        _reason: u32,
+        reason: u32,
         source: HANDLE,
         destination: HANDLE,
         context: *const std::ffi::c_void,
     ) -> u32 {
+        let context = unsafe { &*context.cast::<CopyGuard>() };
         if total_size < 0
             || total_size > MAX_COPY_BYTES
             || transferred > MAX_COPY_BYTES
@@ -1399,45 +1410,108 @@ pub(super) mod win {
             || (stream == 1
                 && (stream_size > super::super::MAX_SOURCE as i64
                     || stream_transferred > super::super::MAX_SOURCE as i64))
-            || source.is_null()
-            || source == INVALID_HANDLE_VALUE
-            || destination.is_null()
-            || destination == INVALID_HANDLE_VALUE
         {
-            return PROGRESS_CANCEL;
+            return context.cancel(stream, reason, "コピーサイズが上限外");
+        }
+        if source.is_null() || source == INVALID_HANDLE_VALUE {
+            return context.cancel(stream, reason, "元ファイルのハンドルが無効");
         }
         // Borrow the callback-owned handle; clone before constructing identity
         // because identity normally owns (and closes) its File argument.
         let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(source) });
-        let context = unsafe { &*context.cast::<CopyGuard>() };
-        if file
+        let id = match file
             .try_clone()
-            .ok()
-            .and_then(|f| super::super::identity(f).ok())
-            .as_ref()
-            != Some(&context.id)
+            .map_err(message)
+            .and_then(super::super::identity)
         {
-            return PROGRESS_CANCEL;
+            Ok(id) => id,
+            Err(e) => return context.cancel(stream, reason, &format!("元ファイルの識別情報: {e}")),
+        };
+        if id != context.id {
+            return context.cancel(stream, reason, "元ファイルの識別情報が不一致");
         }
-        let staged = std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(destination) });
-        let Some(id) = staged
-            .try_clone()
-            .ok()
-            .and_then(|f| super::super::identity(f).ok())
-        else {
-            return PROGRESS_CANCEL;
-        };
-        let Ok(mut stage_id) = context.stage_id.lock() else {
-            return PROGRESS_CANCEL;
-        };
-        if let Some(expected) = &*stage_id {
-            if *expected != id.id {
-                return PROGRESS_CANCEL;
+
+        // A CopyFileEx destination callback can refer to a *stream* handle
+        // whose access rights do not permit querying the base file identity.
+        // In particular, do not require it for ADS callbacks. The destination
+        // is created with COPY_FILE_FAIL_IF_EXISTS within an atomically
+        // secured, pinned owner-only directory, and the actual stage is
+        // opened/validated and held for publication after copying. Where the
+        // unnamed-stream callback exposes a queryable file ID, bind that
+        // additional identity to the subsequent stage handle as well.
+        if stream == 1 && !destination.is_null() && destination != INVALID_HANDLE_VALUE {
+            let staged = std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(destination) });
+            if let Some(id) = staged
+                .try_clone()
+                .ok()
+                .and_then(|f| super::super::identity(f).ok())
+            {
+                let Ok(mut stage_id) = context.stage_id.lock() else {
+                    return context.cancel(stream, reason, "一時ファイルの識別情報を取得できない");
+                };
+                if let Some(expected) = &*stage_id {
+                    if *expected != id.id {
+                        return context.cancel(stream, reason, "一時ファイルの識別情報が不一致");
+                    }
+                } else {
+                    *stage_id = Some(id.id);
+                }
             }
-        } else {
-            *stage_id = Some(id.id);
         }
         PROGRESS_CONTINUE
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn copy_guard_checks_source_and_limits_without_requiring_ads_destination_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        let wrong = dir.path().join("other.63");
+        fs::write(&path, "000200").unwrap();
+        fs::write(&wrong, "000200").unwrap();
+        let file = File::open(path).unwrap();
+        let other = File::open(wrong).unwrap();
+        let guard = CopyGuard {
+            id: super::super::identity(file.try_clone().unwrap()).unwrap(),
+            stage_id: std::sync::Mutex::new(None),
+            cancelled: std::sync::Mutex::new(None),
+        };
+        let context = (&guard as *const CopyGuard).cast();
+        // Named stream callbacks may lack a destination handle suitable for
+        // querying the base file ID. This must not abort an ordinary copy.
+        let progress = |size, source| unsafe {
+            copy_progress(
+                size,
+                6,
+                6,
+                0,
+                2,
+                CALLBACK_STREAM_SWITCH,
+                source,
+                INVALID_HANDLE_VALUE,
+                context,
+            )
+        };
+        assert_eq!(progress(6, file.as_raw_handle()), PROGRESS_CONTINUE);
+        assert_eq!(progress(6, other.as_raw_handle()), PROGRESS_CANCEL);
+        assert!(guard
+            .cancelled
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains("元ファイルの識別情報が不一致"));
+        assert_eq!(
+            progress(MAX_COPY_BYTES + 1, file.as_raw_handle()),
+            PROGRESS_CANCEL
+        );
+        assert!(guard
+            .cancelled
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains("コピーサイズが上限外"));
     }
 
     pub(crate) fn verify(
@@ -1829,6 +1903,7 @@ pub(super) mod win {
         // streams and supported attributes; we handle the final ACL explicitly.
         let copy = CopyGuard {
             stage_id: std::sync::Mutex::new(None),
+            cancelled: std::sync::Mutex::new(None),
             id: super::super::identity(
                 original
                     .try_clone()
@@ -1856,10 +1931,13 @@ pub(super) mod win {
             )
         } == 0
         {
-            return Err(phase(
-                "一時ファイルへの属性付きコピー",
-                io::Error::last_os_error(),
-            ));
+            let error = phase("一時ファイルへの属性付きコピー", io::Error::last_os_error());
+            if let Ok(cancelled) = copy.cancelled.lock() {
+                if let Some(detail) = cancelled.as_ref() {
+                    return Err(format!("{error} ({detail})"));
+                }
+            }
+            return Err(error);
         }
         let mut staged = StagedFile::open(temp_path, false)?;
         private.verify_path()?;

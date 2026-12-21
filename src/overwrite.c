@@ -22,6 +22,7 @@
 #elif defined(__APPLE__)
 #include <copyfile.h>
 #include <sys/acl.h>
+#include <sys/xattr.h>
 #endif
 
 static int safe_target(const struct stat *st) {
@@ -149,6 +150,74 @@ static int copy_metadata(int source, int dest) {
 }
 #endif
 
+// A successful native copy is not proof that every attribute was kept:
+// e.g. the new inode may have acquired an unexpected inherited attribute.
+// Compare the complete name set and each value on both held descriptors.
+static ssize_t list_attributes(int fd, char *names, size_t size) {
+#ifdef __APPLE__
+    return flistxattr(fd, names, size, 0);
+#else
+    return flistxattr(fd, names, size);
+#endif
+}
+
+static ssize_t get_attribute(int fd, const char *name, void *value, size_t size) {
+#ifdef __APPLE__
+    return fgetxattr(fd, name, value, size, 0, 0);
+#else
+    return fgetxattr(fd, name, value, size);
+#endif
+}
+
+static int same_attributes(int source, int dest) {
+    ssize_t size = list_attributes(source, NULL, 0);
+    int source_error = errno;
+    ssize_t other_size = list_attributes(dest, NULL, 0);
+    if (size < 0)
+        return source_error == ENOTSUP && other_size < 0 && errno == ENOTSUP;
+    if (size != other_size) return 0;
+    if (!size) return 1;
+    // Names are unique, so equal total name bytes plus the presence of
+    // every source name proves there are no extra destination names.
+    char *names = malloc((size_t)size);
+    if (!names) return 0;
+    int ok = list_attributes(source, names, (size_t)size) == size;
+    for (char *name = names; ok && name < names + size; name += strlen(name) + 1) {
+        ssize_t length = get_attribute(source, name, NULL, 0);
+        if (length < 0 || length != get_attribute(dest, name, NULL, 0)) {
+            ok = 0;
+            break;
+        }
+        size_t capacity = length ? (size_t)length : 1;
+        void *a = malloc(capacity), *b = malloc(capacity);
+        ok = a && b && get_attribute(source, name, a, capacity) == length &&
+             get_attribute(dest, name, b, capacity) == length &&
+             !memcmp(a, b, (size_t)length);
+        free(a);
+        free(b);
+    }
+    free(names);
+    return ok;
+}
+
+static int same_revision(const struct stat *a, const struct stat *b) {
+    if (a->st_dev != b->st_dev || a->st_ino != b->st_ino ||
+        a->st_mode != b->st_mode || a->st_uid != b->st_uid ||
+        a->st_gid != b->st_gid || a->st_nlink != b->st_nlink ||
+        a->st_size != b->st_size) return 0;
+#ifdef __APPLE__
+    return a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec &&
+           a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec &&
+           a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec &&
+           a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec;
+#else
+    return a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
+           a->st_ctim.tv_nsec == b->st_ctim.tv_nsec &&
+           a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
+           a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+#endif
+}
+
 static int stage(int source, int fd, const char *output,
                  const struct stat *original, struct stat *saved) {
 #ifdef __linux__
@@ -178,9 +247,14 @@ static int stage(int source, int fd, const char *output,
               fchown(fd, original->st_uid, original->st_gid)) ||
              !copy_metadata(source, fd) || fchmod(fd, original->st_mode & 01777))
         error = ERR_UNSAFE_REPLACE;
-    else if (fsync(fd) || fstat(fd, saved))
+    // Record the intended revision before the flush. A metadata edit by an
+    // external writer while fsync is pending must not become the baseline.
+    else if (fstat(fd, &temp) || fsync(fd) || fstat(fd, saved))
         error = ERR_WRITE;
-    else if ((saved->st_mode & 07777) != (original->st_mode & 07777))
+    else if (!same_revision(&temp, saved) ||
+             (saved->st_mode & 07777) != (original->st_mode & 07777) ||
+             saved->st_uid != original->st_uid || saved->st_gid != original->st_gid ||
+             !same_attributes(source, fd))
         error = ERR_UNSAFE_REPLACE;
 #ifdef __APPLE__
     if (!error && !same_acl(source, fd)) error = ERR_UNSAFE_REPLACE;
