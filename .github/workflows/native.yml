@@ -94,6 +94,7 @@ jobs:
         run: |
           sh install.sh
           cmp LICENSE "$CHARLESS_PREFIX/share/licenses/Charless/LICENSE"
+          python3 tests/test_assembly.py "$CHARLESS_PREFIX/bin/63" --native
           cp tests/006.63 "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
           "$CHARLESS_PREFIX/bin/63" 006.63
