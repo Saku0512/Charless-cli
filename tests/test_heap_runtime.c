@@ -1,4 +1,6 @@
 // Exercise allocation failures without exhausting the host's memory.
+// Test the shared portable implementation, not the embedded ELF entry point.
+#define CHARLESS_PORTABLE
 #include "../runtime/integer.c"
 #include "test_assert.h"
 
@@ -19,6 +21,8 @@ static void release(void *p) {
 
 int main(void) {
     const Services api = {allocate, release, getchar, putchar, NULL};
+    // The empty stream operation is part of the same portable implementation.
+    assert(write_bytes(&api, (const unsigned char *)"", 0) == 0);
     Heap heap = {0};
     uintptr_t state = (uintptr_t)&heap;
     for (unsigned i = 0; i < 1000; ++i) {
