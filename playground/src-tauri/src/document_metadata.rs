@@ -1217,49 +1217,6 @@ pub(super) mod win {
                 fresh_descriptor: None,
             })
         }
-        // NTFS can set ARCHIVE when a modified data handle is flushed or
-        // closed, even after the caller has cleared it. Finish and close the
-        // data-writing file object before restoring the original metadata.
-        // A metadata-only anchor pins the inode while reopening the same
-        // object with full exclusive data/delete access. No final DACL has
-        // been applied yet; the directory and stage still grant access only
-        // to the current user.
-        fn finish_data_write(&mut self) -> Result<(), Error> {
-            fn reopen(file: &File, access: u32, sharing: u32) -> Result<File, Error> {
-                let raw = unsafe { ReOpenFile(file.as_raw_handle(), access, sharing, 0) };
-                if raw == INVALID_HANDLE_VALUE {
-                    return Err(phase("一時ファイルを再度固定", io::Error::last_os_error()));
-                }
-                Ok(unsafe { File::from_raw_handle(raw) })
-            }
-            self.as_file()
-                .sync_all()
-                .map_err(|e| phase("一時ファイルのデータを確定", e))?;
-            let expected = super::super::identity(self.as_file().try_clone().map_err(message)?)?;
-            let anchor = reopen(
-                self.as_file(),
-                FILE_READ_ATTRIBUTES | READ_CONTROL,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            )?;
-            if super::super::identity(anchor.try_clone().map_err(message)?)? != expected {
-                return Err(unsafe_metadata("stage metadata anchor identity"));
-            }
-            // Drop the actual writer, not just a duplicate handle. The
-            // independent metadata-only file object keeps its identity alive.
-            drop(self.file.take());
-            // If reopening fails, leave the private directory/file restricted
-            // rather than deleting by an unverified path.
-            self.file = Some(reopen(
-                &anchor,
-                FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | WRITE_DAC,
-                0,
-            )?);
-            if super::super::identity(self.as_file().try_clone().map_err(message)?)? != expected {
-                return Err(unsafe_metadata("stage reopened identity"));
-            }
-            Ok(())
-        }
-
         fn record_revision(&mut self) -> Result<(), Error> {
             self.revision = Some(revision(self.as_file())?);
             self.verify_revision()
@@ -1562,6 +1519,48 @@ pub(super) mod win {
             .contains("コピーサイズが上限外"));
     }
 
+    fn saved_attributes(original: u32) -> u32 {
+        (original & !FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_ARCHIVE
+    }
+
+    fn set_saved_attributes(file: &File, original: u32) -> Result<(), Error> {
+        let expected = saved_attributes(original);
+        let settable = expected
+            & (FILE_ATTRIBUTE_HIDDEN
+                | FILE_ATTRIBUTE_SYSTEM
+                | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+                | FILE_ATTRIBUTE_ARCHIVE);
+        // Set attributes on the held inode. Zero timestamps leave those
+        // times unchanged; attributes not settable here must already match.
+        let basic = FILE_BASIC_INFO {
+            FileAttributes: settable,
+            ..Default::default()
+        };
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&basic as *const FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(phase(
+                "一時ファイルの属性を設定",
+                io::Error::last_os_error(),
+            ));
+        }
+        file.sync_all()
+            .map_err(|e| phase("一時ファイルのメタデータを確定", e))?;
+        let actual = file.metadata().map_err(message)?.file_attributes();
+        if expected != (actual & !FILE_ATTRIBUTE_NORMAL) {
+            return Err(unsafe_metadata(&format!(
+                "stage attributes after metadata sync: expected {expected:#x}, staged {actual:#x}"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify(
         original: &File,
         staged: &File,
@@ -1573,9 +1572,7 @@ pub(super) mod win {
         let b = staged
             .metadata()
             .map_err(|e| phase("一時ファイルの属性", e))?;
-        if (a.file_attributes() & !FILE_ATTRIBUTE_NORMAL)
-            != (b.file_attributes() & !FILE_ATTRIBUTE_NORMAL)
-        {
+        if saved_attributes(a.file_attributes()) != (b.file_attributes() & !FILE_ATTRIBUTE_NORMAL) {
             return Err(unsafe_metadata(&format!(
                 "final attributes: original {:#x}, staged {:#x}",
                 a.file_attributes(),
@@ -1966,6 +1963,14 @@ pub(super) mod win {
                 .write_all(source.as_bytes())
                 .map_err(message)?;
             staged.as_file().sync_all().map_err(message)?;
+            set_saved_attributes(
+                staged.as_file(),
+                staged
+                    .as_file()
+                    .metadata()
+                    .map_err(message)?
+                    .file_attributes(),
+            )?;
             staged.record_revision()?;
             return Ok(staged);
         };
@@ -2028,10 +2033,10 @@ pub(super) mod win {
             .map_err(|e| phase("一時ファイルの内容を切り詰める", e))?;
         file.write_all(source.as_bytes())
             .map_err(|e| phase("一時ファイルへ書き込む", e))?;
-        staged.finish_data_write()?;
+        file.sync_all()
+            .map_err(|e| phase("一時ファイルのデータを確定", e))?;
         private.verify_path()?;
-        private.verify_child(staged.as_file())?;
-        let file = staged.as_file_mut();
+        private.verify_child(&file)?;
         file.set_times(
             fs::FileTimes::new()
                 .set_created(meta.created().map_err(|e| phase("作成日時を取得", e))?),
@@ -2045,59 +2050,10 @@ pub(super) mod win {
                 )));
             }
         }
-        // Restore attributes last: data writes/flush/close and security
-        // metadata updates can mark the archive bit. No data is written to
-        // this new file object, and the final metadata sync must not change
-        // the restored attribute state.
-        let attributes = meta.file_attributes();
-        let settable = attributes
-            & (FILE_ATTRIBUTE_HIDDEN
-                | FILE_ATTRIBUTE_SYSTEM
-                | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
-                | FILE_ATTRIBUTE_ARCHIVE);
-        let attr = if settable == 0 {
-            FILE_ATTRIBUTE_NORMAL
-        } else {
-            settable
-        };
-        // Set attributes on the held inode, not by opening the stage path.
-        // Zero timestamps in FILE_BASIC_INFO leave those times unchanged.
-        let basic = FILE_BASIC_INFO {
-            FileAttributes: attr,
-            ..Default::default()
-        };
-        if unsafe {
-            SetFileInformationByHandle(
-                file.as_raw_handle(),
-                FileBasicInfo,
-                (&basic as *const FILE_BASIC_INFO).cast(),
-                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(phase(
-                "一時ファイルの属性を設定",
-                io::Error::last_os_error(),
-            ));
-        }
-        let result = file.metadata().map_err(message)?;
-        // Reject copy mechanisms that could not preserve a meaningful file
-        // attribute (such as compression). NORMAL is only an absence marker.
-        if (attributes & !FILE_ATTRIBUTE_NORMAL)
-            != (result.file_attributes() & !FILE_ATTRIBUTE_NORMAL)
-        {
-            return Err(unsafe_metadata(&format!(
-                "stage attributes after set: original {:#x}, staged {:#x}",
-                attributes,
-                result.file_attributes()
-            )));
-        }
-        file.sync_all()
-            .map_err(|e| phase("一時ファイルのメタデータを確定", e))?;
-        let final_attributes = file.metadata().map_err(message)?.file_attributes();
-        if (attributes & !FILE_ATTRIBUTE_NORMAL) != (final_attributes & !FILE_ATTRIBUTE_NORMAL) {
-            return Err(unsafe_metadata(&format!("stage attributes after metadata sync: original {attributes:#x}, staged {final_attributes:#x}")));
-        }
+        // Restore ordinary attributes last, after data and security metadata.
+        // ARCHIVE intentionally marks the new modification for backup tools;
+        // preserving a *cleared* archive bit would misrepresent backed-up data.
+        set_saved_attributes(&file, meta.file_attributes())?;
         staged.record_revision()?;
         Ok(staged)
     }

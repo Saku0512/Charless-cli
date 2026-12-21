@@ -1026,8 +1026,8 @@ mod tests {
             assert!(fs::read(&empty_stream).unwrap().is_empty());
             assert_eq!(
                 fs::metadata(&path).unwrap().file_attributes() & !FILE_ATTRIBUTE_NORMAL,
-                attributes,
-                "first save must preserve the exact post-close attributes"
+                attributes | FILE_ATTRIBUTE_ARCHIVE,
+                "first save must mark the change for backup and preserve other attributes"
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), "101200");
             let saved = File::open(&path).unwrap();
@@ -1039,8 +1039,8 @@ mod tests {
             assert!(fs::read(&empty_stream).unwrap().is_empty());
             assert_eq!(
                 fs::metadata(&path).unwrap().file_attributes() & !FILE_ATTRIBUTE_NORMAL,
-                attributes,
-                "second save must preserve exact post-close attributes"
+                attributes | FILE_ATTRIBUTE_ARCHIVE,
+                "second save must retain the archive marker and other attributes"
             );
         }
     }
