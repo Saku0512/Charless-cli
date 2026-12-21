@@ -293,6 +293,22 @@ class Assembly(unittest.TestCase):
             with self.subTest(path=path):
                 self.fail_cli("61", self.source, "-o", path, error=b"20020000")
 
+    @unittest.skipUnless(NATIVE and os.name == "nt", "Windows path normalization")
+    def test_windows_normalized_source_name_protects_default_output(self):
+        # GetFullPathNameW trims trailing spaces/dots on an ordinary DOS
+        # pathname before the compiler checks the .63 suffix.
+        spelling = str(self.source) + " ."
+        p = self.cli("61", spelling, capture_output=True)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+        original = self.output.read_bytes()
+        with self.output.open("ab") as sink:
+            p = self.cli("61", spelling, "-s", stdout=subprocess.PIPE, stderr=sink)
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, b"")
+        self.assertEqual(self.output.read_bytes(), original)
+        self.assertEqual(self.source.read_bytes(), PROGRAM)
+        self.assertEqual(self.files(), {self.source.name, self.output.name})
+
     @unittest.skipUnless(NATIVE and os.name == "nt", "Windows read-only destination")
     def test_windows_publication_failure_keeps_readonly_destination(self):
         self.output.write_bytes(OLD)

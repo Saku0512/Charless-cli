@@ -371,14 +371,21 @@ static int assembly_source_name(const SourceChar *name) {
     return len >= 3 && ARG_IS(name + len - 3, ".63");
 }
 
-SourceChar *assembly_default_output(const SourceChar *input) {
-    if (!assembly_source_name(input)) return NULL;
+typedef enum {
+    ASSEMBLY_NAME_ERROR = -1,
+    ASSEMBLY_NAME_NOT_SOURCE = 0,
+    ASSEMBLY_NAME_FOUND = 1
+} AssemblyNameStatus;
+
+static AssemblyNameStatus assembly_output_candidate(const SourceChar *input, SourceChar **output) {
 #ifdef _WIN32
     wchar_t full[MAX_PATH];
     DWORD length = GetFullPathNameW(input, MAX_PATH, full, NULL);
-    if (!length || length >= MAX_PATH) return NULL;
+    if (!length || length >= MAX_PATH) return ASSEMBLY_NAME_ERROR;
+    // The Windows frontend validates the extension of the normalized
+    // path, not the raw argument (e.g. trailing spaces and dots).
     const wchar_t *base = wcsrchr(full, L'\\');
-    if (!base) return NULL;
+    if (!base) return ASSEMBLY_NAME_ERROR;
     ++base;
     size_t len = wcslen(base);
 #else
@@ -386,16 +393,21 @@ SourceChar *assembly_default_output(const SourceChar *input) {
     base = base ? base + 1 : input;
     size_t len = strlen(base);
 #endif
-    if (!assembly_source_name(base)) return NULL;
+    if (!assembly_source_name(base)) return ASSEMBLY_NAME_NOT_SOURCE;
     // ".63" becomes ".s" plus NUL, needing exactly len code units.
     SourceChar *name = malloc(len * sizeof *name);
-    if (name) {
-        memcpy(name, base, (len - 3) * sizeof *name);
-        name[len - 3] = '.';
-        name[len - 2] = 's';
-        name[len - 1] = 0;
-    }
-    return name;
+    if (!name) return ASSEMBLY_NAME_ERROR;
+    memcpy(name, base, (len - 3) * sizeof *name);
+    name[len - 3] = '.';
+    name[len - 2] = 's';
+    name[len - 1] = 0;
+    *output = name;
+    return ASSEMBLY_NAME_FOUND;
+}
+
+SourceChar *assembly_default_output(const SourceChar *input) {
+    SourceChar *name = NULL;
+    return assembly_output_candidate(input, &name) == ASSEMBLY_NAME_FOUND ? name : NULL;
 }
 
 _Noreturn void assembly_command_error(SourceChar *const *args, int code) {
@@ -404,9 +416,10 @@ _Noreturn void assembly_command_error(SourceChar *const *args, int code) {
     // Protect both explicit candidates and all possible default .s names.
     if (args && inspect_file(stderr, &dest) && dest.regular) {
         for (SourceChar *const *arg = args; *arg; ++arg) {
-            if (!assembly_source_name(*arg)) continue;
-            SourceChar *name = assembly_default_output(*arg);
-            if (!name) exit(EXIT_FAILURE);
+            SourceChar *name = NULL;
+            AssemblyNameStatus status = assembly_output_candidate(*arg, &name);
+            if (status == ASSEMBLY_NAME_NOT_SOURCE) continue;
+            if (status != ASSEMBLY_NAME_FOUND) exit(EXIT_FAILURE);
             SourceChar *paths[] = {name, NULL};
             int safe = separate_from_candidates(&dest, paths);
             free(name);
