@@ -10,7 +10,13 @@ if [[ $GITHUB_REF_TYPE == tag ]]; then
         echo "stable=$GITHUB_REF_NAME" >>"$GITHUB_OUTPUT"
     fi
 elif [[ $GITHUB_EVENT_NAME == push || $GITHUB_EVENT_NAME == pull_request ]]; then
-    tag=$(bash "$scripts/release-tag.sh" "$BEFORE" "$AFTER")
+    if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+        # A synchronize payload also has before/after, but those are the PR
+        # branch tips, not the actual checked-out synthetic merge commit.
+        tag=$(bash "$scripts/release-tag.sh" "$PR_BASE" "$GITHUB_SHA")
+    else
+        tag=$(bash "$scripts/release-tag.sh" "$BEFORE" "$AFTER")
+    fi
     if [[ $tag == *-rc.* ]]; then
         export CHARLESS_RC="$tag"
         echo "rc=$tag" >>"$GITHUB_OUTPUT"

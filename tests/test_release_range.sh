@@ -26,6 +26,7 @@ metadata() {
     : >"$GITHUB_OUTPUT"
     : >"$GITHUB_ENV"
     BEFORE=$1 AFTER=$2 GITHUB_EVENT_NAME=$3 GITHUB_REF_TYPE=$4 GITHUB_REF_NAME=$5 \
+        PR_BASE=${6:-$1} GITHUB_SHA=$(git rev-parse HEAD) \
         bash "$root/scripts/build-version.sh"
 }
 output() { grep -Fxq "$1" "$GITHUB_OUTPUT"; }
@@ -40,6 +41,14 @@ output package=1.0.0-rc.1
 output version=1.0.0.0
 metadata "$initial" "$tip" pull_request branch 123/merge
 output package=1.0.0-rc.1
+# A pull_request synchronize payload has before/after HEAD SHAs, not
+# base and synthetic merge SHAs. They must not override the PR range.
+metadata "$unknown" "$rc" pull_request branch 123/merge "$initial"
+output package=1.0.0-rc.1
+# The event's after may be a real PR head unrelated to the merge checkout;
+# only the PR base -> actual checked-out merge is used for development metadata.
+metadata "$unknown" "$unknown" pull_request branch 123/merge "$tip"
+output package=0.0.0-dev
 metadata "$initial" "$tip" workflow_dispatch branch main
 output package=0.0.0-dev
 if grep -Eq '^(rc|stable)=' "$GITHUB_OUTPUT"; then exit 1; fi

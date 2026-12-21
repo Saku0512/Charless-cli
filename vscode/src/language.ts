@@ -927,14 +927,15 @@ export function completionEdits(syntax: SourceScan, offset: number, encoding = '
   // The inferred string and an intact direct chain can overlap across a
   // real command boundary. A jump in the direct chain cannot be judged
   // using the original malformed opcode or the edited string's length.
-  // Keep this special verification local to an already identified partial
-  // opcode boundary, and use UTF-8 offsets only for UTF-8 documents.
-  const insertion = encoding === 'utf8' && prefix && prefix.length < 3 &&
+  // Keep this special recovery local to an already identified partial
+  // opcode boundary. The plausible lexical chain is independent of the
+  // document encoding; only concrete address verification needs UTF-8.
+  const insertion = prefix && prefix.length < 3 &&
     '010'.startsWith(prefix) && insertedPrefix(syntax, offset) !== undefined;
-  const partialString = encoding === 'utf8' && command?.inferredStringEnd !== undefined &&
+  const partialString = command?.inferredStringEnd !== undefined &&
     command.hasSeparator && command.opcodeEnd - start < 3;
   const directStart = insertion ? offset : partialString ? command.opcodeEnd + 3 : undefined;
-  const verifyDirect = directStart !== undefined && syntax.lookahead.crossesInvalidString(directStart);
+  const plausibleDirect = directStart !== undefined && syntax.lookahead.crossesInvalidString(directStart);
   const recoveries = missingStringRecoveries(syntax, range, command, offset);
   const primaryRecovery = recoveries.find((recovery) => !recovery.alternative);
   const numerics = numberRecoveries(syntax, command);
@@ -942,16 +943,30 @@ export function completionEdits(syntax: SourceScan, offset: number, encoding = '
   const numericAlternative = numerics.find((recovery) => recovery.alternative);
   // Distinct interpretations can result in the very same conversion. Expose
   // the edit once, with the default candidate taking priority.
+  function sameEdit(previous: CompletionEdit, edit: CompletionEdit): boolean {
+    return previous.instruction[0] === edit.instruction[0] && previous.start === edit.start &&
+      previous.end === edit.end && previous.text === edit.text && previous.snippet === edit.snippet;
+  }
   function add(edit: CompletionEdit): void {
-    if (!edits.some((previous) => previous.instruction[0] === edit.instruction[0] &&
-        previous.start === edit.start && previous.end === edit.end && previous.text === edit.text &&
-        previous.snippet === edit.snippet)) edits.push(edit);
+    if (!edits.some((previous) => sameEdit(previous, edit))) edits.push(edit);
+  }
+  function addUnverified(edit: CompletionEdit): void {
+    const index = edits.findIndex((previous) => sameEdit(previous, edit));
+    if (index >= 0) {
+      // A fallback can already offer the same textual edit. Its old label
+      // must not imply stronger verification than the concrete check.
+      edits[index] = { ...edits[index]!, preservesSuccessor: true, unverified: true };
+    } else {
+      add({ ...edit, alternative: true, preservesSuccessor: true, unverified: true });
+    }
   }
   for (const instruction of instructions) {
     const [opcode, , , operand] = instruction;
     if (!opcode.startsWith(prefix)) continue;
     const snippet = { instruction, start, end, text: instructionSnippet(instruction), snippet: true };
-    if (verifyDirect && directStart !== undefined) {
+    const firstEdit = edits.length;
+    let unverifiedDirect: CompletionEdit[] = [];
+    if (plausibleDirect && directStart !== undefined) {
       const candidates: CompletionEdit[] = [{ ...snippet, end: directStart, preservesSuccessor: true }];
       if (opcode === '010' && partialString && command) {
         // A single separator may instead terminate an empty literal.
@@ -959,11 +974,14 @@ export function completionEdits(syntax: SourceScan, offset: number, encoding = '
           snippet: false, restoresMissingSeparator: true, preservesSuccessor: true });
       }
       const verified = candidates.filter((edit) => {
+        if (encoding !== 'utf8') return false;
         const text = edit.snippet ? edit.text.replace(/\$\{1:(\d+)\}/g, '$1').replace(/\$0/g, '') : edit.text;
         return validUtf8CommandStream(syntax.source.slice(0, edit.start) + text + syntax.source.slice(edit.end));
       });
+      unverifiedDirect = candidates.filter((edit) => !verified.includes(edit));
       if (verified.length) {
         for (const [i, edit] of verified.entries()) add(i === 0 ? edit : { ...edit, alternative: true });
+        for (const edit of unverifiedDirect) addUnverified(edit);
         continue;
       }
     }
@@ -1041,12 +1059,26 @@ export function completionEdits(syntax: SourceScan, offset: number, encoding = '
       const incomplete = !command.complete && command.end === operandStart;
       const exact = command.inferredStringEnd !== undefined &&
         syntax.lookahead.reachesExactBoundary(operandStart, command.inferredStringEnd);
-      if ((incomplete && syntax.lookahead.safeTerminal(operandStart) === syntax.source.length) ||
-          (encoding === 'utf8' && (incomplete || exact) && syntax.lookahead.terminal(operandStart) === syntax.source.length &&
-            validUtf8CommandStream(syntax.source.slice(0, start) + text + syntax.source.slice(command.opcodeEnd)))) {
-        add({ instruction, start, end: command.opcodeEnd, text, snippet: false,
-          alternative: true, restoresMissingSeparator: true });
+      const empty = { instruction, start, end: command.opcodeEnd, text, snippet: false,
+        alternative: true, restoresMissingSeparator: true };
+      if (incomplete && syntax.lookahead.safeTerminal(operandStart) === syntax.source.length) {
+        add(empty);
+      } else if ((incomplete || exact) && syntax.lookahead.terminal(operandStart) === syntax.source.length) {
+        if (encoding === 'utf8' &&
+            validUtf8CommandStream(syntax.source.slice(0, start) + text + syntax.source.slice(command.opcodeEnd))) add(empty);
+        else addUnverified(empty);
       }
+    }
+    if (unverifiedDirect.length && directStart !== undefined) {
+      // Keep the conservative literal replacement separate and identified.
+      // The raw command chain can still be preserved for manual validation
+      // when its actual addresses cannot be proven (encoding or other errors).
+      for (let i = firstEdit; i < edits.length; i++) {
+        const edit = edits[i]!;
+        if (edit.end > directStart) edits[i] = { ...edit, replacesInferredOperand: true,
+          preservesSuccessor: false, unverified: false };
+      }
+      for (const edit of unverifiedDirect) addUnverified(edit);
     }
   }
   return edits;

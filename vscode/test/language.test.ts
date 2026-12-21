@@ -1133,5 +1133,44 @@ test('空文字列の区切りを補う場合もジャンプ先を復元後の�
   // A target inside the restored literal is not independently safe.
   const invalid = '02000202007002009907200';
   const edits = completionEdits(scan(invalid), 1);
-  assert(!edits.some((edit) => edit.instruction[0] === '010' && edit.alternative && !edit.snippet));
+  assert(!edits.some((edit) => edit.instruction[0] === '010' && edit.alternative && !edit.snippet && !edit.unverified));
+  assert(edits.some((edit) => edit.instruction[0] === '010' && edit.alternative && !edit.snippet && edit.unverified));
+});
+
+test('文字コードのためジャンプ先を検証できない場合は後続を保持する未検証の候補を返す', async () => {
+  const suffix = '8032009012009012007002009900200';
+  for (const encoding of ['shiftjis', 'windows1252']) {
+    const source = '0' + suffix;
+    const edits = completionEdits(scan(source), 1, encoding).filter((edit) => edit.instruction[0] === '020');
+    const conservative = edits.find((edit) => !edit.alternative);
+    assert(conservative?.replacesInferredOperand, encoding + ': inferred operand replacement must be identified');
+    const preserving = edits.find((edit) => edit.end === 1 && edit.alternative && edit.unverified && edit.preservesSuccessor);
+    assert(preserving, encoding + ': an unverified but non-destructive alternative is required');
+    const restored = source.slice(0, preserving.start) + preserving.text + source.slice(preserving.end);
+    assert.equal(restored, '020200' + suffix);
+    assert.equal(await checkSource(cli, restored, new AbortController().signal), undefined);
+  }
+});
+
+test('前方の無関係な構文エラーがあっても後続入力を保持する未検証の候補を返す', async () => {
+  const previous = '999200\n';
+  const suffix = '8032009012009012007002009907200';
+  const source = previous + '0' + suffix;
+  const edits = completionEdits(scan(source), previous.length + 1).filter((edit) => edit.instruction[0] === '020');
+  const conservative = edits.find((edit) => !edit.alternative);
+  assert(conservative?.replacesInferredOperand);
+  const preserving = edits.find((edit) => edit.end === previous.length + 1 && edit.alternative && edit.unverified && edit.preservesSuccessor);
+  assert(preserving);
+  const restored = source.slice(0, preserving.start) + preserving.text + source.slice(preserving.end);
+  assert.equal(restored, previous + '020200' + suffix);
+  assert.equal((await checkSource(cli, restored, new AbortController().signal))?.raw, '40009991');
+});
+
+test('空文字列の代替候補はジャンプ先を検証できない場合も保持して未検証と明示する', () => {
+  const suffix = '2102007002009909200';
+  const source = '0200' + suffix;
+  const edits = completionEdits(scan(source), 1, 'shiftjis');
+  const preserving = edits.find((edit) => edit.instruction[0] === '010' && edit.alternative && edit.unverified &&
+    !edit.snippet && edit.preservesSuccessor && source.slice(0, edit.start) + edit.text + source.slice(edit.end) === '010200200' + suffix);
+  assert(preserving);
 });

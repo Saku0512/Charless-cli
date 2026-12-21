@@ -35,8 +35,9 @@ jobs:
       - name: Determine Windows version
         id: metadata
         env:
-          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
-          AFTER: ${{ github.event.after || github.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: bash scripts/build-version.sh
 
   desktop:
