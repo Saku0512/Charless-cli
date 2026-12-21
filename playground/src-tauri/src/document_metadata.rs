@@ -899,7 +899,7 @@ pub(super) mod win {
                 || present == 0
                 || acl.is_null()
             {
-                return Err(UNSAFE_METADATA.into());
+                return Err(unsafe_metadata("private descriptor DACL"));
             }
             Ok(acl)
         }
@@ -909,7 +909,7 @@ pub(super) mod win {
             if unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut defaulted) } == 0
                 || owner.is_null()
             {
-                return Err(UNSAFE_METADATA.into());
+                return Err(unsafe_metadata("private descriptor owner"));
             }
             Ok(owner)
         }
@@ -1057,14 +1057,14 @@ pub(super) mod win {
                 || super::super::identity(named)?
                     != super::super::identity(self.file.try_clone().map_err(message)?)?
             {
-                return Err(UNSAFE_METADATA.into());
+                return Err(unsafe_metadata("private directory path identity"));
             }
             let security = Security::read(&self.file)?;
             if !security.protected()
                 || !equal_sid(security.owner, self.descriptor.owner()?)
                 || !equal_acl(security.dacl, self.descriptor.dacl()?)
             {
-                return Err(UNSAFE_METADATA.into());
+                return Err(unsafe_metadata("private directory ACL/owner"));
             }
             Ok(())
         }
@@ -1075,11 +1075,18 @@ pub(super) mod win {
             // child's ACL itself: exactly one allow ACE for this user.
             let acl = security.dacl;
             if acl.is_null() || unsafe { (*acl).AceCount } != 1 {
-                return Err(UNSAFE_METADATA.into());
+                let count = if acl.is_null() {
+                    0
+                } else {
+                    unsafe { (*acl).AceCount }
+                };
+                return Err(unsafe_metadata(&format!(
+                    "private child DACL (ACE count {count})"
+                )));
             }
             let mut ace = ptr::null_mut();
             if unsafe { GetAce(acl, 0, &mut ace) } == 0 {
-                return Err(UNSAFE_METADATA.into());
+                return Err(unsafe_metadata("private child DACL ACE query"));
             }
             let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
             if ace.Header.AceType != 0
@@ -1089,7 +1096,10 @@ pub(super) mod win {
                     self.descriptor.owner()?,
                 )
             {
-                return Err(UNSAFE_METADATA.into());
+                return Err(unsafe_metadata(&format!(
+                    "private child DACL ACE type={} mask={:#x}",
+                    ace.Header.AceType, ace.Mask
+                )));
             }
             Ok(())
         }
@@ -1111,7 +1121,7 @@ pub(super) mod win {
         // FAT/exFAT and other filesystems without persistent ACLs cannot
         // implement this security boundary; refuse rather than leak source.
         if !persistent_acl(&parent)? {
-            return Err(UNSAFE_METADATA.into());
+            return Err(unsafe_metadata("volume does not support persistent ACLs"));
         }
         let descriptor = private_descriptor(true)?;
         let parent_path = path_from_handle(&parent)?;
@@ -1213,13 +1223,17 @@ pub(super) mod win {
         }
 
         pub(crate) fn verify_revision(&self) -> Result<(), Error> {
-            if Some(revision(self.as_file())?) != self.revision {
-                return Err(UNSAFE_METADATA.into());
+            let current = revision(self.as_file())?;
+            if Some(current) != self.revision {
+                return Err(unsafe_metadata(&format!(
+                    "stage revision changed: expected {:?}, actual {:?}",
+                    self.revision, current
+                )));
             }
             if let Some(descriptor) = &self.fresh_descriptor {
                 let security = Security::read(self.as_file())?;
                 if !security.protected() || !equal_acl(security.dacl, descriptor.dacl()?) {
-                    return Err(UNSAFE_METADATA.into());
+                    return Err(unsafe_metadata("fresh stage DACL changed"));
                 }
             }
             Ok(())
@@ -1263,7 +1277,10 @@ pub(super) mod win {
                     | FILE_ATTRIBUTE_READONLY)
                 != 0
         {
-            return Err(UNSAFE_METADATA.into());
+            return Err(unsafe_metadata(&format!(
+                "unsafe file: link count {}, attributes {:#x}",
+                info.nNumberOfLinks, info.dwFileAttributes
+            )));
         }
         Ok(())
     }
@@ -1297,6 +1314,10 @@ pub(super) mod win {
 
     fn phase(label: &str, err: io::Error) -> Error {
         format!("{label}: {err}")
+    }
+
+    fn unsafe_metadata(detail: &str) -> Error {
+        format!("{UNSAFE_METADATA} ({detail})")
     }
 
     const MAX_COPY_BYTES: i64 = 64 * 1024 * 1024;
@@ -1340,14 +1361,14 @@ pub(super) mod win {
                 .cStreamName
                 .iter()
                 .position(|&c| c == 0)
-                .ok_or(UNSAFE_METADATA)?;
+                .ok_or_else(|| unsafe_metadata("stream name is not terminated"))?;
             let name = OsString::from_wide(&data.cStreamName[..end]);
             if name != "::$DATA" {
                 let size = data.StreamSize;
                 total = total
                     .checked_add(size)
                     .filter(|&n| size >= 0 && n <= MAX_COPY_BYTES)
-                    .ok_or(UNSAFE_METADATA)?;
+                    .ok_or_else(|| unsafe_metadata("named streams exceed copy limit"))?;
                 let mut full = path.as_os_str().to_owned();
                 full.push(&name);
                 let mut bytes = Vec::new();
@@ -1356,8 +1377,14 @@ pub(super) mod win {
                     .take(size as u64 + 1)
                     .read_to_end(&mut bytes)
                     .map_err(|e| phase("代替データストリームを読む", e))?;
-                if bytes.len() as i64 != size || streams.insert(name, bytes).is_some() {
-                    return Err(UNSAFE_METADATA.into());
+                if bytes.len() as i64 != size {
+                    return Err(unsafe_metadata(&format!(
+                        "named stream length changed: expected {size}, read {}",
+                        bytes.len()
+                    )));
+                }
+                if streams.insert(name, bytes).is_some() {
+                    return Err(unsafe_metadata("duplicate named stream"));
                 }
             }
             if unsafe {
@@ -1376,7 +1403,6 @@ pub(super) mod win {
 
     struct CopyGuard {
         id: super::super::Identity,
-        stage_id: std::sync::Mutex<Option<super::super::FileId>>,
         cancelled: std::sync::Mutex<Option<String>>,
     }
 
@@ -1397,7 +1423,7 @@ pub(super) mod win {
         stream: u32,
         reason: u32,
         source: HANDLE,
-        destination: HANDLE,
+        _destination: HANDLE,
         context: *const std::ffi::c_void,
     ) -> u32 {
         let context = unsafe { &*context.cast::<CopyGuard>() };
@@ -1431,33 +1457,13 @@ pub(super) mod win {
             return context.cancel(stream, reason, "元ファイルの識別情報が不一致");
         }
 
-        // A CopyFileEx destination callback can refer to a *stream* handle
-        // whose access rights do not permit querying the base file identity.
-        // In particular, do not require it for ADS callbacks. The destination
-        // is created with COPY_FILE_FAIL_IF_EXISTS within an atomically
-        // secured, pinned owner-only directory, and the actual stage is
-        // opened/validated and held for publication after copying. Where the
-        // unnamed-stream callback exposes a queryable file ID, bind that
-        // additional identity to the subsequent stage handle as well.
-        if stream == 1 && !destination.is_null() && destination != INVALID_HANDLE_VALUE {
-            let staged = std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(destination) });
-            if let Some(id) = staged
-                .try_clone()
-                .ok()
-                .and_then(|f| super::super::identity(f).ok())
-            {
-                let Ok(mut stage_id) = context.stage_id.lock() else {
-                    return context.cancel(stream, reason, "一時ファイルの識別情報を取得できない");
-                };
-                if let Some(expected) = &*stage_id {
-                    if *expected != id.id {
-                        return context.cancel(stream, reason, "一時ファイルの識別情報が不一致");
-                    }
-                } else {
-                    *stage_id = Some(id.id);
-                }
-            }
-        }
+        // A CopyFileEx destination callback may describe a stream or an
+        // intermediate handle, rather than the eventual base file identity.
+        // It is not a reliable way to identify the copied name. CopyFileEx
+        // instead uses COPY_FILE_FAIL_IF_EXISTS in the pinned, owner-only
+        // private directory. We validate that directory and its child's exact
+        // ACL immediately after copying, before writing new source text, then
+        // hold and verify the actual stage handle through publication.
         PROGRESS_CONTINUE
     }
 
@@ -1473,7 +1479,6 @@ pub(super) mod win {
         let other = File::open(wrong).unwrap();
         let guard = CopyGuard {
             id: super::super::identity(file.try_clone().unwrap()).unwrap(),
-            stage_id: std::sync::Mutex::new(None),
             cancelled: std::sync::Mutex::new(None),
         };
         let context = (&guard as *const CopyGuard).cast();
@@ -1527,17 +1532,34 @@ pub(super) mod win {
             .map_err(|e| phase("一時ファイルの属性", e))?;
         if (a.file_attributes() & !FILE_ATTRIBUTE_NORMAL)
             != (b.file_attributes() & !FILE_ATTRIBUTE_NORMAL)
-            || a.creation_time() != b.creation_time()
         {
-            return Err(UNSAFE_METADATA.into());
+            return Err(unsafe_metadata(&format!(
+                "final attributes: original {:#x}, staged {:#x}",
+                a.file_attributes(),
+                b.file_attributes()
+            )));
         }
-        if persistent_acl(original)?
-            && !Security::read(original)?.equivalent(&Security::read(staged)?)
-        {
-            return Err(UNSAFE_METADATA.into());
+        if a.creation_time() != b.creation_time() {
+            return Err(unsafe_metadata("final creation time mismatch"));
         }
-        if named_streams(original, path)? != named_streams(staged, staged_path)? {
-            return Err(UNSAFE_METADATA.into());
+        if persistent_acl(original)? {
+            if let Some(field) = Security::read(original)?.difference(&Security::read(staged)?) {
+                return Err(unsafe_metadata(&format!("final security: {field}")));
+            }
+        }
+        let original_streams =
+            named_streams(original, path).map_err(|e| format!("original streams: {e}"))?;
+        let staged_streams =
+            named_streams(staged, staged_path).map_err(|e| format!("stage streams: {e}"))?;
+        if original_streams.keys().ne(staged_streams.keys()) {
+            return Err(unsafe_metadata(&format!(
+                "final ADS names: original {} streams, staged {} streams",
+                original_streams.len(),
+                staged_streams.len()
+            )));
+        }
+        if original_streams != staged_streams {
+            return Err(unsafe_metadata("final ADS content mismatch"));
         }
         Ok(())
     }
@@ -1669,12 +1691,25 @@ pub(super) mod win {
             self.control & SE_DACL_PROTECTED != 0
         }
 
+        fn difference(&self, other: &Self) -> Option<&'static str> {
+            if !equal_sid(self.owner, other.owner) {
+                Some("owner")
+            } else if !equal_sid(self.group, other.group) {
+                Some("group")
+            } else if !equal_acl(self.dacl, other.dacl) {
+                Some("DACL")
+            } else if self.protected() != other.protected() {
+                Some("DACL protection")
+            } else if !equal_label(self.label, other.label) {
+                Some("integrity label")
+            } else {
+                None
+            }
+        }
+
+        #[cfg(test)]
         pub(crate) fn equivalent(&self, other: &Self) -> bool {
-            equal_sid(self.owner, other.owner)
-                && equal_sid(self.group, other.group)
-                && equal_acl(self.dacl, other.dacl)
-                && self.protected() == other.protected()
-                && equal_label(self.label, other.label)
+            self.difference(other).is_none()
         }
 
         fn apply(&self, path: &Path, current: &Self, stage: &str) -> Result<(), Error> {
@@ -1880,7 +1915,7 @@ pub(super) mod win {
             }
             let applied = Security::read(staged.as_file())?;
             if !applied.protected() || !equal_acl(applied.dacl, descriptor.dacl()?) {
-                return Err(UNSAFE_METADATA.into());
+                return Err(unsafe_metadata("fresh stage DACL application"));
             }
             staged.fresh_descriptor = Some(descriptor);
             staged
@@ -1902,7 +1937,6 @@ pub(super) mod win {
         // with its restrictive inherited ACL. It preserves alternate data
         // streams and supported attributes; we handle the final ACL explicitly.
         let copy = CopyGuard {
-            stage_id: std::sync::Mutex::new(None),
             cancelled: std::sync::Mutex::new(None),
             id: super::super::identity(
                 original
@@ -1917,7 +1951,7 @@ pub(super) mod win {
                 .sum::<u64>()
                 > MAX_COPY_BYTES as u64 - meta.len()
         {
-            return Err(UNSAFE_METADATA.into());
+            return Err(unsafe_metadata("primary source/ADS total copy limit"));
         }
         private.verify_path()?;
         if unsafe {
@@ -1942,16 +1976,6 @@ pub(super) mod win {
         let mut staged = StagedFile::open(temp_path, false)?;
         private.verify_path()?;
         private.verify_child(staged.as_file())?;
-        let staged_id = super::super::identity(staged.as_file().try_clone().map_err(message)?)?.id;
-        if copy
-            .stage_id
-            .lock()
-            .map_err(|_| UNSAFE_METADATA.to_owned())?
-            .as_ref()
-            .is_some_and(|id| *id != staged_id)
-        {
-            return Err(UNSAFE_METADATA.into());
-        }
         let stage_path = staged.path().to_owned();
         let file = staged.as_file_mut();
         // Rewrite only the unnamed data stream, leaving the other streams
@@ -2003,12 +2027,18 @@ pub(super) mod win {
         if (attributes & !FILE_ATTRIBUTE_NORMAL)
             != (result.file_attributes() & !FILE_ATTRIBUTE_NORMAL)
         {
-            return Err(UNSAFE_METADATA.into());
+            return Err(unsafe_metadata(&format!(
+                "stage attributes after set: original {:#x}, staged {:#x}",
+                attributes,
+                result.file_attributes()
+            )));
         }
         if let Some(security) = security {
             security.apply(&stage_path, &Security::read(&file)?, "コピー後")?;
-            if !security.equivalent(&Security::read(&file)?) {
-                return Err(UNSAFE_METADATA.into());
+            if let Some(field) = security.difference(&Security::read(&file)?) {
+                return Err(unsafe_metadata(&format!(
+                    "stage security after apply: {field}"
+                )));
             }
         }
         file.sync_all()
