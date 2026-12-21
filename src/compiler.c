@@ -58,6 +58,7 @@ static void check_output(FILE *input, const char *output) {
 }
 
 int main(int argc, char *argv[]) {
+    if (info_command(argc, argv) == 0) return 0;
     char *input_filename = NULL;
     char *output_filename = NULL;
     int numeric_asm = argc > 1 && !strcmp(argv[1], CHARLESS_ASSEMBLY_COMMAND);

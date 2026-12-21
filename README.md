@@ -16,10 +16,10 @@ Charless は、数字だけでプログラムを書くスタック型言語で�
 
 | OS | インストーラー | CLI |
 | --- | --- | --- |
-| Windows x64 | `Charless-Setup.exe` | `63 61`・`63 63`・`63 64`・`63 66`・`63 69`・`63 72`・コンパイル |
-| Ubuntu 24.04 amd64 | `Charless-linux-amd64.deb` | `63 61`・`63 63`・`63 64`・`63 66`・`63 69`・`63 72`・コンパイル |
-| Ubuntu 24.04 arm64 | `Charless-linux-arm64.deb` | `63 63`・`63 64`・`63 66`・`63 69`・`63 72` |
-| macOS Apple Silicon | `Charless-macos-arm64.pkg` | `63 63`・`63 64`・`63 66`・`63 69`・`63 72` |
+| Windows x64 | `Charless-Setup.exe` | `63 61`・`63 63`・`63 64`・`63 66`・`63 68`・`63 69`・`63 72`・`63 76`・コンパイル |
+| Ubuntu 24.04 amd64 | `Charless-linux-amd64.deb` | `63 61`・`63 63`・`63 64`・`63 66`・`63 68`・`63 69`・`63 72`・`63 76`・コンパイル |
+| Ubuntu 24.04 arm64 | `Charless-linux-arm64.deb` | `63 63`・`63 64`・`63 66`・`63 68`・`63 69`・`63 72`・`63 76` |
+| macOS Apple Silicon | `Charless-macos-arm64.pkg` | `63 63`・`63 64`・`63 66`・`63 68`・`63 69`・`63 72`・`63 76` |
 
 [開発版の入手方法・インストール・削除](docs/install.md#デスクトップ版開発版) · [デスクトップ版のビルド](docs/release.md)
 
@@ -37,6 +37,12 @@ CLI だけをインストールする場合は、[必要なツール](docs/insta
 curl -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
+
+## CLI のヘルプとバージョン（開発版）
+
+`63 68` でそのCLIが実装しているコマンドと引数を確認し、`63 76` で実際にビルドされたバージョンを確認できます。どちらもソースファイルは不要です（PowerShell: `63.exe 68`、`63.exe 76`）。
+
+[バージョン表示と対応環境](docs/usage.md#ヘルプとバージョンを確認する開発版)
 
 ## Hello, World!
 

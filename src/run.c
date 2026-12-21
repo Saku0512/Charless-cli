@@ -14,6 +14,7 @@
 #include <wchar.h>
 #endif
 #include "run.h"
+#include "cli-version.h"
 #include "vm.h"
 #include "utils.h"
 #include <limits.h>
@@ -446,7 +447,6 @@ AssemblyArguments assembly_arguments(SourceChar *const *args) {
     if (!result.input) assembly_command_error(args, ERR_NO_INPUT);
     return result;
 }
-#undef ARG_IS
 
 void guard_assembly_streams(SourceChar *const *paths) {
     SourceFile dest = {0};
@@ -533,6 +533,55 @@ static int write_formatted(const char *formatted, int regular) {
     int ok = (uintmax_t)size <= budget && fwrite(formatted, 1, size, stdout) == size;
     return finish_source_output(regular, ok);
 }
+
+// Use the command constants shared with all frontends; only the native
+// compiler advertises compilation/assembly emission. 74 remains unimplemented.
+static const char cli_help[] =
+#ifdef CHARLESS_VM_ONLY
+    "Charless CLI (VM-only)\n"
+#else
+    "Charless CLI (native compiler and VM)\n"
+#endif
+    "Usage:\n"
+#ifndef CHARLESS_VM_ONLY
+    #ifdef _WIN32
+    "  63 <file.63> [-o <output>]            Compile source (default: 63.out.exe)\n"
+#else
+    "  63 <file.63> [-o <output>]            Compile source (default: 63.out)\n"
+#endif
+    "  63 <file.s> [-o <output>]             Assemble/link to an executable\n"
+    "  63 " CHARLESS_ASSEMBLY_COMMAND " <file.63> [-o <output>]         Emit assembly (default: basename.s)\n"
+    "  63 -s <file.63> [-o <output>]         Legacy assembly output option\n"
+#endif
+    "  63 " CHARLESS_CHECK_COMMAND " <file.63>                       Check syntax and jump targets\n"
+    "  63 " CHARLESS_DISASSEMBLE_COMMAND " <file.63>                       List instructions and byte offsets\n"
+    "  63 " CHARLESS_FORMAT_COMMAND " <file.63>                       Format to standard output\n"
+    "  63 " CHARLESS_FORMAT_COMMAND " " CHARLESS_WRITE_OPTION " <file.63>                    Format and replace source\n"
+    "  63 " CHARLESS_HELP_COMMAND "                                 Show this help\n"
+    "  63 " CHARLESS_INTERACTIVE_COMMAND "                                 Start interactive execution\n"
+    "  63 " CHARLESS_RUN_COMMAND " <file.63>                       Run source using the VM\n"
+    "  63 " CHARLESS_VERSION_COMMAND "                                 Show build version\n"
+    "Unavailable:\n"
+#ifdef CHARLESS_VM_ONLY
+    "  Native compilation, assembly input, 61 and -s require the native compiler.\n"
+#endif
+    "  74 (trace) is not implemented.\n"
+    "Errors: numeric diagnostics on standard error.\n";
+
+int info_command(int argc, SourceChar *const *argv) {
+    if (argc < 2) return -1;
+    const char *message;
+    if (ARG_IS(argv[1], CHARLESS_HELP_COMMAND)) message = cli_help;
+    else if (ARG_IS(argv[1], CHARLESS_VERSION_COMMAND))
+        message = "Charless " CHARLESS_BUILD_VERSION "\n";
+    else return -1;
+    if (argc != 2) source_command_error(argv + 2, ERR_RUN_MODE);
+    SourceFile output = {0};
+    if (!capture_output(NULL, &output) || !write_formatted(message, output.regular))
+        protected_source_error((Diagnostic){ERR_WRITE, 0, 0}, NULL, &output, argv + 2);
+    return 0;
+}
+#undef ARG_IS
 
 int disassemble_source(FILE *file) {
     SourceFile input = {0}, output = {0};
@@ -683,6 +732,7 @@ FILE *open_regular_input(const SourceChar *path, SourceChar *const *source_args)
 
 #ifndef _WIN32
 int source_command(int argc, char **argv) {
+    if (info_command(argc, argv) == 0) return 0;
     if (argc < 2) fail(ERR_NO_INPUT);
     if (!strcmp(argv[1], CHARLESS_ASSEMBLY_COMMAND))
         assembly_command_error(argv + 2, ERR_RUN_MODE);

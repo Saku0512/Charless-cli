@@ -94,9 +94,12 @@ jobs:
       - if: runner.os == 'Linux'
         name: Install Debian package and run both entry points
         run: |
-          bash desktop/linux.sh "$VERSION"
+          MAKEFLAGS="CHARLESS_VERSION=9.9.9" bash desktop/linux.sh "$VERSION"
           (cd dist && sha256sum -c *.deb.sha256)
           sudo apt-get install -y ./dist/*.deb
+          package_version=${VERSION/-rc./~rc.}
+          package_version=${package_version/-dev/~dev}
+          test "$(dpkg-query -W -f='${Version}' charless)" = "$package_version"
           python3 tests/test_format.py /usr/bin/63
           python3 tests/test_disassemble.py /usr/bin/63
           python3 tests/test_repl.py /usr/bin/63
@@ -104,12 +107,14 @@ jobs:
           test "$output" = 42
           if [ "$(uname -m)" = x86_64 ]; then
             python3 tests/test_assembly.py /usr/bin/63 --native
+            python3 tests/test_cli_info.py /usr/bin/63 --native --version "$VERSION"
             python3 tests/test_check.py /usr/bin/63 --native
             /usr/bin/63 tests/003.63
             output=$(./63.out)
             test "$output" = 42
           else
             python3 tests/test_assembly.py /usr/bin/63
+            python3 tests/test_cli_info.py /usr/bin/63 --version "$VERSION"
             python3 tests/test_check.py /usr/bin/63
           fi
           WEBKIT_DISABLE_COMPOSITING_MODE=1 timeout 90 xvfb-run -a /usr/bin/charless --smoke-test
@@ -118,13 +123,16 @@ jobs:
       - if: runner.os == 'macOS'
         name: Install macOS package and run both entry points
         run: |
-          bash desktop/macos.sh "$VERSION"
+          MAKEFLAGS="CHARLESS_VERSION=9.9.9" bash desktop/macos.sh "$VERSION"
           (cd dist && shasum -a 256 -c *.pkg.sha256)
           sudo installer -pkg dist/Charless-macos-arm64.pkg -target /
+          pkgutil --pkg-info-plist com.saku0512.charless.installer > "$RUNNER_TEMP/charless-package.plist"
+          test "$(plutil -extract pkg-version raw "$RUNNER_TEMP/charless-package.plist")" = "$VERSION"
           codesign --verify --deep --strict /Applications/Charless.app
           python3 tests/test_format.py /usr/local/bin/63
           python3 tests/test_check.py /usr/local/bin/63
           python3 tests/test_assembly.py /usr/local/bin/63
+          python3 tests/test_cli_info.py /usr/local/bin/63 --version "$VERSION"
           python3 tests/test_disassemble.py /usr/local/bin/63
           python3 tests/test_repl.py /usr/local/bin/63
           output=$(/usr/local/bin/63 72 tests/003.63)

@@ -246,6 +246,7 @@ static _Noreturn void argument_error(wchar_t *const *args, int assembly, int cod
 }
 
 int wmain(int argc, wchar_t **argv) {
+    if (info_command(argc, argv) == 0) return 0;
     if (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_INTERACTIVE_COMMAND))
         return run_interactive(argc);
     wchar_t *input = NULL, *output = NULL;

@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(bash windows/version.sh)
+display=$(bash scripts/version.sh)
+export CHARLESS_VERSION=$display
 out="$PWD/dist"
 mkdir -p "$out"
 tmp=$(mktemp -d)
@@ -24,15 +26,10 @@ cp "$tmp/fasm-$rev/LICENSE.TXT" "$out/FASM-LICENSE.txt"
     cd WIN32
     "${FASM:-fasm}" FASM.ASM "$out/fasm.exe"
 )
-sh runtime/build.sh "$tmp/win_integer.inc" -DCHARLESS_PE64
+bash windows/build-cli.sh "$out/63.exe"
 cc=${WINCC:-x86_64-w64-mingw32-gcc}
 flags=(-std=c11 -Wall -Wextra -municode -Os -s -static -Wl,--no-insert-timestamp)
-"$cc" "${flags[@]}" -I"$tmp" -DCHARLESS_PE64 -D__USE_MINGW_ANSI_STDIO=1 \
-    -o "$out/63.exe" windows/compiler.c src/{tokenizer,vm,run,repl,format,utils}.c \
-    src/codegen/*.c
 "$cc" "${flags[@]}" -o "$out/path.exe" windows/path.c -ladvapi32 -luser32
-display=$version
-if [[ -n ${CHARLESS_RC:-} ]]; then display=${CHARLESS_RC#v}; fi
 gui=()
 if [[ ${CHARLESS_GUI:-0} == 1 ]]; then
     test -s "$out/Charless.exe" && test -s "$out/WebView2Setup.exe" || exit 1

@@ -3,7 +3,7 @@ set -euo pipefail
 root=$PWD
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-unset GH_TOKEN GITHUB_TOKEN CHARLESS_STABLE
+unset CHARLESS_VERSION GH_TOKEN GITHUB_TOKEN CHARLESS_STABLE
 export GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=push GH_REPO=fixture/Charless
 export tag=v1.0.0-rc.1
