@@ -33,6 +33,7 @@ class Repl(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.cwd = Path(tmp.name)
+        self.terminal_slaves = {}
 
     def session(self, lines, out=b"", err=b"", *, ending=b"\n", final=True):
         data = ending.join(lines) + (ending if final else b"")
@@ -506,6 +507,7 @@ class Repl(unittest.TestCase):
 
         p = subprocess.Popen([CLI, "69"], stdin=slave, stdout=slave, stderr=slave,
                              cwd=self.cwd, preexec_fn=take_terminal if controlling else None)
+        self.terminal_slaves[p.pid] = slave
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
 
@@ -561,12 +563,47 @@ class Repl(unittest.TestCase):
         os.write(master, b"\x04")
         self.assertEqual(p.wait(timeout=5), 0)
 
-    def queue_vintr(self, p, master, pending, following=b""):
-        # Do not let the REPL read the VEOF record before SIGINT is pending.
+    def wait_terminal_batch(self, p, data, *, vintr):
+        import array
+        import fcntl
+        import termios
+        import time
+
+        # These fixtures enqueue only complete canonical records, with VEOF
+        # and VLNEXT (which quotes LF). Neither control byte is returned.
+        # The PTY master's write may return before the asynchronous Linux
+        # line discipline has received all bytes or generated SIGINT.
+        expected = len(data.replace(b"\x04", b"").replace(b"\x16", b""))
+        deadline = time.monotonic() + 10
+        sigint = 1 << (signal.SIGINT - 1)
+        while True:
+            queued = array.array("i", [0])
+            fcntl.ioctl(self.terminal_slaves[p.pid], termios.FIONREAD, queued, True)
+            pending_signals = 0
+            if vintr:
+                for line in Path(f"/proc/{p.pid}/status").read_text().splitlines():
+                    if line.startswith(("SigPnd:", "ShdPnd:")):
+                        pending_signals |= int(line.split()[1], 16)
+            if queued[0] == expected and (not vintr or pending_signals & sigint):
+                return
+            self.assertLess(time.monotonic(), deadline,
+                            (queued[0], expected, pending_signals))
+            time.sleep(0.001)
+
+    def queue_vintr(self, p, master, pending, following=b"", *, terminal=True):
+        # Stop the REPL and don't resume until both complete records and the
+        # interrupt really exist in the kernel. Merely completing os.write()
+        # does not establish that ordering on a busy Linux system.
         p.send_signal(signal.SIGSTOP)
         self.assertTrue(os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1]))
         try:
-            os.write(master, pending + b"\x03" + following)
+            if terminal:
+                os.write(master, pending + b"\x03" + following)
+                self.wait_terminal_batch(p, pending + following, vintr=True)
+            else:
+                os.write(master, pending + following)
+                self.wait_terminal_batch(p, pending + following, vintr=False)
+                p.send_signal(signal.SIGINT)
         finally:
             p.send_signal(signal.SIGCONT)
 
@@ -676,16 +713,7 @@ class Repl(unittest.TestCase):
                         # fragment first so the subsequent LF ends that line.
                         prefix = b"6\x043" if not op else RESET
                         pending = prefix + b"\x16\n" + tail + b"999\n"
-                        if noflush:
-                            self.queue_vintr(p, master, pending)
-                        else:
-                            p.send_signal(signal.SIGSTOP)
-                            self.assertTrue(os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1]))
-                            try:
-                                os.write(master, pending)
-                                p.send_signal(signal.SIGINT)
-                            finally:
-                                p.send_signal(signal.SIGCONT)
+                        self.queue_vintr(p, master, pending, terminal=noflush)
                         diag = b"6102" + (op + b"1" if op else b"0000")
                         expect(diag + b"\n69> 1\n69> 40009991\n69> ")
                         os.write(master, b"\x04")
