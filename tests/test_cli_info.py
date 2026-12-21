@@ -109,6 +109,38 @@ class Info(unittest.TestCase):
             self.assertEqual((p.returncode, p.stderr), (1, b"20050000" + NL))
             self.assertEqual(file.read_bytes(), b"untouched")
 
+    def test_write_failure_diagnostic_goes_to_a_separate_regular_file(self):
+        file = self.cwd / "output"
+        diagnostic = self.cwd / "diagnostic"
+        file.write_bytes(b"untouched")
+        for command in ("68", "76"):
+            with file.open("rb") as sink, diagnostic.open("wb") as errors:
+                p = self.cli(command, stdout=sink, stderr=errors)
+            self.assertEqual(p.returncode, 1)
+            self.assertEqual(diagnostic.read_bytes(), b"20050000" + NL)
+            self.assertEqual(file.read_bytes(), b"untouched")
+
+    def test_write_failure_does_not_append_diagnostic_to_same_file(self):
+        file = self.cwd / "output"
+        file.write_bytes(b"untouched")
+        for command in ("68", "76"):
+            with file.open("rb") as sink, file.open("ab") as errors:
+                p = self.cli(command, stdout=sink, stderr=errors)
+            self.assertEqual(p.returncode, 1)
+            self.assertEqual(file.read_bytes(), b"untouched")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX descriptors")
+    def test_closed_stdout_and_closed_diagnostic_descriptor(self):
+        for command in ("68", "76"):
+            for close_diagnostics in (False, True):
+                def close():
+                    os.close(1)
+                    if close_diagnostics:
+                        os.close(2)
+                p = self.cli(command, capture_output=True, preexec_fn=close)
+                expected = b"" if close_diagnostics else b"20050000" + NL
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (1, b"", expected))
+
     def test_broken_pipe_is_numeric_write_failure(self):
         for command in ("68", "76"):
             read_fd, write_fd = os.pipe()
