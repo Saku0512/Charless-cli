@@ -81,6 +81,21 @@ try {
     # must still normalize. Establish both sentinel files if the runner's
     # .NET filesystem APIs can create/address them distinctly.
     $plainAssembly = "$probeDir\literal.s"
+    function Invoke-StageOutput($name) {
+        # ArgumentList preserves trailing spaces; capture stderr directly to
+        # avoid shell formatting of numeric native diagnostics.
+        $p = [Diagnostics.Process]::new()
+        $p.StartInfo.FileName = "$probeDir\63.exe"
+        $p.StartInfo.UseShellExecute = $false
+        $p.StartInfo.RedirectStandardError = $true
+        foreach ($arg in @('61', "$probeDir\probe.63", '-o', $name)) { $p.StartInfo.ArgumentList.Add($arg) }
+        try {
+            if (!$p.Start()) { throw 'Assembly stage probe did not start' }
+            $pending = $p.StandardError.ReadToEndAsync()
+            if (!$p.WaitForExit(10000)) { $p.Kill(); $p.WaitForExit(); throw 'Assembly stage probe timed out' }
+            return [pscustomobject]@{ Status = $p.ExitCode; Diagnostic = $pending.Result.Trim() }
+        } finally { $p.Dispose() }
+    }
     foreach ($suffix in '.', ' ') {
         $literalAssembly = '\\?\' + $plainAssembly + $suffix
         $ordinarySentinel = 'ordinary name sentinel'
@@ -99,15 +114,17 @@ try {
             Write-Host "Runner did not expose distinct literal extended name ($suffix); checking rejection and ordinary sentinel"
             [IO.File]::WriteAllText($plainAssembly, $ordinarySentinel)
         }
-        $diagnostic = (& "$probeDir\63.exe" 61 "$probeDir\probe.63" -o $literalAssembly 2>&1 | Out-String).Trim()
-        $status = $LASTEXITCODE
+        $result = Invoke-StageOutput $literalAssembly
+        $status = $result.Status
+        $diagnostic = $result.Diagnostic
         if ($status -ne 1 -or $diagnostic -cne '20020000' -or
             [IO.File]::ReadAllText($plainAssembly) -cne $ordinarySentinel -or
             ($literalDistinct -and [IO.File]::ReadAllText($literalAssembly) -cne $extendedSentinel)) {
             throw "Extended output ($suffix) not safely rejected: exit=$status diagnostic=[$diagnostic] distinct=$literalDistinct"
         }
-        $diagnostic = (& "$probeDir\63.exe" 61 "$probeDir\probe.63" -o ($plainAssembly + $suffix) 2>&1 | Out-String).Trim()
-        $status = $LASTEXITCODE
+        $result = Invoke-StageOutput ($plainAssembly + $suffix)
+        $status = $result.Status
+        $diagnostic = $result.Diagnostic
         if ($status -or [IO.File]::ReadAllText($plainAssembly) -ceq $ordinarySentinel -or
             ($literalDistinct -and [IO.File]::ReadAllText($literalAssembly) -cne $extendedSentinel)) {
             throw "Ordinary output ($suffix) did not normalize safely: exit=$status diagnostic=[$diagnostic] distinct=$literalDistinct"
