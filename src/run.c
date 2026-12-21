@@ -346,6 +346,109 @@ _Noreturn void source_command_error(SourceChar *const *source_args, int code) {
     fail(code);
 }
 
+#ifdef _WIN32
+#define ARG_IS(arg, value) (!wcscmp((arg), L"" value))
+#else
+#define ARG_IS(arg, value) (!strcmp((arg), value))
+#endif
+
+int legacy_assembly_requested(SourceChar *const *args) {
+    // -o consumes its following argument, even when it happens to be "-s".
+    // Scan before reporting argument failures so a later -s is protected too.
+    for (; *args; ++args) {
+        if (ARG_IS(*args, "-s")) return 1;
+        if (ARG_IS(*args, "-o") && args[1]) ++args;
+    }
+    return 0;
+}
+
+static int assembly_source_name(const SourceChar *name) {
+#ifdef _WIN32
+    size_t len = wcslen(name);
+#else
+    size_t len = strlen(name);
+#endif
+    return len >= 3 && ARG_IS(name + len - 3, ".63");
+}
+
+SourceChar *assembly_default_output(const SourceChar *input) {
+    if (!assembly_source_name(input)) return NULL;
+#ifdef _WIN32
+    wchar_t full[MAX_PATH];
+    DWORD length = GetFullPathNameW(input, MAX_PATH, full, NULL);
+    if (!length || length >= MAX_PATH) return NULL;
+    const wchar_t *base = wcsrchr(full, L'\\');
+    if (!base) return NULL;
+    ++base;
+    size_t len = wcslen(base);
+#else
+    const char *base = strrchr(input, '/');
+    base = base ? base + 1 : input;
+    size_t len = strlen(base);
+#endif
+    if (!assembly_source_name(base)) return NULL;
+    // ".63" becomes ".s" plus NUL, needing exactly len code units.
+    SourceChar *name = malloc(len * sizeof *name);
+    if (name) {
+        memcpy(name, base, (len - 3) * sizeof *name);
+        name[len - 3] = '.';
+        name[len - 2] = 's';
+        name[len - 1] = 0;
+    }
+    return name;
+}
+
+_Noreturn void assembly_command_error(SourceChar *const *args, int code) {
+    SourceFile dest = {0};
+    // On malformed arguments, there may be no selected input or -o yet.
+    // Protect both explicit candidates and all possible default .s names.
+    if (args && inspect_file(stderr, &dest) && dest.regular) {
+        for (SourceChar *const *arg = args; *arg; ++arg) {
+            if (!assembly_source_name(*arg)) continue;
+            SourceChar *name = assembly_default_output(*arg);
+            if (!name) exit(EXIT_FAILURE);
+            SourceChar *paths[] = {name, NULL};
+            int safe = separate_from_candidates(&dest, paths);
+            free(name);
+            if (!safe) exit(EXIT_FAILURE);
+        }
+    }
+    source_command_error(args, code);
+}
+
+AssemblyArguments assembly_arguments(SourceChar *const *args) {
+    AssemblyArguments result = {0};
+    for (SourceChar *const *arg = args; *arg; ++arg) {
+        if (ARG_IS(*arg, "-o")) {
+            if (result.output) assembly_command_error(args, ERR_RUN_MODE);
+            if (!arg[1] || !arg[1][0] || arg[1][0] == '-')
+                assembly_command_error(args, ERR_MISSING_OUTPUT);
+            result.output = *++arg;
+        } else {
+            if ((*arg)[0] == '-') assembly_command_error(args, ERR_RUN_MODE);
+            if (result.input) assembly_command_error(args, ERR_MULTIPLE_INPUTS);
+            result.input = *arg;
+        }
+    }
+    if (!result.input) assembly_command_error(args, ERR_NO_INPUT);
+    return result;
+}
+#undef ARG_IS
+
+void guard_assembly_streams(SourceChar *const *paths) {
+    SourceFile dest = {0};
+    // No diagnostic can safely be written if stderr aliases either path.
+    if (inspect_file(stderr, &dest) && dest.regular) {
+        if (!separate_from_candidates(&dest, paths)) exit(EXIT_FAILURE);
+    }
+    if (inspect_file(stdout, &dest) && dest.regular &&
+        !separate_from_candidates(&dest, paths))
+        source_command_error(paths, ERR_SAME_FILE);
+    // A staged write that hits RLIMIT_FSIZE must fail with a numeric
+    // diagnostic and run the exit cleanup, not die from SIGXFSZ.
+    if (!prepare_source_output(stderr)) source_command_error(paths, ERR_WRITE);
+}
+
 // Capture the source identity before parsing consumes/closes its FILE. Only
 // reject an alias if the command would actually write to that stream.
 static int capture_input(FILE *file, SourceFile *input) {
@@ -568,6 +671,8 @@ FILE *open_regular_input(const SourceChar *path, SourceChar *const *source_args)
 #ifndef _WIN32
 int source_command(int argc, char **argv) {
     if (argc < 2) fail(ERR_NO_INPUT);
+    if (!strcmp(argv[1], CHARLESS_ASSEMBLY_COMMAND))
+        assembly_command_error(argv + 2, ERR_RUN_MODE);
     if (!strcmp(argv[1], CHARLESS_INTERACTIVE_COMMAND)) return run_interactive(argc);
     int check = !strcmp(argv[1], CHARLESS_CHECK_COMMAND);
     int disassemble = !strcmp(argv[1], CHARLESS_DISASSEMBLE_COMMAND);

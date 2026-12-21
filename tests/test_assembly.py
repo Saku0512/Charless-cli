@@ -1,0 +1,325 @@
+"""Exercise numeric assembly emission on installed and locally built CLIs."""
+import os
+from pathlib import Path
+import subprocess
+import shutil
+import stat
+import sys
+import tempfile
+import unittest
+
+CLI = Path(sys.argv.pop(1)).resolve()
+NATIVE = sys.argv[1:2] == ["--native"]
+if NATIVE:
+    sys.argv.pop(1)
+NL = os.linesep.encode()
+SAMPLES = Path(__file__).resolve().parent
+PROGRAM = (SAMPLES / "003.63").read_bytes()
+OLD = b"previous assembly\n"
+
+
+class Assembly(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.cwd = Path(work.name)
+        self.source = self.cwd / "例 61.63"
+        self.source.write_bytes(PROGRAM)
+        self.output = self.cwd / "例 61.s"
+
+    def cli(self, *args, no_tools=True, **kwargs):
+        env = os.environ.copy()
+        if no_tools:
+            env["PATH"] = str(self.cwd / "missing")
+            env["TMPDIR"] = str(self.cwd / "missing")
+        return subprocess.run([str(CLI), *map(str, args)], cwd=self.cwd,
+                              env=env, timeout=30, **kwargs)
+
+    def files(self):
+        return {p.name for p in self.cwd.iterdir()}
+
+    def fail_cli(self, *args, error=None):
+        before = {p.name: p.read_bytes() for p in self.cwd.iterdir()
+                  if p.is_file()}
+        names = self.files()
+        result = self.cli(*args, capture_output=True)
+        self.assertEqual(result.returncode, 1, (args, result))
+        self.assertEqual(result.stdout, b"")
+        if error is None:
+            self.assertRegex(result.stderr, rb"^[0-9]{8,}\r?\n$")
+        else:
+            self.assertEqual(result.stderr, error + NL)
+        self.assertEqual(self.files(), names)
+        for name, data in before.items():
+            self.assertEqual((self.cwd / name).read_bytes(), data, name)
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_default_and_explicit_output_match_legacy_and_execute(self):
+        # A separate cwd matters: the default is the source basename, not its directory.
+        nested = self.cwd / "sub directory"
+        nested.mkdir()
+        source = nested / self.source.name
+        self.source.rename(source)
+        before = source.stat()
+        self.output.write_bytes(OLD)
+        p = self.cli("61", source, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout, b"")
+        self.assertEqual(p.stderr, b"")
+        result = self.output.read_bytes()
+        self.assertNotEqual(result, OLD)
+        self.assertIn(b".Lop0:", result)
+        self.assertEqual(self.files(), {nested.name, self.output.name})
+        self.assertEqual(set(nested.iterdir()), {source})
+        self.assertEqual(source.read_bytes(), PROGRAM)
+        self.assertEqual(source.stat().st_mtime_ns, before.st_mtime_ns)
+        legacy = self.cwd / "legacy.s"
+        p = self.cli("-s", source, "-o", legacy, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(legacy.read_bytes(), result)
+        explicit = self.cwd / "別 名.s"
+        for args in [("61", source, "-o", explicit),
+                     ("61", "-o", explicit, source)]:
+            p = self.cli(*args, capture_output=True)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+            self.assertEqual(explicit.read_bytes(), result)
+        self.assertEqual(self.files(), {nested.name, self.output.name, legacy.name, explicit.name})
+        exe = self.cwd / ("program.exe" if os.name == "nt" else "program")
+        p = self.cli(explicit, "-o", exe, no_tools=False, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = subprocess.run([str(exe)], capture_output=True, timeout=10)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"42\n", b""))
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_numeric_filename_compiles_instead_of_dispatching(self):
+        source = self.cwd / "61.63"
+        source.write_bytes(PROGRAM)
+        p = self.cli(source.name, no_tools=False, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        exe = self.cwd / ("63.out.exe" if os.name == "nt" else "63.out")
+        p = subprocess.run([str(exe)], capture_output=True, timeout=10)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"42\n", b""))
+        self.assertEqual(self.files(), {self.source.name, source.name, exe.name})
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_valid_source_is_never_executed(self):
+        for raw in (b"7002009900200", b"101200020200", b"020200", b"",
+                    b"900200 comment", b"500200990" + b"9" * 1200 + b"200"):
+            with self.subTest(raw=raw[:30]):
+                self.source.write_bytes(raw)
+                p = self.cli("61", self.source, input=b"", capture_output=True)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+                self.assertTrue(self.output.is_file())
+                self.assertEqual(self.source.read_bytes(), raw)
+                self.assertEqual(self.files(), {self.source.name, self.output.name})
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_bad_arguments_do_not_clobber_existing_output(self):
+        self.output.write_bytes(OLD)
+        self.assertEqual(self.source.read_bytes(), PROGRAM)
+        for args, error in [
+            (("61",), b"10010000"),
+            (("61", "-o", self.output), b"10010000"),
+            (("61", self.source, self.source), b"10020000"),
+            (("61", self.source, "-o"), b"10030000"),
+            (("61", self.source, "-o", ""), b"10030000"),
+            (("61", self.source, "-o", "-s"), b"10030000"),
+            (("61", self.source, "-o", "-o"), b"10030000"),
+            (("61", self.source, "-o", self.output, "-o", "unused.s"), b"10050000"),
+            (("61", self.source, "-s"), b"10050000"),
+            (("61", self.output), b"10040000"),
+            (("61", "missing.63"), b"20010000"),
+            (("61", "file.txt"), b"10630000"),
+        ]:
+            with self.subTest(args=args):
+                self.fail_cli(*args, error=error)
+
+    def test_unassigned_or_malformed_mode_is_never_accepted(self):
+        for mode in ("061", "61x", "0x61", "assembly", "asm"):
+            with self.subTest(mode=mode):
+                self.fail_cli(mode, self.source)
+
+    @unittest.skipIf(NATIVE, "VM-only build")
+    def test_vm_only_rejects_numeric_assembly_without_output(self):
+        self.output.write_bytes(OLD)
+        for args in (("61",), ("61", self.source),
+                     ("61", self.source, "-o", self.output),
+                     ("61", "missing.63"), ("61", self.output)):
+            with self.subTest(args=args):
+                self.fail_cli(*args, error=b"10050000")
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_parser_rejects_all_source_before_replacing_output(self):
+        self.output.write_bytes(OLD)
+        for raw, diagnostic in [
+            (b"5009901200", b"32005004"),
+            (b"0102003256200", b"30640108"),
+            (b"000\0", b"30010004"),
+            (b"000200123200", b"40001237"),
+            (b"7002009901200", b"47007001"),
+        ]:
+            with self.subTest(raw=raw):
+                self.source.write_bytes(raw)
+                self.fail_cli("61", self.source, error=diagnostic)
+                self.fail_cli("61", self.source, "-o", self.output, error=diagnostic)
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_same_file_and_hardlink_outputs_are_rejected(self):
+        self.fail_cli("61", self.source, "-o", self.source, error=b"20060000")
+        self.fail_cli("61", self.source.name, "-o", "." + os.sep + self.source.name,
+                      error=b"20060000")
+        alias = self.cwd / "alias.s"
+        os.link(self.source, alias)
+        self.fail_cli("61", self.source, "-o", alias, error=b"20060000")
+        self.assertTrue(os.path.samefile(alias, self.source))
+        # The implicit default can also be a hard link to the source.
+        os.link(self.source, self.output)
+        self.fail_cli("61", self.source, error=b"20060000")
+
+    @unittest.skipUnless(NATIVE and os.name == "posix", "POSIX links/FIFO")
+    def test_symlinks_and_special_files(self):
+        alias = self.cwd / "alias.s"
+        alias.symlink_to(self.source)
+        self.fail_cli("61", self.source, "-o", alias, error=b"20060000")
+        self.assertTrue(alias.is_symlink())
+        fifo = self.cwd / "pipe.63"
+        os.mkfifo(fifo)
+        link = self.cwd / "pipe-link.63"
+        link.symlink_to(fifo)
+        for path in (fifo, link):
+            self.fail_cli("61", path, error=b"20040000")
+        self.fail_cli("61", self.source, "-o", fifo, error=b"20020000")
+        if Path("/dev/full").exists():
+            self.fail_cli("61", self.source, "-o", "/dev/full", error=b"20020000")
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_directory_and_missing_output_parent(self):
+        parent = self.cwd / "directory.63"
+        parent.mkdir()
+        self.fail_cli("61", parent, error=b"20040000")
+        self.fail_cli("61", self.source, "-o", parent, error=b"20020000")
+        self.fail_cli("61", self.source, "-o", self.cwd / "missing" / "file.s")
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_append_redirect_does_not_damage_source_or_destination(self):
+        # Even syntax/argument failures must not write diagnostics into source
+        # or the existing destination through an inherited alias.
+        self.output.write_bytes(OLD)
+        for raw, args in [(PROGRAM, ["61", self.source]),
+                          (b"5009901200", ["61", self.source]),
+                          (PROGRAM, ["61", self.source, "-o", self.output, "-o"])]:
+            self.source.write_bytes(raw)
+            for target in (self.source, self.output):
+                with self.subTest(raw=raw, target=target):
+                    with target.open("ab") as sink:
+                        p = self.cli(*args, stdout=subprocess.PIPE, stderr=sink)
+                    self.assertEqual(p.returncode, 1)
+                    self.assertEqual(p.stdout, b"")
+                    self.assertEqual(self.source.read_bytes(), raw)
+                    self.assertEqual(self.output.read_bytes(), OLD)
+                    self.assertEqual(self.files(), {self.source.name, self.output.name})
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_legacy_argument_failure_does_not_append_to_source(self):
+        for args in [("-s", self.source, "-o"), (self.source, "other.63", "-s")]:
+            with self.subTest(args=args):
+                with self.source.open("ab") as sink:
+                    p = self.cli(*args, stdout=subprocess.PIPE, stderr=sink)
+                self.assertEqual(p.returncode, 1)
+                self.assertEqual(p.stdout, b"")
+                self.assertEqual(self.source.read_bytes(), PROGRAM)
+                self.assertEqual(self.files(), {self.source.name})
+
+    def test_argument_errors_do_not_modify_implicit_assembly_destination(self):
+        self.output.write_bytes(OLD)
+        # The output name is relative to cwd, even for an absolute source path.
+        nested = self.cwd / "nested"
+        nested.mkdir()
+        source = nested / self.source.name
+        self.source.rename(source)
+        modes = [("61", source), ("61", source, "-o"), ("61", source, "other.63")]
+        if NATIVE:
+            modes = [("61", source, "-s"), *modes[1:],
+                     ("-s", source, "-o"), (source, "other.63", "-s")]
+        for args in modes:
+            with self.subTest(args=args):
+                with self.output.open("ab") as sink:
+                    p = self.cli(*args, stdout=subprocess.PIPE, stderr=sink)
+                self.assertEqual(p.returncode, 1)
+                self.assertEqual(p.stdout, b"")
+                self.assertEqual(self.output.read_bytes(), OLD)
+                self.assertEqual(source.read_bytes(), PROGRAM)
+                self.assertEqual(self.files(), {nested.name, self.output.name})
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_stdout_alias_and_stderr_hardlink_are_rejected(self):
+        self.output.write_bytes(OLD)
+        hardlink = self.cwd / "diagnostics"
+        os.link(self.source, hardlink)
+        for mode in ("61", "-s"):
+            with self.subTest(mode=mode):
+                for target in (self.source, self.output):
+                    with target.open("ab") as sink:
+                        p = self.cli(mode, self.source, stdout=sink, stderr=subprocess.PIPE)
+                    self.assertEqual((p.returncode, p.stderr), (1, b"20060000" + NL))
+                    self.assertEqual(self.source.read_bytes(), PROGRAM)
+                    self.assertEqual(self.output.read_bytes(), OLD)
+                with hardlink.open("ab") as sink:
+                    p = self.cli(mode, self.source, stdout=subprocess.PIPE, stderr=sink)
+                self.assertEqual(p.returncode, 1)
+                self.assertTrue(os.path.samefile(hardlink, self.source))
+                self.assertEqual(self.source.read_bytes(), PROGRAM)
+                self.assertEqual(self.output.read_bytes(), OLD)
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_emission_works_without_a_sibling_assembler(self):
+        standalone = self.cwd / "standalone"
+        standalone.mkdir()
+        copy = standalone / CLI.name
+        shutil.copy2(CLI, copy)
+        p = subprocess.run([str(copy), "61", str(self.source)], cwd=self.cwd,
+                           env=dict(os.environ, PATH=str(self.cwd / "missing")),
+                           capture_output=True, timeout=30)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+        self.assertTrue(self.output.is_file())
+        self.assertEqual(self.files(), {standalone.name, self.source.name, self.output.name})
+        self.assertEqual(set(standalone.iterdir()), {copy})
+
+    @unittest.skipUnless(NATIVE and os.name == "nt", "Windows device paths")
+    def test_windows_device_and_alternate_stream_outputs_are_rejected(self):
+        self.output.write_bytes(OLD)
+        for path in (r"\\.\pipe\charless-no-listener", str(self.source) + ":assembly",
+                     "NUL", "NUL.s", "CON.s", "COM1.s", "LPT1.s", "CONOUT$"):
+            with self.subTest(path=path):
+                self.fail_cli("61", self.source, "-o", path, error=b"20020000")
+
+    @unittest.skipUnless(NATIVE and os.name == "nt", "Windows read-only destination")
+    def test_windows_publication_failure_keeps_readonly_destination(self):
+        self.output.write_bytes(OLD)
+        self.output.chmod(stat.S_IREAD)
+        try:
+            for mode in ("61", "-s"):
+                with self.subTest(mode=mode):
+                    self.fail_cli(mode, self.source, error=b"20030000")
+        finally:
+            self.output.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"),
+                         "requires POSIX file-size limit")
+    def test_write_failure_keeps_existing_output_and_cleans_stage(self):
+        import resource
+        self.output.write_bytes(OLD)
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (128, 128))
+
+        for args in (("61", self.source), ("-s", self.source)):
+            p = self.cli(*args, capture_output=True, preexec_fn=limit)
+            self.assertEqual((p.returncode, p.stderr), (1, b"20050000\n"))
+            self.assertEqual(self.source.read_bytes(), PROGRAM)
+            self.assertEqual(self.output.read_bytes(), OLD)
+            self.assertEqual(self.files(), {self.source.name, self.output.name})
+
+
+if __name__ == "__main__":
+    unittest.main()

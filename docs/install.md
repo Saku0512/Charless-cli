@@ -42,6 +42,8 @@ shasum -a 256 -c Charless-macos-arm64.pkg.sha256
 
 「アプリケーション」の `Charless.app` から起動します。CLI は `/usr/local/bin/63` です。更新時は新しいパッケージを実行します。削除時はアプリを終了し、`/Applications/Charless.app` をゴミ箱に移動します。`pkgutil --files com.saku0512.charless.installer` で配置先を確認し、CLI がこのパッケージのものである場合のみ `sudo rm /usr/local/bin/63` を実行してから `sudo pkgutil --forget com.saku0512.charless.installer` で記録を削除します。
 
+Windows x64・Linux amd64 の開発版CLIでは、インストール後に `63 61 001.63`（PowerShell: `63.exe 61 '001.63'`）でアセンブリの出力を試せます。Linux arm64・macOS の VM 専用版では非対応です。[出力ファイルの指定方法](usage.md#出力ファイルを指定する)を参照してください。
+
 ## Windows x64
 
 管理者権限、WSL、GCC、winget は不要です。インストーラーとコンパイラは Windows 上で直接動作します。

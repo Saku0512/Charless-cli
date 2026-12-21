@@ -6,6 +6,7 @@
 #include "tokenizer.h"
 
 // CLI commands use the two hex digits of their ASCII initial.
+#define CHARLESS_ASSEMBLY_COMMAND "61"
 #define CHARLESS_CHECK_COMMAND "63"
 #define CHARLESS_DISASSEMBLE_COMMAND "64"
 #define CHARLESS_FORMAT_COMMAND "66"
@@ -19,6 +20,21 @@ int source_device_path(const wchar_t *path);
 #else
 typedef char SourceChar;
 #endif
+typedef struct {
+    SourceChar *input;
+    SourceChar *output;
+} AssemblyArguments;
+
+// Parse only the numeric assembly command, shared by both native frontends.
+AssemblyArguments assembly_arguments(SourceChar *const *args);
+int legacy_assembly_requested(SourceChar *const *args);
+// Caller owns the basename, or NULL on failure. For foo.63 this is foo.s.
+SourceChar *assembly_default_output(const SourceChar *input);
+// Also protects every potential implicit basename output on argument errors.
+_Noreturn void assembly_command_error(SourceChar *const *args, int code);
+// Protect input and output paths from inherited diagnostic/status streams.
+// Call before opening or creating files; legacy -s uses the same protection.
+void guard_assembly_streams(SourceChar *const *paths);
 // Pass all read-only command arguments (null terminated), or NULL otherwise.
 _Noreturn void source_command_error(SourceChar *const *source_args, int code);
 // Open only regular files. Nonregular inputs are rejected without waiting for a writer.

@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <libgen.h>
+#include <errno.h>
 
 #include "diagnostic.h"
 #include "codegen/codegen.h"
@@ -21,7 +21,7 @@ static void cleanup(void) {
 }
 
 static FILE *open_assembly(const char *dest) {
-    // Stage -s beside its destination so publication is a single rename.
+    // Stage assembly beside its destination so publication is a single rename.
     char *path;
     const char *slash = dest ? strrchr(dest, '/') : NULL;
     if (dest) {
@@ -39,7 +39,10 @@ static FILE *open_assembly(const char *dest) {
     }
     temporary = path;
     FILE *stream = fdopen(fd, "w");
-    if (!stream) fail(ERR_OPEN_OUTPUT);
+    if (!stream) {
+        close(fd);
+        fail(ERR_OPEN_OUTPUT);
+    }
     return stream;
 }
 
@@ -49,13 +52,16 @@ static void check_output(FILE *input, const char *output) {
     if (stat(output, &dst) == 0) {
         if (src.st_dev == dst.st_dev && src.st_ino == dst.st_ino) fail(ERR_SAME_FILE);
         if (!S_ISREG(dst.st_mode)) fail(ERR_OPEN_OUTPUT);
+    } else if (errno != ENOENT && errno != ENOTDIR) {
+        fail(ERR_OPEN_OUTPUT);
     }
 }
 
 int main(int argc, char *argv[]) {
     char *input_filename = NULL;
     char *output_filename = NULL;
-    int output_asm = 0; // Flag to output assembly instead of object file
+    int numeric_asm = argc > 1 && !strcmp(argv[1], CHARLESS_ASSEMBLY_COMMAND);
+    int output_asm = numeric_asm; // Assembly output instead of linking
 
     // Parse command-line arguments
     if (argc > 1 && (!strcmp(argv[1], CHARLESS_CHECK_COMMAND) ||
@@ -64,41 +70,49 @@ int main(int argc, char *argv[]) {
                      !strcmp(argv[1], CHARLESS_RUN_COMMAND) ||
                      !strcmp(argv[1], CHARLESS_FORMAT_COMMAND)))
         return source_command(argc, argv);
-    for (int i = 1; i < argc; i++) {
+    char **assembly_args = (numeric_asm || legacy_assembly_requested(argv + 1))
+                          ? argv + 1 + numeric_asm : NULL;
+    if (numeric_asm) {
+        AssemblyArguments args = assembly_arguments(argv + 2);
+        input_filename = args.input;
+        output_filename = args.output;
+    } else for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0) {
             if (i + 1 < argc) {
                 output_filename = argv[i + 1];
                 i++; // Skip the next argument
             } else {
-                fail(ERR_MISSING_OUTPUT);
+                assembly_command_error(assembly_args, ERR_MISSING_OUTPUT);
             }
         } else if (strcmp(argv[i], "-s") == 0) {
             output_asm = 1;
         } else {
             if (input_filename != NULL) {
-                fail(ERR_MULTIPLE_INPUTS);
+                assembly_command_error(assembly_args, ERR_MULTIPLE_INPUTS);
             }
             input_filename = argv[i];
         }
     }
 
     if (input_filename == NULL) {
-        fail(ERR_NO_INPUT);
+        assembly_command_error(assembly_args, ERR_NO_INPUT);
     }
 
     int assembly_input = ends_with(input_filename, ".s");
-    if (!assembly_input && !ends_with(input_filename, ".63")) fail(ERR_EXTENSION);
-    if (assembly_input && output_asm) fail(ERR_ASM_MODE);
+    if (!assembly_input && !ends_with(input_filename, ".63"))
+        assembly_command_error(assembly_args, ERR_EXTENSION);
+    if (assembly_input && output_asm) assembly_command_error(assembly_args, ERR_ASM_MODE);
 
     char *derived = NULL;
     if (!output_filename && output_asm) {
-        const char *base = basename(input_filename);
-        if (asprintf(&derived, "%.*s.s", (int)strlen(base) - 3, base) < 0)
-            fail(ERR_MEMORY);
+        derived = assembly_default_output(input_filename);
+        if (!derived) assembly_command_error(assembly_args, ERR_MEMORY);
         output_filename = derived;
     }
     if (!output_filename) output_filename = "63.out";
-    FILE *input = open_regular_input(input_filename, NULL);
+    char *paths[] = {input_filename, output_filename, NULL};
+    if (output_asm) guard_assembly_streams(paths);
+    FILE *input = open_regular_input(input_filename, output_asm ? paths : NULL);
     check_output(input, output_filename);
     if (atexit(cleanup) != 0) fail(ERR_OPEN_OUTPUT);
     if (assembly_input) {
@@ -116,13 +130,15 @@ int main(int argc, char *argv[]) {
     FILE *out_file = open_assembly(output_asm ? output_filename : NULL);
     generate_code(out_file, code);
     free(code);
-    if (ferror(out_file) || fclose(out_file) != 0) fail(ERR_WRITE);
+    int failed = ferror(out_file);
+    if (fclose(out_file) != 0 || failed) fail(ERR_WRITE);
 
     if (output_asm) {
         if (rename(temporary, output_filename) != 0) fail(ERR_RENAME);
         free(temporary);
         temporary = NULL;
-        printf("Compilation successful. Assembly code written to %s\n", output_filename);
+        if (!numeric_asm)
+            printf("Compilation successful. Assembly code written to %s\n", output_filename);
     } else {
         link_assembly(temporary, output_filename);
     }
