@@ -13,5 +13,5 @@ sh runtime/build.sh "$tmp/win_integer.inc" -DCHARLESS_PE64
 cc=${WINCC:-x86_64-w64-mingw32-gcc}
 "$cc" -std=c11 -Wall -Wextra -municode -Os -s -static -Wl,--no-insert-timestamp \
     -I"$tmp" -DCHARLESS_PE64 -D__USE_MINGW_ANSI_STDIO=1 \
-    -o "$output" windows/compiler.c src/{tokenizer,vm,run,repl,format,utils}.c \
+    -o "$output" windows/compiler.c src/{tokenizer,vm,run,repl,trace,format,utils}.c \
     src/codegen/*.c

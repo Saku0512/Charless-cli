@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS = -Wall -Wextra -std=c11 -g
 
 # --- Main Compiler ---
-VM_SRCS = src/tokenizer.c src/vm.c src/run.c src/repl.c src/format.c src/overwrite.c src/utils.c
+VM_SRCS = src/tokenizer.c src/vm.c src/run.c src/repl.c src/trace.c src/format.c src/overwrite.c src/utils.c
 SRCS_COMPILER = src/compiler.c src/linker.c src/codegen/codegen.c src/codegen/asm_header.c $(VM_SRCS)
 OBJS_COMPILER = $(SRCS_COMPILER:.c=.o)
 TARGET_COMPILER = 63
@@ -47,6 +47,7 @@ test-vm: vm tests/test_heap_runtime_runner tests/test_tokenizer_runner tests/tes
 	python3 tests/test_disassemble.py "$(CURDIR)/build/vm/63" --limit-failure-cli tests/test_listing_limit_runner
 	python3 tests/test_format.py "$(CURDIR)/build/vm/63"
 	python3 tests/test_repl.py "$(CURDIR)/build/vm/63" --interrupt-cli tests/test_repl_interrupt_runner
+	python3 tests/test_trace.py "$(CURDIR)/build/vm/63"
 
 test-version:
 	bash tests/test_cli_versions.sh
@@ -85,6 +86,7 @@ test: all $(TEST_RUNNERS)
 	@python3 tests/test_disassemble.py "$(CURDIR)/63" --limit-failure-cli tests/test_listing_limit_runner
 	@python3 tests/test_format.py "$(CURDIR)/63"
 	@python3 tests/test_repl.py "$(CURDIR)/63" --interrupt-cli tests/test_repl_interrupt_runner
+	@python3 tests/test_trace.py "$(CURDIR)/63"
 	@echo ""
 	@sh tests/test_files.sh
 	@sh tests/test_input.sh

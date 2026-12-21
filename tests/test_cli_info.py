@@ -48,12 +48,12 @@ class Info(unittest.TestCase):
         command_lines = [line.strip() for line in usage.splitlines() if line.startswith("  63 ")]
         actual = {re.match(r"63 ([0-9]{2}(?: 77)?|<file\.63>|<file\.s>|-s)(?:\s|$)", line).group(1)
                   for line in command_lines}
-        expected = {"63", "64", "66", "66 77", "68", "69", "72", "76"}
+        expected = {"63", "64", "66", "66 77", "68", "69", "72", "74", "76"}
         if opts.native:
             expected |= {"<file.63>", "<file.s>", "-s", "61"}
             self.assertIn("[-o <output>]", usage)
         self.assertEqual(actual, expected)
-        self.assertIn("74", help_text.split("Unavailable:", 1)[1])
+        self.assertIn("Debugger commands:", help_text)
         if not opts.native:
             self.assertIn("61", help_text.split("Unavailable:", 1)[1])
         self.assertEqual(list(self.cwd.iterdir()), [])
@@ -76,7 +76,7 @@ class Info(unittest.TestCase):
 
     def test_unassigned_or_nonexact_subcommands_are_not_accepted(self):
         for command in ("068", "076", "68x", "76x", "0x68", "0x76", "help",
-                        "version", "--help", "--version", "62", "65", "67", "74", "75", "77", "79"):
+                        "version", "--help", "--version", "62", "65", "67", "074", "74x", "75", "77", "79"):
             p = self.cli(command, capture_output=True)
             self.assertEqual((p.returncode, p.stdout), (1, b""), command)
             self.assertRegex(p.stderr, rb"^[0-9]{8,}\r?\n$")

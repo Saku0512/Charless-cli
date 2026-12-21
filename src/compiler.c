@@ -69,6 +69,7 @@ int main(int argc, char *argv[]) {
                      !strcmp(argv[1], CHARLESS_DISASSEMBLE_COMMAND) ||
                      !strcmp(argv[1], CHARLESS_INTERACTIVE_COMMAND) ||
                      !strcmp(argv[1], CHARLESS_RUN_COMMAND) ||
+                     !strcmp(argv[1], CHARLESS_TRACE_COMMAND) ||
                      !strcmp(argv[1], CHARLESS_FORMAT_COMMAND)))
         return source_command(argc, argv);
     char **assembly_args = (numeric_asm || legacy_assembly_requested(argv + 1))
