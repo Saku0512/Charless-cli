@@ -325,6 +325,69 @@ class RuntimeIO(unittest.TestCase):
                                    cwd=self.cwd, timeout=30)
             self.assertEqual((p.returncode, p.stderr), (1, b"20050000" + NL))
 
+
+    def test_runtime_diagnostic_respects_file_lock(self):
+        # Lock a byte far beyond the diagnostic itself. Windows mandatory
+        # locking won't reject an unguarded short write; our whole-file
+        # protocol must still reject the contended destination.
+        offset = 100
+        path = self.cwd / "errorlog"
+        for command in self.commands(b"020200"):
+            with self.subTest(command=command):
+                path.write_bytes(b"existing\n")
+                with path.open("r+b") as sink, path.open("r+b") as holder:
+                    holder.seek(offset)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.lockf(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB, 1)
+                    try:
+                        p = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, stderr=sink,
+                                           cwd=self.cwd, timeout=10)
+                        self.assertEqual((p.returncode, p.stdout), (1, b""))
+                    finally:
+                        if os.name == "nt":
+                            msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            fcntl.lockf(holder.fileno(), fcntl.LOCK_UN, 1)
+                self.assertEqual(path.read_bytes(), b"existing\n")
+                with path.open("ab") as sink:
+                    p = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=sink,
+                                       cwd=self.cwd, timeout=10)
+                    self.assertEqual((p.returncode, p.stdout), (1, b""))
+                    self.assertEqual(path.read_bytes(), b"existing\n50020201" + NL)
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX file-size limits")
+    def test_runtime_diagnostic_requires_full_record_budget(self):
+        import resource
+
+        path = self.cwd / "errorlog"
+        record = b"50020201\n"
+        for command in self.commands(b"020200"):
+            for mode in ("r+b", "ab"):
+                for fits in (False, True):
+                    with self.subTest(command=command, mode=mode, fits=fits):
+                        original = b"old"
+                        path.write_bytes(original)
+                        with path.open(mode) as sink:
+                            # O_APPEND must use EOF rather than the seek offset.
+                            # Ordinary files use the current offset.
+                            sink.seek(0 if mode == "ab" else 1)
+                            start = len(original) if mode == "ab" else 1
+                            budget = start + len(record) - int(not fits)
+                            def limit():
+                                resource.setrlimit(resource.RLIMIT_FSIZE, (budget, budget))
+                            p = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                               stdout=subprocess.PIPE, stderr=sink,
+                                               cwd=self.cwd, preexec_fn=limit, timeout=10)
+                        self.assertEqual((p.returncode, p.stdout), (1, b""))
+                        expected = original[:start] + record if fits else original
+                        self.assertEqual(path.read_bytes(), expected)
+
     @unittest.skipIf(os.name == "nt", "requires POSIX file-size limits")
     def test_file_size_limit(self):
         import resource

@@ -101,7 +101,7 @@
   let stack: StackSummary | null = null;
   let chooser: HTMLDetailsElement;
   let upload: HTMLInputElement;
-  let inputReply: HTMLInputElement;
+  let inputReply: HTMLTextAreaElement;
   let stepButton: HTMLButtonElement;
   let consoleView: HTMLDivElement;
   let reply = '';
@@ -336,7 +336,7 @@
     }
   }
 
-  async function copy(text: string, target: 'source' | 'output') {
+  async function copy(text: string, target: 'source' | 'output' | 'diagnostic') {
     try {
       await navigator.clipboard.writeText(text);
       copied = target;
@@ -462,9 +462,13 @@
     worker?.postMessage({ type: 'breakpoints', breakpoints: [...next] });
   }
 
+  // Match bridge.c/VM tokenization, not JavaScript's wider Unicode whitespace set.
+  // Non-ASCII space characters are invalid tokens and must reach the VM.
+  const hasInputToken = (text: string) => /[^ \t\r\n\v\f]/.test(text);
+
   function resume() {
-    if (!worker || !reply.trim() || status !== 'waiting') return;
-    stdin += (stdin && !/\s$/.test(stdin) ? '\n' : '') + reply;
+    if (!worker || !hasInputToken(reply) || status !== 'waiting') return;
+    stdin += (stdin && !/[ \t\r\n\v\f]$/.test(stdin) ? '\n' : '') + reply;
     currentInstruction = stack = null;
     editor.execution(null);
     worker.postMessage({ type: 'input', stdin: reply });
@@ -472,10 +476,31 @@
     reply = '';
   }
 
+  function editableDropTarget(target: EventTarget | null) {
+    return (target instanceof HTMLElement && target.isContentEditable) ||
+      ((target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) &&
+        !target.disabled && !target.readOnly);
+  }
+
+  function guardDesktopDrop(event: DragEvent) {
+    if (!desktop) return;
+    const types = Array.from(event.dataTransfer?.types ?? []);
+    // File/URL drops can navigate native WebViews. Permit only normal text
+    // dragging into an editable control, not navigation or file loading.
+    if (!editableDropTarget(event.target) || !types.includes('text/plain') ||
+        types.some((type) => type !== 'text/plain' && type !== 'text/html')) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+    }
+  }
+
   function key(event: KeyboardEvent) {
     if (
       desktop &&
-      (event.key === 'F5' || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'r'))
+      (['F5', 'BrowserRefresh', 'BrowserBack', 'BrowserForward'].includes(event.key) ||
+        ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'r') ||
+        (event.altKey && ['ArrowLeft', 'ArrowRight'].includes(event.key) && !editableDropTarget(event.target)))
     ) {
       event.preventDefault();
       return;
@@ -550,13 +575,21 @@
 </svelte:head>
 <svelte:window
   on:keydown|capture={key}
+  on:contextmenu|capture={(event) => {
+    // Even the production WebKit context menu exposes Reload, bypassing
+    // the keyboard guard and native dirty-document close confirmation.
+    // Other WebView runtimes may expose different navigation actions.
+    if (desktop) event.preventDefault();
+  }}
+  on:dragover|capture={guardDesktopDrop}
+  on:drop|capture={guardDesktopDrop}
   on:click={(e) => {
     if (e.target instanceof Node && !chooser.contains(e.target)) chooser.open = false;
   }}
   on:beforeunload={(event) => {
     // Even a clean snapshot may be exporting a new copy; navigation can
     // interrupt that write before the browser confirms its completion.
-    if (!desktop && (pendingWebSave || differsFromSaved(source, saved, documentGeneration, pendingWebSave))) {
+    if (pendingWebSave || differsFromSaved(source, saved, documentGeneration, pendingWebSave)) {
       event.preventDefault();
       event.returnValue = true;
     }
@@ -769,8 +802,8 @@
           <div class="tools">
             <button
               title="出力をコピー"
-              disabled={!output && !fault}
-              on:click={() => copy(output + (fault?.numeric ?? ''), 'output')}
+              disabled={!output}
+              on:click={() => copy(output, 'output')}
             >
               {#if copied === 'output'}<Check size={16} />{:else}<Copy size={16} />{/if}
             </button>
@@ -785,6 +818,10 @@
             <div class="error" role="alert">
               <strong><CircleAlert size={16} />{fault.numeric}</strong>
               {fault.message}
+              <button title="診断をコピー" on:click={() => fault && copy(fault.numeric, 'diagnostic')}>
+                {#if copied === 'diagnostic'}<Check size={14} />{:else}<Copy size={14} />{/if}
+                診断をコピー
+              </button>
               {#if fault.position}
                 <button on:click={() => fault?.offset != null && editor.jump(fault.offset)}>
                   {fault.line} 行 {fault.column} 列目（{fault.position} バイト目）<ArrowUpRight
@@ -801,13 +838,20 @@
         </div>
         {#if status === 'waiting'}
           <form on:submit|preventDefault={resume}>
-            <input
+            <textarea
               bind:this={inputReply}
               bind:value={reply}
+              rows="2"
+              spellcheck="false"
               placeholder="追加入力して Enter"
               aria-label="追加入力"
-            />
-            <button title="送信" disabled={!reply.trim()}><Send size={17} /></button>
+              on:keydown={(event) => {
+                if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+                event.preventDefault();
+                resume();
+              }}
+            ></textarea>
+            <button title="送信" disabled={!hasInputToken(reply)}><Send size={17} /></button>
           </form>
         {/if}
         <div class="status" role="status" data-status={status}>

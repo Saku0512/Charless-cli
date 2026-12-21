@@ -111,6 +111,37 @@ try {
         }
     }
 
+    Write-Host "Phase: concurrent installer contention"
+    # A user may start a CLI and GUI install at once, possibly from two
+    # sessions. Hold the same per-user global lock while running both setup
+    # editions: neither may create a new registration or claim its root.
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $mutexName = "Global\Charless.Install.$sid"
+    $lockCreated = $false
+    $installerLock = [Threading.Mutex]::new($false, $mutexName, [ref]$lockCreated)
+    if (!$lockCreated) { $installerLock.Dispose(); throw 'An installer is already active' }
+    try {
+        foreach ($installer in $cliSetup, $guiSetup) {
+            $destination = Join-Path $work ('concurrent ' + (Split-Path $installer -Leaf))
+            if ((Run-Setup $installer "/S /D=$destination") -eq 0 -or
+                (Test-Path $destination) -or (Test-Path $key) -or (Test-Path $shortcut) -or
+                [string][Environment]::GetEnvironmentVariable('Path', 'User') -cne [string]$before) {
+                throw 'Install did not serialize against another active installer'
+            }
+        }
+    } finally { $installerLock.Dispose() }
+
+    # A literal %NAME% directory exists on NTFS, but REG_EXPAND_SZ PATH
+    # would expand that component into a different path when read.
+    $percentRoot = Join-Path $work 'literal %TEMP% folder'
+    foreach ($installer in $cliSetup, $guiSetup) {
+        if ((Run-Setup $installer "/S /D=$percentRoot") -eq 0 -or
+            (Test-Path $percentRoot) -or (Test-Path $key) -or (Test-Path $shortcut) -or
+            [string][Environment]::GetEnvironmentVariable('Path', 'User') -cne [string]$before) {
+            throw 'Install accepted an ambiguous percent-containing PATH directory'
+        }
+    }
+
     Write-Host "Phase: unregistered destination collisions"
     # /D may select a directory which does not belong to Charless. Exercise
     # each reserved name independently in both editions, not a group where
@@ -225,6 +256,24 @@ try {
     }
     if ((Run-Setup $guiSetup) -ne 0) { throw 'CLI-to-GUI update failed' }
     Assert-Installed $root $true
+
+    # Hold the lock again after installation. Updates and copied
+    # uninstallers must share the very same lock as fresh setup.
+    $installerLock = [Threading.Mutex]::new($false, $mutexName, [ref]$lockCreated)
+    if (!$lockCreated) { $installerLock.Dispose(); throw 'An installer is already active' }
+    try {
+        $oldGuiHash = (Get-FileHash -LiteralPath "$root\Charless.exe").Hash
+        $oldUninstallHash = (Get-FileHash -LiteralPath "$root\Uninstall.exe").Hash
+        if ((Run-Setup $cliSetup) -eq 0 -or (Run-Setup $guiSetup) -eq 0 -or
+            (Run-Uninstall $root) -eq 0) {
+            throw 'Update or uninstall did not serialize against an active installer'
+        }
+        Assert-Installed $root $true
+        if ((Get-FileHash -LiteralPath "$root\Charless.exe").Hash -ne $oldGuiHash -or
+            (Get-FileHash -LiteralPath "$root\Uninstall.exe").Hash -ne $oldUninstallHash) {
+            throw 'Contending setup or uninstall modified an installed file'
+        }
+    } finally { $installerLock.Dispose() }
 
     Write-Host "Phase: locked GUI downgrade and uninstall"
     # Hold a real Windows sharing lock instead of depending on GUI launch

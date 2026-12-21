@@ -465,8 +465,7 @@ i {
   margin-right: auto;
 }
 textarea,
-.console,
-form input {
+.console {
   font: 15px/1.85 var(--mono);
   color: var(--text);
   padding: 18px 22px;
@@ -560,7 +559,7 @@ form {
   border-radius: 8px;
   color: var(--accent);
 }
-form input {
+form textarea {
   padding: 6px 10px;
   border: none;
   outline: none;

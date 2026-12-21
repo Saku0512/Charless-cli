@@ -26,6 +26,18 @@ test('命令名とエラーの説明がCLIと仕様書に揃っている', () =>
       assert(code && description);
       return [code, description];
     })));
+  // Every emitted public code must have a unique four-digit specification
+  // entry and matching editor description, not merely matching text tables.
+  const declared = [...readFileSync(join(root, 'src/diagnostic.h'), 'utf8')
+    .matchAll(/ERR_\w+\s*=\s*(\d+)/g)].map(([, code]) => code);
+  assert(declared.every((code) => /^\d{4}$/.test(code ?? '')));
+  assert.deepEqual(declared.sort(), Object.keys(messages).sort());
+  const spec = readFileSync(join(root, 'command-set.md'), 'utf8');
+  const documented = [
+    ...[...spec.matchAll(/^### `(\d{3})`:/gm)].map(([, opcode]) => opcode),
+    ...[...spec.matchAll(/^\| `(\d{3})200` [A-Z_]+ \|/gm)].map(([, opcode]) => opcode),
+  ];
+  assert.deepEqual(documented.sort(), [...instructions.map(([opcode]) => opcode), '900', '901'].sort());
 });
 
 test('連続命令、数値、長さ付きデータ、複数行コメントを走査する', () => {

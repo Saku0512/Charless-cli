@@ -1,3 +1,6 @@
+#if !defined(CHARLESS_PORTABLE) && !defined(CHARLESS_PE64)
+#define _POSIX_C_SOURCE 200809L
+#endif
 // Embedded in generated x86-64 programs. The assembler passes a table of CRT
 // functions so the same C implementation works with both ELF and PE imports.
 #include <stddef.h>
@@ -413,6 +416,8 @@ static int stack_step(const Services *io, OperandStack *stack, int op,
 }
 
 #ifndef CHARLESS_PORTABLE
+#include "native_diagnostic.h"
+
 _Static_assert(sizeof(OperandStack) == 24, "operand state layout must match the emitter");
 // Internal SysV ABI on both targets. The emitted code supplies stack effects
 // from the parsed instruction; 010 instead supplies its byte length in outputs.
@@ -420,6 +425,11 @@ _Static_assert(sizeof(OperandStack) == 24, "operand state layout must match the 
 __attribute__((section(".text.entry")))
 int native_op(const Services *io, int op, OperandStack *stack, uintptr_t arg,
               unsigned inputs, size_t outputs) {
+    // -1 is an emitter-only entry, never a parsed Charless opcode.
+    if (op == -1) {
+        native_diagnostic((const NativeDiagnosticIO *)io, (int)inputs, outputs, arg);
+        return 0;
+    }
     if (op == 10) return write_bytes(io, (const unsigned char *)arg, outputs);
     if (op == 210) return write_newline(io);
     bool branch = false;
