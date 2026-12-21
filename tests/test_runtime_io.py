@@ -87,29 +87,68 @@ class RuntimeIO(unittest.TestCase):
         self.check(b"0102001032559000000255200", b"", b"\0\xff\xff", repl_data=b"")
 
     def closed_streams(self, command, data=b"", *, missing_in=False, missing_out=False):
-        # Use real absent descriptors, not NUL or /dev/null. On Windows pass
-        # null standard handles directly; subprocess's usual redirect path
-        # fills an absent handle with an anonymous pipe instead.
+        # Use real closed descriptors on POSIX. Windows can substitute a
+        # new console/default handle for a null STARTUPINFO handle; instead,
+        # supply an inheritable non-file handle for each unusable stream.
         (self.cwd / "stdin").write_bytes(data)
         with (self.cwd / "stdin").open("rb") as inp, \
              (self.cwd / "stdout").open("wb") as out, \
              (self.cwd / "stderr").open("wb") as err:
             if os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
                 import msvcrt
-                startup = subprocess.STARTUPINFO()
-                startup.dwFlags = subprocess.STARTF_USESTDHANDLES
-                handles = []
-                for name, file, missing in (("hStdInput", inp, missing_in),
-                                             ("hStdOutput", out, missing_out),
-                                             ("hStdError", err, False)):
-                    handle = 0 if missing else msvcrt.get_osfhandle(file.fileno())
-                    setattr(startup, name, handle)
-                    if handle:
+
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel.CreateEventW.argtypes = (ctypes.c_void_p, wintypes.BOOL,
+                                                wintypes.BOOL, wintypes.LPCWSTR)
+                kernel.CreateEventW.restype = wintypes.HANDLE
+                kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+                kernel.CloseHandle.restype = wintypes.BOOL
+                # An event can be inherited but cannot be read/written as a
+                # file, pipe or console. Unlike NULL, it is not a request for
+                # Windows to choose a substitute standard handle.
+                event = kernel.CreateEventW(None, True, False, None)
+                if not event:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                try:
+                    startup = subprocess.STARTUPINFO()
+                    startup.dwFlags = subprocess.STARTF_USESTDHANDLES
+                    handles = []
+                    for name, file, missing in (("hStdInput", inp, missing_in),
+                                                 ("hStdOutput", out, missing_out),
+                                                 ("hStdError", err, False)):
+                        handle = event if missing else msvcrt.get_osfhandle(file.fileno())
+                        setattr(startup, name, handle)
                         os.set_handle_inheritable(handle, True)
                         handles.append(handle)
-                startup.lpAttributeList = {"handle_list": handles}
-                p = subprocess.run(command, cwd=self.cwd, timeout=30,
-                                   startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW)
+                    startup.lpAttributeList = {"handle_list": list(set(handles))}
+                    options = dict(cwd=self.cwd, timeout=30, startupinfo=startup,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+
+                    # Independently verify the child-side handles, not the
+                    # parent-side STARTUPINFO values. Use a marker file so
+                    # the probe does not read or write the standard streams.
+                    marker = self.cwd / "std-handle-types"
+                    marker.unlink(missing_ok=True)
+                    probe = (
+                        "import ctypes,sys; from ctypes import wintypes; "
+                        "from pathlib import Path; "
+                        "k=ctypes.WinDLL('kernel32'); "
+                        "k.GetStdHandle.argtypes=(wintypes.DWORD,); "
+                        "k.GetStdHandle.restype=wintypes.HANDLE; "
+                        "k.GetFileType.argtypes=(wintypes.HANDLE,); "
+                        "k.GetFileType.restype=wintypes.DWORD; "
+                        "Path(sys.argv[1]).write_bytes(bytes(k.GetFileType("
+                        "k.GetStdHandle(i & 0xffffffff)) for i in (-10,-11,-12)))"
+                    )
+                    verified = subprocess.run([sys.executable, "-c", probe, str(marker)], **options)
+                    self.assertEqual(verified.returncode, 0, "standard-handle probe failed")
+                    self.assertEqual(marker.read_bytes(),
+                                     bytes((not missing_in, not missing_out, 1)))
+                    p = subprocess.run(command, **options)
+                finally:
+                    kernel.CloseHandle(event)
             else:
                 def close_descriptors():
                     if missing_in:
