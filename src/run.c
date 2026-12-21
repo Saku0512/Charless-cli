@@ -535,7 +535,7 @@ static int write_formatted(const char *formatted, int regular) {
 }
 
 // Use the command constants shared with all frontends; only the native
-// compiler advertises compilation/assembly emission. 74 remains unimplemented.
+// compiler advertises compilation/assembly emission.
 static const char cli_help[] =
 #ifdef CHARLESS_VM_ONLY
     "Charless CLI (VM-only)\n"
@@ -560,12 +560,15 @@ static const char cli_help[] =
     "  63 " CHARLESS_HELP_COMMAND "                                 Show this help\n"
     "  63 " CHARLESS_INTERACTIVE_COMMAND "                                 Start interactive execution\n"
     "  63 " CHARLESS_RUN_COMMAND " <file.63>                       Run source using the VM\n"
+    "  63 " CHARLESS_TRACE_COMMAND " <file.63>                       Debug source (step, continue, break, pause, quit)\n"
     "  63 " CHARLESS_VERSION_COMMAND "                                 Show build version\n"
-    "Unavailable:\n"
 #ifdef CHARLESS_VM_ONLY
+    "Unavailable:\n"
     "  Native compilation, assembly input, 61 and -s require the native compiler.\n"
 #endif
-    "  74 (trace) is not implemented.\n"
+    "Debugger commands: step, continue, pause, quit, restart, break POS, delete POS, status,\n"
+    "  stack [START COUNT], vars [START COUNT], heap [START COUNT], cell ADDRESS COUNT,\n"
+    "  input HEX, eof. Control stdin; program-only stdout; debug and diagnostics stderr.\n"
     "Errors: numeric diagnostics on standard error.\n";
 
 int info_command(int argc, SourceChar *const *argv) {
@@ -640,6 +643,33 @@ static int write_runtime_char(int c) {
 static int flush_runtime_output(void *unused) {
     (void)unused;
     return fflush(stdout);
+}
+
+int trace_source(FILE *file) {
+    SourceFile input = {0}, output = {0}, debug = {0};
+    if (!capture_input(file, &input)) {
+        fclose(file);
+        // No reliable input identity; avoid an unsafe diagnostic.
+        return EXIT_FAILURE;
+    }
+    if (!inspect_file(stderr, &debug) || same_file(&input, &debug) ||
+        !prepare_source_output(stderr)) {
+        fclose(file);
+        return EXIT_FAILURE;
+    }
+    if (capture_output(file, &output) && same_file(&input, &output)) {
+        fclose(file);
+        protected_source_error((Diagnostic){ERR_SAME_FILE, 0, 0}, &input, NULL, NULL);
+    }
+    // Reject explicitly merged regular output files: the two streams have
+    // distinct protocols. Terminals may display both naturally.
+    if (same_file(&output, &debug)) { fclose(file); return EXIT_FAILURE; }
+    Program program;
+    Diagnostic d = parse_source(file, &program);
+    if (d.code) protected_source_error(d, &input, NULL, NULL);
+    int result = trace_program(&program);
+    free_program(&program);
+    return result;
 }
 
 int run_source(FILE *file) {
@@ -737,14 +767,15 @@ int source_command(int argc, char **argv) {
     if (!strcmp(argv[1], CHARLESS_ASSEMBLY_COMMAND))
         assembly_command_error(argv + 2, ERR_RUN_MODE);
     if (!strcmp(argv[1], CHARLESS_INTERACTIVE_COMMAND)) return run_interactive(argc);
+    int trace = !strcmp(argv[1], CHARLESS_TRACE_COMMAND);
     int check = !strcmp(argv[1], CHARLESS_CHECK_COMMAND);
     int disassemble = !strcmp(argv[1], CHARLESS_DISASSEMBLE_COMMAND);
     int format = !strcmp(argv[1], CHARLESS_FORMAT_COMMAND);
-    if (!check && !disassemble && !format && strcmp(argv[1], CHARLESS_RUN_COMMAND))
+    if (!trace && !check && !disassemble && !format && strcmp(argv[1], CHARLESS_RUN_COMMAND))
         fail(ERR_RUN_MODE);
     int write = format && argc > 2 && !strcmp(argv[2], CHARLESS_WRITE_OPTION);
     int first = 2 + write;
-    char **source_args = (check || disassemble || (format && !write)) ? argv + first : NULL;
+    char **source_args = (trace || check || disassemble || (format && !write)) ? argv + first : NULL;
     if (argc <= first) source_command_error(source_args, ERR_NO_INPUT);
     for (int i = first; i < argc; ++i)
         if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "-o") || ends_with(argv[i], ".s"))
@@ -753,6 +784,7 @@ int source_command(int argc, char **argv) {
     if (!ends_with(argv[first], ".63")) source_command_error(source_args, ERR_EXTENSION);
     if (write) return format_in_place(argv[first]);
     FILE *input = open_regular_input(argv[first], source_args);
+    if (trace) return trace_source(input);
     if (check) return check_source(input);
     if (disassemble) return disassemble_source(input);
     if (format) return print_formatted(input);

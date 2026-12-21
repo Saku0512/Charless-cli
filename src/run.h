@@ -14,6 +14,7 @@
 #define CHARLESS_VERSION_COMMAND "76"
 #define CHARLESS_INTERACTIVE_COMMAND "69"
 #define CHARLESS_RUN_COMMAND "72"
+#define CHARLESS_TRACE_COMMAND "74"
 #define CHARLESS_WRITE_OPTION "77"
 
 #ifdef _WIN32
@@ -52,6 +53,8 @@ char *read_source(FILE *file);
 int check_source(FILE *file);
 int disassemble_source(FILE *file);
 int run_source(FILE *file);
+int trace_source(FILE *file);
+int trace_program(const Program *program);
 int run_interactive(int argc);
 // Consumes file. For overwrite, pass &snapshot to receive the original bytes
 // alongside the result. Both are caller-owned, or both NULL if unchanged.

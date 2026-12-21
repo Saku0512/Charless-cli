@@ -256,7 +256,8 @@ int wmain(int argc, wchar_t **argv) {
     int check = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_CHECK_COMMAND);
     int disassemble = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_DISASSEMBLE_COMMAND);
     int format = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_FORMAT_COMMAND);
-    int inspect = check || disassemble || format;
+    int trace = argc > 1 && !wcscmp(argv[1], L"" CHARLESS_TRACE_COMMAND);
+    int inspect = check || disassemble || format || trace;
     int source_only = inspect || (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_RUN_COMMAND));
     int write_back = format && argc > 2 && !wcscmp(argv[2], L"" CHARLESS_WRITE_OPTION);
     wchar_t **source_args = inspect && !write_back ? argv + 2 : NULL;
@@ -299,6 +300,7 @@ int wmain(int argc, wchar_t **argv) {
         if (is_asm) source_command_error(source_args, ERR_RUN_MODE);
         if (write_back) return format_in_place(src);
         FILE *file = open_regular_input(src, source_args);
+        if (trace) return trace_source(file);
         if (check) return check_source(file);
         if (disassemble) return disassemble_source(file);
         return format ? print_formatted(file) : run_source(file);
