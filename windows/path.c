@@ -1,9 +1,38 @@
-// NSIS strings can be shorter than PATH. Edit the unexpanded user value directly.
+// Installer helper: edit the unexpanded user PATH directly and preflight
+// existing files using Windows sharing semantics before modifying an edition.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <stdlib.h>
 #include <wchar.h>
 
+static int check_file(const wchar_t *name) {
+    // Require both replacement and removal access. In particular, a running
+    // executable's image mapping denies write access, and a handle that does
+    // not share deletion denies DELETE access. Missing files are harmless.
+    HANDLE file = CreateFileW(name, GENERIC_WRITE | DELETE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        return error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    BOOL ok = GetFileInformationByHandle(file, &info) &&
+              !(info.dwFileAttributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY));
+    CloseHandle(file);
+    return !ok;
+}
+
 int wmain(int argc, wchar_t **argv) {
+    if (argc >= 3 && !wcscmp(argv[1], L"check")) {
+        for (int i = 2; i < argc; ++i)
+            if (check_file(argv[i])) return 1;
+        return 0;
+    }
+    // Keep a private copy of the uninstaller until PATH and registration
+    // cleanup succeeds; do not overwrite a pre-existing backup or restore.
+    if (argc == 4 && !wcscmp(argv[1], L"copy"))
+        return CopyFileW(argv[2], argv[3], TRUE) ? 0 : 1;
     if (argc != 3 || !*argv[2] || wcschr(argv[2], L';')) return 1;
     BOOL add = !wcscmp(argv[1], L"add");
     if (!add && wcscmp(argv[1], L"remove")) return 1;

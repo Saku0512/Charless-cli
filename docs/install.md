@@ -84,8 +84,9 @@ curl.exe -fsSL https://raw.githubusercontent.com/Saku0512/Charless-cli/main/inst
 
 セットアップは `%LOCALAPPDATA%\Programs\Charless` に `63.exe` と `fasm.exe` を配置し、ユーザーの `PATH` にそのディレクトリを追加します。両方のライセンスは同じ場所の `LICENSE.txt` と `FASM-LICENSE.txt` に保存されます。インストール後はターミナルを開き直してください。
 
-- 更新するには新しいセットアップを実行します。
-- 削除するには Windows の「インストールされているアプリ」で Charless をアンインストールします。
+- 更新するには Charless と CLI を終了し、新しいセットアップを実行します。
+- ソースから CLI のみをビルドした場合は `Charless-CLI-Setup.exe` と `Charless-CLI-Setup.exe.sha256` が生成されます。正式版の `Charless-Setup.exe` とは別のファイルです。両者は同じインストール先と PATH を共有し、CLI のみのセットアップに切り替えるとエディタとスタートメニューのショートカットが削除されます。
+- 削除するには Windows の「インストールされているアプリ」で Charless をアンインストールします。実行中のエディタや CLI などのファイルを削除できない場合は、再試行できるように登録と PATH が残ります。Charless と CLI を終了してからアンインストールを再実行してください。
 
 ## Linux x86-64
 

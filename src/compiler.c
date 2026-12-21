@@ -57,7 +57,14 @@ static void check_output(FILE *input, const char *output) {
     }
 }
 
+static _Noreturn void argument_error(char *const *args, int assembly, int code) {
+    if (assembly) assembly_command_error(args, code);
+    compile_command_error(args, code);
+}
+
 int main(int argc, char *argv[]) {
+    // Install signal handling before argument parsing or staging any output.
+    if (!prepare_source_output(stderr)) fail(ERR_WRITE);
     if (info_command(argc, argv) == 0) return 0;
     char *input_filename = NULL;
     char *output_filename = NULL;
@@ -72,8 +79,8 @@ int main(int argc, char *argv[]) {
                      !strcmp(argv[1], CHARLESS_TRACE_COMMAND) ||
                      !strcmp(argv[1], CHARLESS_FORMAT_COMMAND)))
         return source_command(argc, argv);
-    char **assembly_args = (numeric_asm || legacy_assembly_requested(argv + 1))
-                          ? argv + 1 + numeric_asm : NULL;
+    int assembly_requested = numeric_asm || legacy_assembly_requested(argv + 1);
+    char **source_args = argv + 1 + numeric_asm;
     if (numeric_asm) {
         AssemblyArguments args = assembly_arguments(argv + 2);
         input_filename = args.input;
@@ -84,37 +91,42 @@ int main(int argc, char *argv[]) {
                 output_filename = argv[i + 1];
                 i++; // Skip the next argument
             } else {
-                assembly_command_error(assembly_args, ERR_MISSING_OUTPUT);
+                argument_error(source_args, assembly_requested, ERR_MISSING_OUTPUT);
             }
         } else if (strcmp(argv[i], "-s") == 0) {
             output_asm = 1;
         } else {
             if (input_filename != NULL) {
-                assembly_command_error(assembly_args, ERR_MULTIPLE_INPUTS);
+                argument_error(source_args, assembly_requested, ERR_MULTIPLE_INPUTS);
             }
             input_filename = argv[i];
         }
     }
 
     if (input_filename == NULL) {
-        assembly_command_error(assembly_args, ERR_NO_INPUT);
+        argument_error(source_args, assembly_requested, ERR_NO_INPUT);
     }
 
     int assembly_input = ends_with(input_filename, ".s");
     if (!assembly_input && !ends_with(input_filename, ".63"))
-        assembly_command_error(assembly_args, ERR_EXTENSION);
-    if (assembly_input && output_asm) assembly_command_error(assembly_args, ERR_ASM_MODE);
+        argument_error(source_args, assembly_requested, ERR_EXTENSION);
+    if (assembly_input && output_asm) argument_error(source_args, assembly_requested, ERR_ASM_MODE);
 
     char *derived = NULL;
     if (!output_filename && output_asm) {
         derived = assembly_default_output(input_filename);
-        if (!derived) assembly_command_error(assembly_args, ERR_MEMORY);
+        if (!derived) argument_error(source_args, assembly_requested, ERR_MEMORY);
         output_filename = derived;
     }
     if (!output_filename) output_filename = "63.out";
     char *paths[] = {input_filename, output_filename, NULL};
     if (output_asm) guard_assembly_streams(paths);
-    FILE *input = open_regular_input(input_filename, output_asm ? paths : NULL);
+    else {
+        guard_diagnostic_paths(paths);
+        guard_status_stream(paths);
+    }
+    FILE *input = open_regular_input(input_filename, paths);
+    guard_input_streams(input, 1);
     check_output(input, output_filename);
     if (atexit(cleanup) != 0) fail(ERR_OPEN_OUTPUT);
     if (assembly_input) {
@@ -140,7 +152,7 @@ int main(int argc, char *argv[]) {
         free(temporary);
         temporary = NULL;
         if (!numeric_asm)
-            printf("Compilation successful. Assembly code written to %s\n", output_filename);
+            report_compile_status("Compilation successful. Assembly code written to ", output_filename);
     } else {
         link_assembly(temporary, output_filename);
     }

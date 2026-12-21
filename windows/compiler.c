@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include "../src/run.h"
+#include "../src/utils.h"
 #include <wchar.h>
 #include "../src/codegen/codegen.h"
 #include "../src/diagnostic.h"
@@ -210,6 +211,7 @@ static int format_in_place(const wchar_t *path) {
     }
     FILE *file = input_stream(input);
     if (!file) fail(ERR_OPEN_INPUT);
+    guard_input_streams(file, 0);
     char *snapshot;
     char *output = format_source(file, &snapshot);
     if (!output) return 0;
@@ -240,12 +242,14 @@ static BOOL is_assembly_extension(const wchar_t *ext) {
     return ext && !_wcsicmp(ext, L".s");
 }
 
-static _Noreturn void argument_error(wchar_t *const *args, int assembly, int code) {
+static _Noreturn void argument_error(wchar_t *const *args, int assembly, int source_only, int code) {
     if (assembly) assembly_command_error(args, code);
-    source_command_error(args, code);
+    if (source_only) source_command_error(args, code);
+    compile_command_error(args, code);
 }
 
 int wmain(int argc, wchar_t **argv) {
+    if (!prepare_source_output(stderr)) fail(ERR_WRITE);
     if (info_command(argc, argv) == 0) return 0;
     if (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_INTERACTIVE_COMMAND))
         return run_interactive(argc);
@@ -260,7 +264,7 @@ int wmain(int argc, wchar_t **argv) {
     int inspect = check || disassemble || format || trace;
     int source_only = inspect || (argc > 1 && !wcscmp(argv[1], L"" CHARLESS_RUN_COMMAND));
     int write_back = format && argc > 2 && !wcscmp(argv[2], L"" CHARLESS_WRITE_OPTION);
-    wchar_t **source_args = inspect && !write_back ? argv + 2 : NULL;
+    wchar_t **source_args = source_only ? argv + 2 + write_back : argv + 1;
     int assembly_requested = numeric_asm ||
         (!source_only && legacy_assembly_requested(argv + 1));
     if (assembly_requested) source_args = argv + 1 + numeric_asm;
@@ -274,31 +278,35 @@ int wmain(int argc, wchar_t **argv) {
             source_command_error(source_args, ERR_RUN_MODE);
         if (!wcscmp(argv[i], L"-s")) emit = TRUE;
         else if (!wcscmp(argv[i], L"-o")) {
-            if (++i == argc) argument_error(source_args, assembly_requested, ERR_MISSING_OUTPUT);
+            if (++i == argc) argument_error(source_args, assembly_requested, source_only, ERR_MISSING_OUTPUT);
             output = argv[i];
         } else if (inspect && is_assembly_extension(wcsrchr(argv[i], L'.'))) {
             source_command_error(source_args, ERR_RUN_MODE);
         } else if (!input) {
             input = argv[i];
         } else {
-            if (!inspect) argument_error(source_args, assembly_requested, ERR_MULTIPLE_INPUTS);
+            if (!inspect) argument_error(source_args, assembly_requested, source_only, ERR_MULTIPLE_INPUTS);
             // Check all arguments for unsupported options and extensions first.
             multiple_inputs = TRUE;
         }
     }
     if (multiple_inputs) source_command_error(source_args, ERR_MULTIPLE_INPUTS);
-    if (!input) argument_error(source_args, assembly_requested, ERR_NO_INPUT);
+    if (!input) argument_error(source_args, assembly_requested, source_only, ERR_NO_INPUT);
     wchar_t src[MAX_PATH], dst[MAX_PATH];
-    if (!full_path(input, src)) argument_error(source_args, assembly_requested, ERR_OPEN_INPUT);
+    if (!full_path(input, src)) argument_error(source_args, assembly_requested, source_only, ERR_OPEN_INPUT);
     const wchar_t *base = wcsrchr(src, L'\\');
-    if (!base) argument_error(source_args, assembly_requested, ERR_EXTENSION);
+    if (!base) argument_error(source_args, assembly_requested, source_only, ERR_EXTENSION);
     const wchar_t *ext = wcsrchr(++base, L'.');
     BOOL is_asm = is_assembly_extension(ext);
     if (!is_asm && (!ext || wcscmp(ext, L".63")))
-        argument_error(source_args, assembly_requested, ERR_EXTENSION);
+        argument_error(source_args, assembly_requested, source_only, ERR_EXTENSION);
     if (source_only) {
         if (is_asm) source_command_error(source_args, ERR_RUN_MODE);
-        if (write_back) return format_in_place(src);
+        if (write_back) {
+            wchar_t *paths[] = {src, NULL};
+            guard_diagnostic_paths(paths);
+            return format_in_place(src);
+        }
         FILE *file = open_regular_input(src, source_args);
         if (trace) return trace_source(file);
         if (check) return check_source(file);
@@ -314,10 +322,12 @@ int wmain(int argc, wchar_t **argv) {
     }
     int output_ok = full_path(output ? output : L"63.out.exe", dst);
     free(derived);
-    if (!output_ok) argument_error(source_args, assembly_requested, ERR_OPEN_OUTPUT);
+    if (!output_ok) argument_error(source_args, assembly_requested, source_only, ERR_OPEN_OUTPUT);
     wchar_t *paths[] = {src, dst, NULL};
     if (emit) guard_assembly_streams(paths);
-    FILE *file = open_regular_input(src, emit ? paths : NULL);
+    else guard_diagnostic_paths(paths);
+    FILE *file = open_regular_input(src, paths);
+    guard_input_streams(file, emit);
     check_output(file, dst);
     prepare(dst);
     if (is_asm) {

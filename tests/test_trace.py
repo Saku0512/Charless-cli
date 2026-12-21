@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import queue
+import random
 import subprocess
 import sys
 import tempfile
@@ -264,6 +265,94 @@ class Trace(unittest.TestCase):
                 else:
                     self.assertEqual(result, f"74 stop eof {len(code)+1} 000")
                 s.quit(direct.returncode, direct.stdout)
+
+    def test_seeded_state_oracle_across_trace_direct_and_repl(self):
+        # Independent Python model: test *values* and position after every
+        # instruction, not just agreement between paths sharing the C VM.
+        # Restrict literal digits so the source cannot contain its own 200
+        # delimiter. Signed values arise naturally through subtraction.
+        for seed in range(4):
+            rng = random.Random(0x633800 + seed)
+            instructions, states, output = [], [], []
+            stack, variables = [], [0] * 4
+
+            def record(code):
+                instructions.append(code.encode("ascii"))
+                states.append((stack[:], variables[:]))
+
+            for _ in range(36):
+                choices = ["push", "load"]
+                if stack:
+                    choices += ["print", "store"]
+                if len(stack) >= 2:
+                    choices += ["add", "sub", "mul"]
+                    if stack[-1] != 0:
+                        choices += ["div", "mod"]
+                op = rng.choice(choices)
+                if op == "push":
+                    value = int("".join(rng.choice("013456789")
+                                        for _ in range(rng.randint(1, 40))))
+                    stack.append(value)
+                    record(f"500200990{value}200")
+                elif op == "load":
+                    index = rng.randrange(len(variables))
+                    stack.append(variables[index])
+                    record(f"511200990{index}200")
+                elif op == "store":
+                    index = rng.randrange(len(variables))
+                    variables[index] = stack.pop()
+                    record(f"510200990{index}200")
+                elif op == "print":
+                    output.append(f"{stack.pop()}\n".encode("ascii"))
+                    record("020200")
+                else:
+                    b, a = stack.pop(), stack.pop()
+                    if op in ("div", "mod"):
+                        q = (abs(a) // abs(b)) * (-1 if (a < 0) != (b < 0) else 1)
+                        value = q if op == "div" else a - q * b
+                    else:
+                        value = {"add": a + b, "sub": a - b, "mul": a * b}[op]
+                    stack.append(value)
+                    record({"add": "600200", "sub": "601200", "mul": "602200",
+                            "div": "603200", "mod": "604200"}[op])
+
+            while stack:
+                output.append(f"{stack.pop()}\n".encode("ascii"))
+                record("020200")
+
+            code = b" \r\n".join(instructions)
+            expected = b"".join(output)
+            with self.subTest(seed=seed):
+                session = self.session(code)
+                session.expect(f"74 stop start 1 {instructions[0][:3].decode()}")
+                pos = 1
+                for i, (values, stored) in enumerate(states):
+                    pos += len(instructions[i])
+                    if i + 1 < len(instructions):
+                        pos += 3
+                        opcode = instructions[i + 1][:3].decode()
+                    else:
+                        opcode = "000"
+                    session.cmd("step", f"74 stop step {pos} {opcode}")
+                    session.cmd("stack 0 256", f"74 depth {len(values)}")
+                    for j, value in enumerate(reversed(values)):
+                        session.expect(f"74 stack {j} {value}")
+                    session.expect("74 end")
+                    session.cmd("vars 0 4", f"74 var 0 {stored[0]}")
+                    for j in range(1, len(stored)):
+                        session.expect(f"74 var {j} {stored[j]}")
+                    session.expect("74 end")
+                session.cmd("step", f"74 stop eof {len(code)+1} 000")
+                session.quit(out=expected)
+
+                direct = subprocess.run([str(CLI), "72", str(self.source)],
+                                        input=b"", capture_output=True, timeout=5)
+                self.assertEqual((direct.returncode, direct.stdout, direct.stderr),
+                                 (0, expected, b""))
+                repl = subprocess.run([str(CLI), "69"], input=b"\n".join(instructions) + b"\n",
+                                      capture_output=True, timeout=5)
+                self.assertEqual((repl.returncode, repl.stdout, repl.stderr),
+                                 (0, expected, b""))
 
     def test_invalid_commands_and_control_eof(self):
         s = self.session(b"101200")

@@ -243,6 +243,7 @@ int format_in_place(const char *path) {
     // read_source closes its stream. Keep the locked descriptor until publication.
     FILE *file = fdopen(dup(fd), "rb");
     if (!file) fail(ERR_OPEN_INPUT);
+    guard_input_streams(file, 0);
     char *snapshot;
     char *output = format_source(file, &snapshot);
     int error = 0;

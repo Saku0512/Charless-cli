@@ -40,6 +40,7 @@ async function open(page: Page, source: string) {
 }
 
 test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(window, 'showSaveFilePicker', { value: undefined }));
   await page.goto('./');
   await expect(output(page)).toHaveText('Hello, World!');
   await expect(status(page)).toContainText('正常終了');

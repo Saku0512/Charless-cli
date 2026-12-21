@@ -271,6 +271,232 @@ class Assembly(unittest.TestCase):
                 self.assertEqual(self.source.read_bytes(), PROGRAM)
                 self.assertEqual(self.output.read_bytes(), OLD)
 
+    @unittest.skipIf(NATIVE, "requires VM-only compiler")
+    def test_vm_legacy_assembly_rejection_preserves_aliases(self):
+        self.output.write_bytes(OLD)
+        for args in (("-s", self.source), (self.source, "-s"),
+                     ("-s", self.source, "-o")):
+            for target in (self.source, self.output):
+                with self.subTest(args=args, target=target):
+                    self.source.write_bytes(PROGRAM)
+                    self.output.write_bytes(OLD)
+                    alias = self.cwd / "redirect"
+                    os.link(target, alias)
+                    try:
+                        with alias.open("ab") as sink:
+                            p = self.cli(*args, stdout=subprocess.PIPE, stderr=sink)
+                        self.assertEqual((p.returncode, p.stdout), (1, b""))
+                        self.assertEqual(self.source.read_bytes(), PROGRAM)
+                        self.assertEqual(self.output.read_bytes(), OLD)
+                    finally:
+                        alias.unlink()
+
+    @unittest.skipUnless(NATIVE, "requires native compiler")
+    def test_compile_diagnostic_preserves_source_and_executable_aliases(self):
+        self.source.write_bytes(b"5009901200")
+        output = self.cwd / ("63.out.exe" if os.name == "nt" else "63.out")
+        output.write_bytes(OLD)
+        for args in ((self.source,), (self.source, "-o", output),
+                     (self.source, "-o", output, "-o")):
+            for target in (self.source, output):
+                with self.subTest(args=args, target=target):
+                    self.source.write_bytes(b"5009901200")
+                    output.write_bytes(OLD)
+                    alias = self.cwd / "redirect"
+                    os.link(target, alias)
+                    try:
+                        with alias.open("ab") as sink:
+                            p = self.cli(*args, stdout=subprocess.PIPE, stderr=sink, no_tools=False)
+                        self.assertEqual((p.returncode, p.stdout), (1, b""))
+                        self.assertEqual(self.source.read_bytes(), b"5009901200")
+                        self.assertEqual(output.read_bytes(), OLD)
+                    finally:
+                        alias.unlink()
+
+    @unittest.skipUnless(NATIVE and os.name == "posix", "native linker status")
+    def test_compile_status_does_not_write_to_source_or_executable_alias(self):
+        self.output.write_bytes(OLD)
+        for target in (self.source, self.output):
+            with self.subTest(target=target):
+                self.source.write_bytes(PROGRAM)
+                self.output.write_bytes(OLD)
+                with target.open("ab") as sink:
+                    p = self.cli(self.source, "-o", self.output, stdout=sink,
+                                 stderr=subprocess.PIPE, no_tools=False)
+                self.assertEqual((p.returncode, p.stderr), (1, b"20060000\n"))
+                self.assertEqual(self.source.read_bytes(), PROGRAM)
+                self.assertEqual(self.output.read_bytes(), OLD)
+
+    @unittest.skipUnless(NATIVE and os.name == "posix", "POSIX native status messages")
+    def test_success_skips_locked_status_stream(self):
+        import fcntl
+        sink_path = self.cwd / "status"
+        sink_path.write_bytes(OLD)
+        with sink_path.open("r+b") as holder, sink_path.open("ab") as sink:
+            fcntl.lockf(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                for args in (("-s", self.source, "-o", self.output),
+                             (self.source, "-o", self.output)):
+                    with self.subTest(args=args):
+                        p = self.cli(*args, stdout=sink, stderr=subprocess.PIPE, no_tools=False)
+                        self.assertEqual((p.returncode, p.stderr), (0, b""))
+                        self.assertTrue(self.output.exists())
+            finally:
+                fcntl.lockf(holder, fcntl.LOCK_UN)
+        self.assertEqual(sink_path.read_bytes(), OLD)
+
+    @unittest.skipUnless(NATIVE and os.name == "posix", "POSIX native status messages")
+    def test_success_skips_status_larger_than_remaining_file_budget(self):
+        import resource
+        sink_path = self.cwd / "status"
+        # Leave only four bytes for status output, while permitting the actual
+        # assembly and executable staging writes in their own files.
+        size = 1024 * 1024
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))
+
+        for args in (("-s", self.source, "-o", self.output),
+                     (self.source, "-o", self.output)):
+            with self.subTest(args=args):
+                with sink_path.open("wb") as out:
+                    out.truncate(size - 4)
+                with sink_path.open("ab") as sink:
+                    p = self.cli(*args, stdout=sink, stderr=subprocess.PIPE,
+                                 no_tools=False, preexec_fn=limit)
+                self.assertEqual((p.returncode, p.stderr), (0, b""))
+                self.assertTrue(self.output.exists())
+                self.assertEqual(sink_path.stat().st_size, size - 4)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "Linux linker")
+    def test_link_failure_preserves_existing_executable(self):
+        # Assembly succeeds, but the final executable has an undefined symbol.
+        assembly = self.cwd / "broken.s"
+        assembly.write_bytes(b".globl main\nmain:\ncall missing_symbol\nret\n"
+                             b'.section .note.GNU-stack,"",@progbits\n')
+        self.output.write_bytes(OLD)
+        before = self.files()
+        p = self.cli(assembly, "-o", self.output, capture_output=True, no_tools=False)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (1, b"", b"70010000\n"))
+        self.assertTrue(self.output.exists(), "failed linker deleted existing executable")
+        self.assertEqual(self.output.read_bytes(), OLD)
+        self.assertEqual(self.files(), before)
+
+    @unittest.skipUnless(NATIVE and sys.platform.startswith("linux"), "POSIX file-size limit")
+    def test_native_compile_size_limit_removes_stage(self):
+        import resource
+        tmp = self.cwd / "tmp"
+        tmp.mkdir()
+        self.output.write_bytes(OLD)
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+
+        p = subprocess.run([str(CLI), str(self.source), "-o", str(self.output)], cwd=self.cwd,
+                           capture_output=True, preexec_fn=limit, timeout=10,
+                           env=dict(os.environ, TMPDIR=str(tmp)))
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (1, b"", b"20050000\n"))
+        self.assertEqual(self.output.read_bytes(), OLD)
+        self.assertEqual(list(tmp.iterdir()), [])
+        self.assertEqual(self.files(), {self.source.name, self.output.name, tmp.name})
+
+    def test_run_diagnostic_does_not_modify_source(self):
+        for raw, args in ((b"5009901200", ("72", self.source)),
+                          (b"800200", ("72", self.source)),
+                          (PROGRAM, ("72", self.source, "other.63"))):
+            for hardlink in (False, True):
+                with self.subTest(args=args, raw=raw, hardlink=hardlink):
+                    self.source.write_bytes(raw)
+                    target = self.cwd / "redirect" if hardlink else self.source
+                    if hardlink:
+                        os.link(self.source, target)
+                    try:
+                        with target.open("ab") as sink:
+                            p = self.cli(*args, stderr=sink, stdout=subprocess.PIPE)
+                        self.assertEqual((p.returncode, p.stdout), (1, b""))
+                        self.assertEqual(self.source.read_bytes(), raw)
+                    finally:
+                        if hardlink:
+                            target.unlink()
+
+    def test_run_output_does_not_modify_source(self):
+        for hardlink in (False, True):
+            with self.subTest(hardlink=hardlink):
+                self.source.write_bytes(PROGRAM)
+                target = self.cwd / "redirect" if hardlink else self.source
+                if hardlink:
+                    os.link(self.source, target)
+                try:
+                    with target.open("ab") as sink:
+                        p = self.cli("72", self.source, stdout=sink, stderr=subprocess.PIPE)
+                    self.assertEqual((p.returncode, p.stderr), (1, b"20060000" + NL))
+                    self.assertEqual(self.source.read_bytes(), PROGRAM)
+                finally:
+                    if hardlink:
+                        target.unlink()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX pipe signals")
+    def test_closed_diagnostic_pipe_exits_normally(self):
+        self.source.write_bytes(b"5009901200")
+        args_list = [("72", self.source), ("72",), ("66", "77", self.source)]
+        if NATIVE:
+            args_list.extend([(self.source,), (self.source, "-o"), ("61", self.source)])
+        for args in args_list:
+            with self.subTest(args=args):
+                reader, writer = os.pipe()
+                os.close(reader)
+                with os.fdopen(writer, "wb") as sink:
+                    p = self.cli(*args, stdout=subprocess.PIPE, stderr=sink, no_tools=False)
+                self.assertEqual((p.returncode, p.stdout), (1, b""))
+                self.assertEqual(self.source.read_bytes(), b"5009901200")
+
+    def test_dispatched_diagnostic_respects_independent_lock(self):
+        self.source.write_bytes(b"5009901200")
+        sink_path = self.cwd / "diagnostic"
+        sink_path.write_bytes(OLD)
+        with sink_path.open("r+b") as holder, sink_path.open("ab") as sink:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
+                unlock = lambda: msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.lockf(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                unlock = lambda: fcntl.lockf(holder, fcntl.LOCK_UN)
+            try:
+                commands = [("72", self.source), ("66", "77", self.source)]
+                if NATIVE:
+                    commands.extend([("61", self.source), ("-s", self.source), (self.source,)])
+                for args in commands:
+                    with self.subTest(args=args):
+                        p = self.cli(*args, stderr=sink, stdout=subprocess.PIPE, no_tools=False)
+                        self.assertEqual((p.returncode, p.stdout), (1, b""))
+            finally:
+                unlock()
+        self.assertEqual(sink_path.read_bytes(), OLD)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX diagnostic byte budget")
+    def test_dispatched_diagnostic_never_partially_appends(self):
+        import resource
+        self.source.write_bytes(b"5009901200")
+        sink_path = self.cwd / "diagnostic"
+        sink_path.write_bytes(b"old")
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+
+        commands = [("72", self.source), ("66", "77", self.source)]
+        if NATIVE:
+            commands.extend([("61", self.source), ("-s", self.source), (self.source,)])
+        for args in commands:
+            with self.subTest(args=args):
+                sink_path.write_bytes(b"old")
+                with sink_path.open("ab") as sink:
+                    p = self.cli(*args, stderr=sink, stdout=subprocess.PIPE, preexec_fn=limit,
+                                 no_tools=False)
+                self.assertEqual((p.returncode, p.stdout), (1, b""))
+                self.assertEqual(sink_path.read_bytes(), b"old")
+
     @unittest.skipUnless(NATIVE, "requires native compiler")
     def test_emission_works_without_a_sibling_assembler(self):
         standalone = self.cwd / "standalone"

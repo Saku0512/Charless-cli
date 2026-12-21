@@ -7,7 +7,6 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 unset CHARLESS_VERSION GH_TOKEN GITHUB_TOKEN CHARLESS_RC CHARLESS_STABLE
 export GITHUB_EVENT_NAME=push GH_REPO=fixture/Charless
-export GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 assets=$root/dist
 if [[ ! -e $assets/Charless-Setup.exe && -z ${GITHUB_ACTIONS:-} ]]; then
     assets=$work
@@ -29,27 +28,77 @@ git init -q
 git config user.name test
 git config user.email test@example.com
 git commit -qm initial --allow-empty
+export other_commit=$(git rev-parse HEAD)
 mkdir releases
 touch releases/v1.0.0.md
 git add releases
 git commit -qm 'release: v1.0.0'
-[[ $(bash "$root/scripts/release-tag.sh") == v1.0.0 ]]
+export tested_commit=$(git rev-parse HEAD)
+# Actual tag objects, including a tag pointing to another annotated tag.
+git tag -a -m annotation v1.0.0 HEAD
+export annotation=$(git rev-parse v1.0.0)
+git -c advice.nestedTag=false tag -a -m nested v1.0.1 v1.0.0
+export nested=$(git rev-parse v1.0.1)
+[[ $(bash "$root/scripts/release-tag.sh" "$(git rev-parse HEAD^)" "$(git rev-parse HEAD)") == v1.0.0 ]]
 gh() {
     if [[ $1 == api ]]; then
-        [[ $2 == "repos/$GH_REPO/git/matching-refs/tags/v1.0.0" ]] || return 2
-        if [[ $scenario == existing-tag ]]; then echo refs/tags/v1.0.0; fi
-        return 0
+        case $2 in
+            "repos/$GH_REPO/releases?per_page=100")
+                [[ "${*:3}" == "--paginate --jq .[] | select(.tag_name == \"v1.0.0\") | .id" ]] || return 2
+                echo check-release >>calls
+                [[ $scenario != release-check-error ]] || return 1
+                if [[ $scenario == existing-release ]]; then echo 123; fi ;;
+            "repos/$GH_REPO/git/refs")
+                [[ "${*:3}" == "--method POST -f ref=refs/tags/v1.0.0 -f sha=$tested_commit --silent" ]] || return 2
+                [[ $GITHUB_REF == refs/heads/main ]] || return 2
+                echo reserve >>calls
+                # Atomic create fails on a concurrent or pre-existing ref.
+                [[ $scenario != existing-tag && $scenario != reserve-race ]] || return 1
+                touch reserved
+                ;;
+            "repos/$GH_REPO/git/ref/tags/v1.0.0")
+                [[ "${*:3}" == "--jq .object | [.type,.sha] | @tsv" ]] || return 2
+                echo ref >>calls
+                [[ $GITHUB_REF == refs/tags/v1.0.0 || -f reserved ]] || return 2
+                case $scenario in
+                    tag-bad-commit) printf 'commit\t%s\n' "$other_commit" ;;
+                    tag-annotated|tag-annotation-bad) printf 'tag\t%s\n' "$annotation" ;;
+                    tag-nested) printf 'tag\t%s\n' "$nested" ;;
+                    tag-not-commit) printf 'blob\t%s\n' "$other_commit" ;;
+                    tag-malformed) echo malformed ;;
+                    tag-missing) return 1 ;;
+                    moved-before-publish|tag-moved-before-publish)
+                        if [[ -d draft ]]; then printf 'commit\t%s\n' "$other_commit"
+                        else printf 'commit\t%s\n' "$tested_commit"; fi ;;
+                    disappeared-before-publish)
+                        [[ ! -d draft ]] || return 1
+                        printf 'commit\t%s\n' "$tested_commit" ;;
+                    moved-after-publish)
+                        if grep -qx edit calls; then printf 'commit\t%s\n' "$other_commit"
+                        else printf 'commit\t%s\n' "$tested_commit"; fi ;;
+                    *) printf 'commit\t%s\n' "$tested_commit" ;;
+                esac
+                ;;
+            "repos/$GH_REPO/git/tags/$annotation")
+                echo annotation >>calls
+                if [[ $scenario == tag-annotation-bad ]]; then printf 'commit\t%s\n' "$other_commit"
+                else printf 'commit\t%s\n' "$tested_commit"; fi
+                ;;
+            "repos/$GH_REPO/git/tags/$nested")
+                echo annotation >>calls
+                printf 'tag\t%s\n' "$annotation"
+                ;;
+            *) return 2 ;;
+        esac
+        return
     fi
     [[ $1 == release && $3 == v1.0.0 ]] || return 2
     echo "$2" >>calls
     case "$2" in
-        view) [[ $scenario == existing ]] ;;
+        view) return 2 ;;
         create)
-            if [[ $GITHUB_REF == refs/heads/main ]]; then
-                [[ "${*:4:3}" == "--draft --target $GITHUB_SHA" ]] || return 2
-            else
-                [[ "${*:4:2}" == '--draft --verify-tag' ]] || return 2
-            fi
+            [[ "${*:4:4}" == "--draft --verify-tag --target $tested_commit" ]] || return 2
+            [[ $(tail -2 calls | head -1) == ref || $(tail -2 calls | head -1) == annotation ]] || return 2
             [[ "${*: -8:2}" == 'Charless-Setup.exe Charless-Setup.exe.sha256' ]] || return 2
             [[ "$*" == *'--notes-file '*'/releases/v1.0.0.md '* ]] || return 2
             [[ $scenario != upload-error ]] || return 1
@@ -66,11 +115,10 @@ gh() {
             if [[ $scenario == changed && $5 == published ]]; then echo bad >> "$5/$9"; fi
             ;;
         edit)
-            if [[ $GITHUB_REF == refs/heads/main ]]; then
-                [[ "${*:4}" == "--draft=false --target $GITHUB_SHA --latest" ]] || return 2
-            else
-                [[ "${*:4}" == '--draft=false --tag v1.0.0 --verify-tag' ]] || return 2
-            fi
+            expected="--draft=false --tag v1.0.0 --verify-tag --target $tested_commit"
+            [[ $GITHUB_REF != refs/heads/main ]] || expected+=" --latest"
+            [[ "${*:4}" == "$expected" ]] || return 2
+            [[ $(tail -2 calls | head -1) == ref || $(tail -2 calls | head -1) == annotation ]] || return 2
             test -d draft
             ;;
         *) return 2 ;;
@@ -78,7 +126,7 @@ gh() {
 }
 export -f gh
 export scenario
-for scenario in ok incomplete tag existing-tag pr mismatch bad-hash existing upload-error corrupt missing changed; do
+for scenario in ok incomplete tag tag-annotated tag-nested tag-bad-commit tag-annotation-bad tag-not-commit tag-malformed tag-missing tag-moved-before-publish existing-tag reserve-race moved-before-publish disappeared-before-publish moved-after-publish pr mismatch wrong-sha bad-title bad-hash existing-release release-check-error upload-error corrupt missing changed; do
     mkdir "$work/$scenario"
     cd "$work/$scenario"
     cp "$assets"/Charless-Setup.exe{,.sha256} .
@@ -90,22 +138,35 @@ for scenario in ok incomplete tag existing-tag pr mismatch bad-hash existing upl
     if [[ $scenario == incomplete ]]; then rm Charless-linux-arm64.deb; fi
     touch calls
     status=0
-    export GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=push
-    if [[ $scenario == tag ]]; then GITHUB_REF=refs/tags/v1.0.0; fi
+    export GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=push GITHUB_SHA=$tested_commit
+    if [[ $scenario == tag || $scenario == tag-* ]]; then GITHUB_REF=refs/tags/v1.0.0; fi
+    if [[ $scenario == tag-annotated ]]; then GITHUB_SHA=$annotation; fi
+    if [[ $scenario == tag-nested ]]; then GITHUB_SHA=$nested; fi
+    if [[ $scenario == wrong-sha ]]; then GITHUB_SHA=$other_commit; fi
+    if [[ $scenario == bad-title ]]; then git checkout -q --detach "$other_commit"; GITHUB_SHA=$other_commit; fi
     if [[ $scenario == mismatch ]]; then GITHUB_REF=refs/tags/v1.0.1; fi
     if [[ $scenario == pr ]]; then GITHUB_EVENT_NAME=pull_request; fi
     bash "$root/scripts/publish.sh" v1.0.0 >log 2>&1 || status=$?
-    if [[ $scenario == ok || $scenario == tag ]]; then
+    if [[ $scenario == ok || $scenario == tag || $scenario == tag-annotated || $scenario == tag-nested ]]; then
         [[ $status == 0 ]] || { cat log; exit 1; }
-        test "$(paste -sd ' ' calls)" = 'view create download edit download'
+        expected='check-release ref create download ref edit ref download'
+        case $scenario in
+            ok) expected='check-release reserve ref create download ref edit ref download' ;;
+            tag-annotated) expected='check-release ref annotation create download ref annotation edit ref annotation download' ;;
+            tag-nested) expected='check-release ref annotation annotation create download ref annotation annotation edit ref annotation annotation download' ;;
+        esac
+        test "$(paste -sd ' ' calls)" = "$expected"
     else
         [[ $status != 0 ]]
         if [[ $scenario == changed ]]; then
             test -d published
+        elif [[ $scenario == moved-after-publish ]]; then
+            grep -qx edit calls && test ! -d published
         elif grep -qx edit calls; then
             echo "Premature publish in $scenario" >&2
             exit 1
         fi
     fi
+    if [[ $scenario == bad-title ]]; then git checkout -q --detach "$tested_commit"; fi
     echo "Release simulation $scenario passed"
 done

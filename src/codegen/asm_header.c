@@ -4,6 +4,7 @@
 #include "../../windows/pe64.h"
 #else
 #include <signal.h>
+#include "../../runtime/linux_input.h"
 #endif
 
 // Assemble the same self-contained numeric runtime into .s and native builds.
@@ -56,10 +57,11 @@ void asm_header(FILE *out) {
 #else
     fprintf(out, ".intel_syntax noprefix\n.globl main\n.data\n"
                  "memory: .zero %d\n", MEMORY_SIZE * 8);
-    fputs("numeric_api: .quad calloc, free, getchar, putchar, fflush\n"
-          "operand_state: .zero 24\n"
-          "heap_state: .zero 1040\n"
-          ".text\n", out);
+    fprintf(out, "numeric_api: .quad calloc, free, 0, putchar, fflush, input_state, read, tcgetattr\n"
+                 "operand_state: .zero 24\n"
+                 "heap_state: .zero 1040\n"
+                 "input_state: .zero %zu\n"
+                 ".text\n", sizeof(LinuxInput));
 #endif
     integer_runtime(out);
 #ifdef CHARLESS_PE64

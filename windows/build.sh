@@ -31,9 +31,11 @@ cc=${WINCC:-x86_64-w64-mingw32-gcc}
 flags=(-std=c11 -Wall -Wextra -municode -Os -s -static -Wl,--no-insert-timestamp)
 "$cc" "${flags[@]}" -o "$out/path.exe" windows/path.c -ladvapi32 -luser32
 gui=()
+setup=Charless-CLI-Setup.exe
 if [[ ${CHARLESS_GUI:-0} == 1 ]]; then
     test -s "$out/Charless.exe" && test -s "$out/WebView2Setup.exe" || exit 1
     gui=(-DWITH_DESKTOP)
+    setup=Charless-Setup.exe
 fi
 makensis -V2 "${gui[@]}" -DCHARLESS_DISPLAY="$display" -DCHARLESS_VERSION="$version" -INPUTCHARSET UTF8 windows/setup.nsi
-(cd "$out" && sha256sum Charless-Setup.exe > Charless-Setup.exe.sha256)
+(cd "$out" && sha256sum "$setup" > "$setup.sha256" && sha256sum --check "$setup.sha256")

@@ -1,8 +1,7 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { promisify } from 'node:util';
 import documentedErrors from './errors.json';
 import type { TextOffsets } from './language';
 
@@ -25,7 +24,6 @@ export interface SourceEncoding {
 
 export class SourceEncodingError extends Error {}
 
-const exec = promisify(execFile);
 const messages: Readonly<Record<string, string>> = documentedErrors;
 const diagnosticWidths: Readonly<Record<string, number>> = { '3901': 6, '4000': 3, '4700': 3 };
 const positionedCheckErrors = new Set(['4000', '4700', '5256']);
@@ -164,6 +162,92 @@ export function cliExecutable(setting: unknown): string {
   return cli;
 }
 
+async function terminateCheck(child: ChildProcess): Promise<void> {
+  if (child.pid === undefined) return;
+  if (process.platform !== 'win32') {
+    // The child is the leader of a private POSIX process group. This also
+    // reaches wrapper descendants that inherited its group after it exited.
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+    }
+  } else if (child.exitCode === null && child.signalCode === null) {
+    // On Windows, kill the tree *before* killing the root. Resolve taskkill
+    // from the system directory, never the workspace/PATH or a shell.
+    const root = process.env['SystemRoot'];
+    const taskkill = join(root && isAbsolute(root) ? root : 'C:\\Windows', 'System32', 'taskkill.exe');
+    await new Promise<void>((resolve) => {
+      execFile(taskkill, ['/T', '/F', '/PID', String(child.pid)], {
+        windowsHide: true, timeout: 2000, shell: false,
+      }, () => resolve());
+    });
+  }
+  // Fallback if the group or native tree termination is unavailable.
+  if (child.exitCode === null && child.signalCode === null) {
+    child.kill('SIGKILL');
+  }
+}
+
+interface CheckOutput {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly code: number | null;
+  readonly stopped?: 'abort' | 'timeout' | 'overflow';
+}
+
+function runCheck(cli: string, input: string, cwd: string, signal: AbortSignal): Promise<CheckOutput> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cli, ['63', input], {
+      cwd, shell: false, windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let stopped: CheckOutput['stopped'];
+    let stopping: Promise<void> | undefined;
+    let failure: Error | undefined;
+    const stop = (reason: NonNullable<CheckOutput['stopped']>) => {
+      if (stopped) return;
+      stopped = reason;
+      stopping = terminateCheck(child).catch((error: Error) => { failure = error; })
+        .finally(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+        });
+    };
+    function collect(chunks: Buffer[]): (chunk: Buffer) => void {
+      let size = 0;
+      return (chunk) => {
+        if (stopped) return;
+        size += chunk.length;
+        if (size > 65536) stop('overflow');
+        else chunks.push(chunk);
+      };
+    }
+    child.stdout.on('data', collect(stdout));
+    child.stderr.on('data', collect(stderr));
+    child.on('error', (error) => { failure = error; });
+    const abort = () => stop('abort');
+    const timer = setTimeout(() => stop('timeout'), 5000);
+    signal.addEventListener('abort', abort, { once: true });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+      // Keep the temporary input until both the child and any tree-kill
+      // command have closed. Do not publish partial output after a stop.
+      void Promise.resolve(stopping).then(() => {
+        if (failure) reject(failure);
+        else resolve({ stdout: Buffer.concat(stdout).toString('utf8'),
+          stderr: Buffer.concat(stderr).toString('utf8'), code, ...(stopped ? { stopped } : {}) });
+      });
+    });
+    if (signal.aborted) abort();
+  });
+}
+
 export async function checkSource(setting: unknown, source: string, signal: AbortSignal,
     encoding?: SourceEncoding): Promise<CliDiagnostic | undefined> {
   const cli = cliExecutable(setting);
@@ -174,43 +258,24 @@ export async function checkSource(setting: unknown, source: string, signal: Abor
   const input = join(cwd, 'buffer.63');
   try {
     await fs.writeFile(input, bytes, { signal });
-    let output: { stdout: string; stderr: string };
+    let output: CheckOutput;
     try {
       signal.throwIfAborted();
-      const pending = exec(cli, ['63', input], {
-        cwd, encoding: 'utf8', shell: false, windowsHide: true, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 65536,
-      });
-      // execFile's killSignal controls its timeout, not the AbortSignal
-      // forwarded to spawn. Cancel explicitly so a CLI ignoring SIGTERM
-      // cannot survive an edit or close. Wait for the child before cleanup.
-      const abort = () => {
-        pending.child.stdout?.destroy();
-        pending.child.stderr?.destroy();
-        pending.child.kill('SIGKILL');
-      };
-      signal.addEventListener('abort', abort, { once: true });
-      try {
-        if (signal.aborted) abort();
-        output = await pending;
-        signal.throwIfAborted();
-      } finally {
-        signal.removeEventListener('abort', abort);
-      }
+      output = await runCheck(cli, input, cwd, signal);
+      signal.throwIfAborted();
     } catch (error) {
       signal.throwIfAborted();
-      if (typeof error === 'object' && error !== null) {
-        if ('code' in error && error.code === 'ENOENT') {
-          throw new Error('Charless CLI が見つかりません。実行ファイルのパスを設定してください。');
-        }
-        if ('code' in error && error.code === 1 && 'stdout' in error && error.stdout === '' &&
-            'stderr' in error && typeof error.stderr === 'string') {
-          const diagnostic = checkFailure(error.stderr);
-          if (diagnostic) return diagnostic;
-        }
-        if ('killed' in error && error.killed === true) {
-          throw new Error('Charless CLI の構文検査が時間内に終了しませんでした。');
-        }
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        throw new Error('Charless CLI が見つかりません。実行ファイルのパスを設定してください。');
       }
+      throw new Error('Charless CLI を使った構文検査に失敗しました。実行ファイルとバージョンを確認してください。');
+    }
+    if (output.stopped === 'timeout') throw new Error('Charless CLI の構文検査が時間内に終了しませんでした。');
+    if (!output.stopped && output.code === 1 && output.stdout === '') {
+      const diagnostic = checkFailure(output.stderr);
+      if (diagnostic) return diagnostic;
+    }
+    if (output.stopped || output.code !== 0) {
       throw new Error('Charless CLI を使った構文検査に失敗しました。実行ファイルとバージョンを確認してください。');
     }
     if (output.stdout || output.stderr) throw new Error('Charless CLI が予期しない出力を返しました。');

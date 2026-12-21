@@ -170,6 +170,7 @@ function localSuccessorEnd(source: string, start: number): number | undefined {
 interface SyntaxIndex {
   readonly stringEnds: Uint32Array;
   readonly stringComplete: Uint8Array;
+  readonly stringSafe: Uint8Array;
   readonly successorEnds: Uint32Array;
   readonly terminals: Uint32Array;
   readonly safeEdges: Uint32Array;
@@ -190,6 +191,9 @@ class Lookahead {
     const n = source.length;
     const stringEnds = new Uint32Array(n + 1);
     const stringComplete = new Uint8Array(n + 1);
+    // Lexical completeness is useful for highlighting erroneous operands,
+    // but only byte-range-valid strings can verify a speculative boundary.
+    const stringSafe = new Uint8Array(n + 1);
     const numberStops = new Uint32Array(n + 1);
     const successorEnds = new Uint32Array(n + 1);
     const terminals = new Uint32Array(n + 1);
@@ -209,7 +213,7 @@ class Lookahead {
       // A marker inside a length-prefixed field is just part of its digits.
       if (separator) {
         stringEnds[i] = i + 3;
-        stringComplete[i] = 1;
+        stringSafe[i] = stringComplete[i] = 1;
       } else if (!isDigit || char === '0') {
         stringEnds[i] = i;
       } else {
@@ -219,6 +223,7 @@ class Lookahead {
         } else {
           stringEnds[i] = stringEnds[next]!;
           stringComplete[i] = stringComplete[next]!;
+          stringSafe[i] = stringSafe[next] && Number(source.slice(i + 1, next)) <= 255 ? 1 : 0;
         }
       }
       if (!isDigit) nextNonDigit = i;
@@ -243,6 +248,7 @@ class Lookahead {
           } else if (hasSeparator) {
             if (instruction[3] === 'string') {
               if (stringComplete[cursor]) end = stringEnds[cursor]!;
+              safe = Boolean(stringSafe[cursor]);
             } else if (instruction[3] === 'number') {
               if (source.startsWith('990', cursor)) {
                 const start = cursor + 3;
@@ -267,7 +273,7 @@ class Lookahead {
       safeEdges[i] = safe ? edge : 0;
       safeTerminals[i] = safe && edge ? safeTerminals[edge]! : i;
     }
-    return this.cached = { stringEnds, stringComplete, successorEnds, terminals, safeEdges, safeTerminals };
+    return this.cached = { stringEnds, stringComplete, stringSafe, successorEnds, terminals, safeEdges, safeTerminals };
   }
 
   stringEnd(start: number): { end: number; complete: boolean } {
@@ -282,6 +288,31 @@ class Lookahead {
 
   terminal(start: number): number {
     return this.index().terminals[start]!;
+  }
+
+  safeTerminal(start: number): number {
+    return this.index().safeTerminals[start]!;
+  }
+
+  isSafeString(start: number): boolean {
+    return Boolean(this.index().stringSafe[start]);
+  }
+
+  private standaloneCommandsCrossComment(start: number, literalEnd: number): boolean {
+    // A leading comment can itself be a range-invalid length-prefixed
+    // field. Do not use that ambiguity as proof of a standalone command.
+    if (commentAt(this.source, start) || this.isSafeString(start) ||
+        this.safeTerminal(start) !== this.source.length) return false;
+    const { safeEdges, successorEnds } = this.index();
+    if (!successorEnds[start]) return false;
+    let cursor = start;
+    while (cursor < literalEnd) {
+      const next = safeEdges[cursor]!;
+      if (!next) return false;
+      if (next > literalEnd) return commentAt(this.source, cursor) === '901200';
+      cursor = next;
+    }
+    return false;
   }
 
   // The numeric scanner stops at the first 200. On malformed input, that
@@ -469,6 +500,11 @@ class Lookahead {
     // A complete established continuation must remain byte-for-byte intact.
     // A speculative chain must reach the literal end itself, not merely EOF.
     if (this.hasEstablishedContinuation(literal.end)) {
+      // A range-invalid field may consume a real opcode and the opening
+      // delimiter of a block comment, leaving an accidental second comment
+      // opener as its apparent continuation. Prefer the independently safe
+      // command chain in this narrow case.
+      if (this.standaloneCommandsCrossComment(start, literal.end)) return start;
       return this.exactBoundary(start, literal.end);
     }
     // The inferred literal ends inside another command or malformed input.
@@ -617,8 +653,8 @@ function insertedPrefix({ source, strict, tokens, commands, lookahead }: SourceS
     // parse may cover the first intact successor, yet leave stray digits at
     // a later boundary. Only prefer the insertion if its entire suffix is
     // lexically complete and the original greedy suffix is not.
-    if (!strict && source.startsWith('000', start) && !source.startsWith('200', start + 3) &&
-        lookahead.terminal(offset) === source.length && lookahead.terminal(start) !== source.length) {
+    if (!strict && (halt || (source.startsWith('000', start) && !source.startsWith('200', start + 3))) &&
+        lookahead.terminal(offset) === source.length && lookahead.terminal(halt?.start ?? start) !== source.length) {
       return { start, end: offset };
     }
   }
@@ -729,6 +765,12 @@ function missingStringRecoveries(syntax: SourceScan, range: CompletionRange,
         if (next === undefined) break;
         cursor = next;
       }
+      // An invalid inferred byte value is not evidence for taking an intact
+      // command and the opening delimiter of its following comment. Unlike
+      // a speculative leading comment, an independent safe command chain
+      // here proves the actual insertion before that command.
+      if (cursor > literal.end && !commentAt(source, offset) &&
+          lookahead.safeTerminal(offset) === source.length && !lookahead.isSafeString(operandStart)) continue;
       if (cursor !== literal.end || unverified) {
         if (!lookahead.hasEstablishedContinuation(literal.end)) continue;
         preserveInsertion = false;
@@ -890,6 +932,15 @@ export function completionEdits(syntax: SourceScan, offset: number): CompletionE
     }
     if (unverified !== undefined) {
       add({ ...snippet, end: unverified, alternative: true, unverified: true });
+    }
+    // A single 200 after a partial 010 can also be the terminator of an
+    // empty string with its opening separator missing. Keep the ordinary
+    // template first and offer this non-destructive interpretation separately.
+    if (opcode === '010' && command && !command.complete && command.hasSeparator &&
+        command.opcodeEnd - command.start < 3 && command.end === command.opcodeEnd + 3 &&
+        syntax.lookahead.safeTerminal(command.end) === syntax.source.length) {
+      add({ instruction, start, end: command.opcodeEnd, text: '010200', snippet: false,
+        alternative: true, restoresMissingSeparator: true });
     }
   }
   return edits;

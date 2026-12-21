@@ -2,16 +2,22 @@ Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Charless"
+!ifdef WITH_DESKTOP
+!define SETUP_NAME "Charless-Setup.exe"
+!else
+!define SETUP_NAME "Charless-CLI-Setup.exe"
+!endif
 Name "Charless ${CHARLESS_DISPLAY}"
 VIProductVersion "${CHARLESS_VERSION}"
 VIAddVersionKey "ProductName" "Charless"
 VIAddVersionKey "ProductVersion" "${CHARLESS_DISPLAY}"
 VIAddVersionKey "FileVersion" "${CHARLESS_VERSION}"
 VIAddVersionKey "FileDescription" "Charless Windows x64 Setup"
-VIAddVersionKey "OriginalFilename" "Charless-Setup.exe"
+VIAddVersionKey "OriginalFilename" "${SETUP_NAME}"
 VIAddVersionKey "LegalCopyright" "Copyright (c) 2025-2026 Saku0512"
-OutFile "..\dist\Charless-Setup.exe"
+OutFile "..\dist\${SETUP_NAME}"
 InstallDir "$LOCALAPPDATA\Programs\Charless"
+InstallDirRegKey HKCU "${KEY}" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 !ifdef WITH_DESKTOP
@@ -32,11 +38,54 @@ Function .onInit
   ${If} ${RunningX64}
   ${Else}
     MessageBox MB_OK|MB_ICONSTOP "Windows x64 required" /SD IDOK
+    SetErrorLevel 1
     Abort
   ${EndIf}
+  ; Both editions own a single installation. Do not let /D replace its
+  ; registration while the old directory still has files and a PATH entry.
+  ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
+  StrCmp $0 "" same_location
+  StrCmp $0 "$INSTDIR" same_location
+  MessageBox MB_OK|MB_ICONSTOP "既存の Charless と同じフォルダーにインストールしてください。$\r$\n$0" /SD IDOK
+  SetErrorLevel 1
+  Abort
+  same_location:
 FunctionEnd
 
+Function un.onInit
+  ; An uninstaller in a different (old) directory must not unregister the
+  ; current installation or remove its shared Start Menu shortcut.
+  ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
+  StrCmp $0 "" same_location
+  StrCmp $0 "$INSTDIR" same_location
+  MessageBox MB_OK|MB_ICONSTOP "既存の Charless のインストール先と一致しません。" /SD IDOK
+  SetErrorLevel 1
+  Abort
+  same_location:
+FunctionEnd
+
+; Check all existing files before changing any of them. Split the arguments
+; into groups so full paths do not exceed NSIS's default string length.
+!macro PREFLIGHT
+  InitPluginsDir
+  ClearErrors
+  SetOutPath "$TEMP"
+  IfErrors files_error
+  File /oname=$PLUGINSDIR\path.exe "..\dist\path.exe"
+  IfErrors files_error
+  ExecWait '"$PLUGINSDIR\path.exe" check "$INSTDIR\63.exe" "$INSTDIR\fasm.exe" "$INSTDIR\Charless.exe"' $0
+  IfErrors files_error
+  StrCmp $0 0 0 files_error
+  ExecWait '"$PLUGINSDIR\path.exe" check "$INSTDIR\LICENSE.txt" "$INSTDIR\FASM-LICENSE.txt" "$INSTDIR\Uninstall.exe"' $0
+  IfErrors files_error
+  StrCmp $0 0 0 files_error
+  ExecWait '"$PLUGINSDIR\path.exe" check "$SMPROGRAMS\Charless.lnk"' $0
+  IfErrors files_error
+  StrCmp $0 0 0 files_error
+!macroend
+
 Section
+  !insertmacro PREFLIGHT
 !ifdef WITH_DESKTOP
   !define WEBVIEW "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
   ReadRegStr $0 HKLM "${WEBVIEW}" "pv"
@@ -48,8 +97,9 @@ Section
   StrCmp $0 "0.0.0.0" install_runtime runtime_ready
   install_runtime:
   InitPluginsDir
-  File /oname=$PLUGINSDIR\WebView2Setup.exe "..\dist\WebView2Setup.exe"
   ClearErrors
+  File /oname=$PLUGINSDIR\WebView2Setup.exe "..\dist\WebView2Setup.exe"
+  IfErrors runtime_error
   ExecWait '"$PLUGINSDIR\WebView2Setup.exe" /silent /install' $0
   IfErrors runtime_error
   StrCmp $0 0 runtime_ready
@@ -59,60 +109,129 @@ Section
     Abort
   runtime_ready:
 !endif
+  ClearErrors
   SetOutPath "$INSTDIR"
+  IfErrors files_error
+  SetOverwrite try
+  File "..\dist\63.exe"
+  IfErrors files_error
+  File /oname=LICENSE.txt "..\LICENSE"
+  IfErrors files_error
+  File "..\dist\fasm.exe"
+  IfErrors files_error
+  File "..\dist\FASM-LICENSE.txt"
+  IfErrors files_error
 !ifdef WITH_DESKTOP
   File "..\dist\Charless.exe"
+  IfErrors files_error
   CreateShortcut "$SMPROGRAMS\Charless.lnk" "$INSTDIR\Charless.exe"
+  IfErrors files_error
+!else
+  ; A CLI-only install over either edition must not leave an older editor.
+  Delete "$INSTDIR\Charless.exe"
+  IfErrors files_error
+  Delete "$SMPROGRAMS\Charless.lnk"
+  IfErrors files_error
 !endif
-  File "..\dist\63.exe"
-  File /oname=LICENSE.txt "..\LICENSE"
-  File "..\dist\fasm.exe"
-  File "..\dist\FASM-LICENSE.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  IfErrors files_error
   WriteRegStr HKCU "${KEY}" "DisplayName" "Charless (63)"
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "${CHARLESS_DISPLAY}"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
   WriteRegDWORD HKCU "${KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${KEY}" "NoRepair" 1
-  InitPluginsDir
-  File /oname=$PLUGINSDIR\path.exe "..\dist\path.exe"
+  IfErrors files_error
   ClearErrors
   ExecWait '"$PLUGINSDIR\path.exe" add "$INSTDIR"' $0
-  IfErrors failed
+  IfErrors path_error
+  ; An unchanged PATH entry may be user-owned or already installer-owned.
   StrCmp $0 2 done
-  StrCmp $0 0 0 failed
+  StrCmp $0 0 0 path_error
   WriteRegDWORD HKCU "${KEY}" "AddedPath" 1
+  IfErrors path_ownership_error
   Goto done
-  failed:
+  path_ownership_error:
+    ; Do not leave an entry we just added without a record of ownership.
+    ExecWait '"$PLUGINSDIR\path.exe" remove "$INSTDIR"' $0
+  path_error:
     MessageBox MB_OK|MB_ICONSTOP "PATH の更新に失敗しました。$INSTDIR を確認してください。" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  files_error:
+    MessageBox MB_OK|MB_ICONSTOP "インストールに失敗しました。Charless と CLI を終了してから再実行してください。" /SD IDOK
     SetErrorLevel 1
     Abort
   done:
 SectionEnd
 
 Section "Uninstall"
+  ; Clean both editions, including files left by older CLI-only installers.
+  ; Preflight also checks the installed uninstaller itself before any changes.
+  !insertmacro PREFLIGHT
+
+  ; Save a private backup so a failure after removing the installed
+  ; uninstaller can restore its registered entry point. If an externally
+  ; copied uninstaller is cleaning an already missing original, save that
+  ; executable instead.
+  IfFileExists "$INSTDIR\Uninstall.exe" backup_installed backup_running
+  backup_installed:
+    StrCpy $1 "$INSTDIR\Uninstall.exe"
+    Goto backup
+  backup_running:
+    StrCpy $1 "$EXEPATH"
+  backup:
+    ExecWait '"$PLUGINSDIR\path.exe" copy "$1" "$PLUGINSDIR\Uninstall.exe"' $0
+    IfErrors files_error
+    StrCmp $0 0 0 files_error
+
+  ; Keep PATH, registration, and the original uninstaller on a deletion
+  ; failure. Preflight cannot prevent another process opening a file later.
+  Delete "$INSTDIR\Charless.exe"
+  IfErrors files_error
+  Delete "$INSTDIR\63.exe"
+  IfErrors files_error
+  Delete "$INSTDIR\fasm.exe"
+  IfErrors files_error
+  Delete "$INSTDIR\LICENSE.txt"
+  IfErrors files_error
+  Delete "$INSTDIR\FASM-LICENSE.txt"
+  IfErrors files_error
+  Delete "$SMPROGRAMS\Charless.lnk"
+  IfErrors files_error
+  Delete "$INSTDIR\Uninstall.exe"
+  IfErrors files_error
+
   ReadRegDWORD $0 HKCU "${KEY}" "AddedPath"
-  StrCmp $0 1 0 files
-  InitPluginsDir
-  File /oname=$PLUGINSDIR\path.exe "..\dist\path.exe"
+  StrCmp $0 1 0 registration
   ClearErrors
   ExecWait '"$PLUGINSDIR\path.exe" remove "$INSTDIR"' $0
-  IfErrors failed
-  StrCmp $0 0 files
-  failed:
+  IfErrors restore
+  StrCmp $0 0 0 restore
+  registration:
+    ; After the installed files are gone, remove registration. If updating
+    ; PATH or the registry fails, put the same uninstaller back for retry.
+    ClearErrors
+    ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
+    StrCmp $0 "" removed
+    DeleteRegKey HKCU "${KEY}"
+    IfErrors restore
+  removed:
+    ; Preserve unrelated files in the installation directory.
+    RMDir "$INSTDIR"
+    Goto done
+  restore:
+    ClearErrors
+    ExecWait '"$PLUGINSDIR\path.exe" copy "$PLUGINSDIR\Uninstall.exe" "$INSTDIR\Uninstall.exe"' $0
+    IfErrors restore_error
+    StrCmp $0 0 files_error restore_error
+  restore_error:
+    MessageBox MB_OK|MB_ICONSTOP "アンインストーラーの復元に失敗しました。Charless を再インストールしてください。" /SD IDOK
     SetErrorLevel 1
     Abort
-  files:
-!ifdef WITH_DESKTOP
-  Delete "$SMPROGRAMS\Charless.lnk"
-  Delete "$INSTDIR\Charless.exe"
-!endif
-  Delete "$INSTDIR\63.exe"
-  Delete "$INSTDIR\LICENSE.txt"
-  Delete "$INSTDIR\fasm.exe"
-  Delete "$INSTDIR\FASM-LICENSE.txt"
-  Delete "$INSTDIR\Uninstall.exe"
-  DeleteRegKey HKCU "${KEY}"
-  RMDir "$INSTDIR"
+  files_error:
+    MessageBox MB_OK|MB_ICONSTOP "アンインストールに失敗しました。Charless と CLI を終了してから、アンインストールを再実行してください。" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  done:
 SectionEnd

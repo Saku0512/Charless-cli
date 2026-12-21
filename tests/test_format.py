@@ -226,6 +226,25 @@ class Formatter(unittest.TestCase):
                 self.assertEqual(self.invoke("72", path.name), before)
                 self.assertEqual(self.invoke("66", path.name), staged)
 
+    def test_write_back_failure_does_not_append_to_source_alias(self):
+        for raw, args, hardlink in ((b"5009901200", ("66", "77", self.source), False),
+                                   (b"000", ("66", "77", self.source, "other.63"), True)):
+            with self.subTest(args=args):
+                self.source.write_bytes(raw)
+                alias = self.cwd / "redirect" if hardlink else self.source
+                if hardlink:
+                    os.link(self.source, alias)
+                try:
+                    with alias.open("ab") as sink:
+                        result = subprocess.run([str(CLI), *map(str, args)], cwd=self.cwd,
+                                                stdout=subprocess.PIPE, stderr=sink, timeout=10)
+                    self.assertEqual((result.returncode, result.stdout), (1, b""))
+                    self.assertEqual(self.source.read_bytes(), raw)
+                    self.assertTrue(alias.samefile(self.source))
+                finally:
+                    if hardlink:
+                        alias.unlink()
+
     def test_write_arguments(self):
         name = self.source.name
         self.source.write_bytes(b"000")

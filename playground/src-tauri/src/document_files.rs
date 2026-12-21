@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_SOURCE: u64 = 1024 * 1024;
@@ -135,6 +135,9 @@ fn check_current(path: &Path, expected: &Snapshot) -> Result<(), Error> {
     Ok(())
 }
 
+#[path = "document_metadata.rs"]
+mod document_metadata;
+
 fn write_source(path: &Path, source: &str, expected: Option<&Snapshot>) -> Result<Snapshot, Error> {
     check(path)?;
     if source.len() as u64 > MAX_SOURCE {
@@ -142,23 +145,22 @@ fn write_source(path: &Path, source: &str, expected: Option<&Snapshot>) -> Resul
     }
     // Keep the existing file intact if writing fails. Stage beside the destination.
     let parent = path.parent().ok_or("保存先が無効です。")?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    let exists = match fs::symlink_metadata(path) {
+    let temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let original = match fs::symlink_metadata(path) {
         Ok(meta) => {
             if !meta.is_file() || meta.permissions().readonly() {
                 return Err("書き込み可能な通常のファイルを選択してください。".into());
             }
-            temp.as_file()
-                .set_permissions(meta.permissions())
-                .map_err(|e| e.to_string())?;
-            true
+            Some(document_metadata::open_for_save(path)?)
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(err.to_string()),
     };
-    temp.write_all(source.as_bytes())
-        .map_err(|e| e.to_string())?;
-    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    let exists = original.is_some();
+    let temp = document_metadata::stage(temp, path, original.as_ref(), source)?;
+    // Windows file handles can prevent replacement. Unix's expected snapshot
+    // still keeps the previously opened inode alive.
+    drop(original);
     // Capture identity from the staged file, not a potentially replaced path
     // after persist. No fallible read is needed after a successful write.
     let next = Snapshot {
@@ -176,7 +178,7 @@ fn write_source(path: &Path, source: &str, expected: Option<&Snapshot>) -> Resul
         check_current(path, expected)?;
     }
     let persisted = if exists {
-        temp.persist(path).map_err(|e| e.to_string())?
+        document_metadata::replace(temp, path)?
     } else {
         // Do not overwrite a newly created file at a fresh Save As destination.
         temp.persist_noclobber(path).map_err(|e| e.to_string())?
@@ -281,6 +283,265 @@ mod tests {
         fs::write(&path, vec![b'0'; MAX_SOURCE as usize + 1]).unwrap();
         assert!(read_source(&path).is_err());
     }
+    // Atomic replacement must preserve metadata from the file being saved,
+    // not the temporary file's default mode, ACL or extended attributes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn normal_save_preserves_extended_attributes_and_posix_acl() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let file = File::open(&path).unwrap();
+        let metadata = file.metadata().unwrap();
+        // Linux POSIX ACL xattr: version 2, owner rw, named user r,
+        // group r, mask r, other none. A named user makes the ACL extended.
+        let mut acl = 2_u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (1_u16, 6_u16, u32::MAX),
+            (2, 4, metadata.uid()),
+            (4, 4, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        let audit = b"reviewed\0binary";
+        let mut attrs = vec![(c"user.audit", &audit[..])];
+        let acl_result = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                c"system.posix_acl_access".as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        if acl_result == 0 {
+            attrs.push((c"system.posix_acl_access", &acl[..]));
+        } else {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENOTSUP)
+            );
+            eprintln!("POSIX ACL test filesystem does not support ACLs; testing user xattr only");
+        }
+        assert_eq!(
+            unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    c"user.audit".as_ptr(),
+                    audit.as_ptr().cast(),
+                    audit.len(),
+                    0,
+                )
+            },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
+        doc.save("101200").unwrap();
+        let saved = File::open(&path).unwrap();
+        for (name, expected) in attrs {
+            let mut buf = vec![0; expected.len()];
+            let len = unsafe {
+                libc::fgetxattr(
+                    saved.as_raw_fd(),
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            assert_eq!(
+                len,
+                expected.len() as isize,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(buf, expected);
+        }
+        let saved_meta = saved.metadata().unwrap();
+        assert_eq!(
+            saved_meta.permissions().mode(),
+            metadata.permissions().mode()
+        );
+        assert_eq!(saved_meta.uid(), metadata.uid());
+        assert_eq!(saved_meta.gid(), metadata.gid());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "101200");
+        doc.save("102200").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn normal_save_preserves_user_inode_flags() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        let file = File::open(&path).unwrap();
+        let flags = |file: &File| {
+            let mut flags: libc::c_int = 0;
+            let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(flags)
+        };
+        let original = match flags(&file) {
+            Ok(flags) => flags,
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ENOTTY | libc::EOPNOTSUPP)) => {
+                return
+            }
+            Err(err) => panic!("{err}"),
+        };
+        // FS_NODUMP_FL | FS_NOATIME_FL | FS_SYNC_FL
+        const USER_FLAGS: libc::c_int = 0x40 | 0x80 | 0x08;
+        let requested = original | USER_FLAGS;
+        assert_eq!(
+            unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &requested) },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
+        doc.save("101200").unwrap();
+        assert_eq!(
+            flags(&File::open(&path).unwrap()).unwrap() & USER_FLAGS,
+            USER_FLAGS
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "101200");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn normal_save_preserves_extended_attributes_and_acl() {
+        use std::os::unix::io::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        assert!(std::process::Command::new("chmod")
+            .args(["+a", "everyone deny execute"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let file = File::open(&path).unwrap();
+        let value = b"reviewed\0binary";
+        assert_eq!(
+            unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    c"com.charless.audit".as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            },
+            0
+        );
+        let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
+        doc.save("101200").unwrap();
+        let saved = File::open(&path).unwrap();
+        let mut buf = vec![0; value.len()];
+        assert_eq!(
+            unsafe {
+                libc::fgetxattr(
+                    saved.as_raw_fd(),
+                    c"com.charless.audit".as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    0,
+                    0,
+                )
+            },
+            value.len() as isize
+        );
+        assert_eq!(&buf[..], value);
+        let output = std::process::Command::new("ls")
+            .arg("-le")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output.stdout).contains("everyone deny execute"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "101200");
+        // Remove the ACL to allow the temp directory to clean up.
+        assert!(std::process::Command::new("chmod")
+            .arg("-N")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuse_to_transplant_privileged_mode_bits_or_split_hard_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o4644)).unwrap();
+        assert!(doc.save("101200").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "000200");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let alias = dir.path().join("alias.63");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(doc.save("101200").is_err());
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "000200");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "000200");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normal_save_preserves_named_streams_and_hidden_attribute() {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.63");
+        fs::write(&path, "000200").unwrap();
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":audit");
+        fs::write(&stream, b"reviewed\0binary").unwrap();
+        // Make the original DACL protected (convert inherited ACEs to
+        // explicit ones). A default temporary-file ACL is no substitute.
+        assert!(std::process::Command::new("icacls")
+            .arg(&path)
+            .arg("/inheritance:d")
+            .status()
+            .unwrap()
+            .success());
+        let original = File::open(&path).unwrap();
+        let security = document_metadata::win::Security::read(&original).unwrap();
+        assert!(security.protected());
+        drop(original);
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        assert_ne!(
+            unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) },
+            0
+        );
+        let (mut doc, _) = LocalDocument::open(path.clone()).unwrap();
+        doc.save("101200").unwrap();
+        assert_eq!(fs::read(&stream).unwrap(), b"reviewed\0binary");
+        assert_ne!(
+            fs::metadata(&path).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN,
+            0
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "101200");
+        let saved = File::open(&path).unwrap();
+        assert!(security.equivalent(&document_metadata::win::Security::read(&saved).unwrap()));
+        drop(saved);
+        doc.save("102200").unwrap();
+    }
+
     #[test]
     fn rejects_external_content_change_of_the_same_length() {
         let dir = tempfile::tempdir().unwrap();

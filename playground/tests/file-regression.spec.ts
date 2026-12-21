@@ -25,6 +25,10 @@ async function append(page: Page, text: string) {
   await page.keyboard.insertText(text);
 }
 
+async function downloadFallback(page: Page) {
+  await page.addInitScript(() => Object.defineProperty(window, 'showSaveFilePicker', { value: undefined }));
+}
+
 async function visit(page: Page) {
   await page.goto('./');
   await expect(page.locator('.status')).toHaveAttribute('data-status', 'done');
@@ -32,6 +36,7 @@ async function visit(page: Page) {
 
 for (const size of [limit - 1, limit]) {
   test(`Web saves and reopens a ${size}-byte UTF-8 source`, async ({ page }) => {
+    await downloadFallback(page);
     await visit(page);
     // The final character is three bytes, not one.
     const prefix = sourceWithBytes(size - 3);
@@ -44,7 +49,9 @@ for (const size of [limit - 1, limit]) {
     await save(page).click();
     const download = await downloaded;
     expect(await readFile(await download.path(), 'utf8')).toBe(prefix + 'あ');
-    await expect(dirty(page)).toHaveCount(0);
+    await expect(dirty(page)).toHaveCount(1);
+    await expect(page.locator('.toast')).toContainText('確認できません');
+    page.once('dialog', (dialog) => dialog.accept());
     await pick(page, 'saved.63', await readFile(await download.path()));
     await expect(title(page)).toHaveText('saved.63');
     await expect(page.locator('.editor-foot')).toContainText(size + ' bytes');
@@ -53,6 +60,7 @@ for (const size of [limit - 1, limit]) {
 
 for (const [extra, text] of [[1, ' '], [3, 'あ']] as const) {
   test(`Web refuses an oversized source without clearing its edits (${text === ' ' ? 'ASCII' : 'UTF-8'})`, async ({ page }) => {
+    await downloadFallback(page);
     await visit(page);
     const prefix = sourceWithBytes(limit + 1 - extra);
     await pick(page, 'boundary.63', prefix);
@@ -83,6 +91,191 @@ for (const [extra, text] of [[1, ' '], [3, 'あ']] as const) {
     await expect(title(page)).toHaveText('saved.63');
   });
 }
+
+// Chromium's real download manager denies the export. Do not report a save
+// or silently discard the edits merely because a download was requested.
+test('denied browser downloads preserve unsaved edits and the discard guard', async ({ page, browser, browserName }) => {
+  test.skip(browserName !== 'chromium', 'CDP download denial requires Chromium');
+  await downloadFallback(page);
+  const cdp = await browser.newBrowserCDPSession();
+  try {
+    const { browserContextIds } = await cdp.send('Target.getBrowserContexts');
+    // Target info identifies the page's isolated Playwright browser context.
+    const pageCdp = await page.context().newCDPSession(page);
+    const { targetInfo } = await pageCdp.send('Target.getTargetInfo');
+    expect(browserContextIds).toContain(targetInfo.browserContextId);
+    await cdp.send('Browser.setDownloadBehavior', {
+      behavior: 'deny', browserContextId: targetInfo.browserContextId, eventsEnabled: true,
+    });
+    await visit(page);
+    await pick(page, 'source.63', '000200');
+    await expect(title(page)).toHaveText('source.63');
+    await append(page, ' ');
+    const cancelled = new Promise<string>((resolve) => {
+      cdp.on('Browser.downloadProgress', (event) => {
+        if (event.state === 'canceled') resolve(event.state);
+      });
+    });
+    await save(page).click();
+    expect(await cancelled).toBe('canceled');
+    await expect(dirty(page)).toHaveCount(1);
+    await expect(page.locator('.toast')).not.toContainText('保存しました');
+    await expect(page.locator('.toast')).not.toContainText('ダウンロードしました');
+
+    const prompts: string[] = [];
+    page.on('dialog', async (dialog) => {
+      prompts.push(dialog.type());
+      await dialog.dismiss();
+    });
+    await page.locator('summary').click();
+    await page.getByRole('button', { name: '002.63' }).click();
+    await expect(title(page)).toHaveText('source.63');
+    expect(prompts).toEqual(['confirm']);
+
+    // Use the cancelable event to check beforeunload's navigation guard,
+    // without relying on automation-specific suppression of native prompts.
+    expect(await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(false);
+    await expect(page.locator('.cm-content')).toHaveText('000200 ');
+  } finally {
+    await cdp.detach();
+  }
+});
+
+declare global {
+  interface Window {
+    pickerCalls: string[];
+    writeStarted: boolean;
+    finishWrite: () => void;
+  }
+}
+
+// The OS picker itself is not automatable in headless Chromium. Substitute
+// only that boundary, then use real OPFS file handles/writables to verify bytes
+// and when close makes them durable from the renderer.
+async function installPicker(page: Page, mode: 'success' | 'cancel' | 'write-error' | 'close-error' | 'slow') {
+  await page.addInitScript((mode) => {
+    window.pickerCalls = [];
+    const gate = new Promise<void>((resolve) => { window.finishWrite = resolve; });
+    Object.defineProperty(window, 'showSaveFilePicker', {
+      value: async (options: { suggestedName: string }) => {
+        window.pickerCalls.push(options.suggestedName);
+        if (mode === 'cancel') throw new DOMException('cancelled', 'AbortError');
+        const dir = await navigator.storage.getDirectory();
+        const handle = await dir.getFileHandle('confirmed.63', { create: true });
+        if (mode === 'success') return handle;
+        return {
+          name: handle.name,
+          async createWritable() {
+            const writable = await handle.createWritable();
+            return {
+              write: async (data: Blob) => {
+                if (mode === 'write-error') throw new Error('書き込み失敗');
+                await writable.write(data);
+              },
+              close: async () => {
+                window.writeStarted = true;
+                if (mode === 'slow') await gate;
+                if (mode === 'close-error') throw new Error('確定失敗');
+                await writable.close();
+              },
+              abort: () => writable.abort(),
+            };
+          },
+        };
+      },
+    });
+  }, mode);
+}
+
+async function confirmedBytes(page: Page) {
+  return page.evaluate(async () => {
+    const dir = await navigator.storage.getDirectory();
+    const handle = await dir.getFileHandle('confirmed.63');
+    return (await handle.getFile()).text();
+  });
+}
+
+test('Web picker save clears the dirty flag only after a confirmed write', async ({ page }) => {
+  await installPicker(page, 'success');
+  await visit(page);
+  await pick(page, 'source.63', '900200 あ\r\n000200');
+  await expect(title(page)).toHaveText('source.63');
+  await append(page, ' ');
+  await save(page).click();
+  await expect(title(page)).toHaveText('confirmed.63');
+  await expect(dirty(page)).toHaveCount(0);
+  expect(await confirmedBytes(page)).toBe('900200 あ\r\n000200 ');
+  expect(await page.evaluate(() => window.pickerCalls)).toEqual(['source.63']);
+  await expect(page.locator('.toast')).toContainText('保存しました');
+  expect(await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(true);
+});
+
+for (const mode of ['cancel', 'write-error', 'close-error'] as const) {
+  test(`Web picker ${mode} never marks the uncommitted edit saved`, async ({ page }) => {
+    await installPicker(page, mode);
+    await visit(page);
+    await pick(page, 'source.63', '000200');
+    await expect(title(page)).toHaveText('source.63');
+    await append(page, ' ');
+    await save(page).click();
+    await expect.poll(() => page.evaluate(() => window.pickerCalls)).toEqual(['source.63']);
+    await expect(save(page)).toBeEnabled();
+    await expect(dirty(page)).toHaveCount(1);
+    await expect(title(page)).toHaveText('source.63');
+    if (mode !== 'cancel') {
+      await expect(page.locator('.toast')).toContainText(mode === 'write-error' ? '書き込み失敗' : '確定失敗');
+      expect(await confirmedBytes(page)).toBe('');
+    }
+    expect(await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(false);
+  });
+}
+
+test('Web save uses the requested snapshot and preserves editor selection and newer edits', async ({ page }) => {
+  await installPicker(page, 'slow');
+  await visit(page);
+  await pick(page, 'source.63', '000200');
+  await expect(title(page)).toHaveText('source.63');
+  await append(page, ' ');
+  const content = page.locator('.cm-content');
+  await page.keyboard.press('Shift+ArrowLeft');
+  await page.keyboard.press('ControlOrMeta+s');
+  await expect.poll(() => page.evaluate(() => window.writeStarted)).toBe(true);
+  await expect(dirty(page)).toHaveCount(1);
+  await expect(save(page)).toBeDisabled();
+  // An additional shortcut must not start another save, and the editor
+  // remains focused with the pending save's selection intact.
+  await page.keyboard.press('ControlOrMeta+s');
+  await expect(content).toBeFocused();
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(' ');
+  await page.keyboard.insertText('あ');
+  await page.evaluate(() => window.finishWrite());
+  await expect(save(page)).toBeEnabled();
+  expect(await confirmedBytes(page)).toBe('000200 ');
+  await expect(dirty(page)).toHaveCount(1);
+  await expect(content).toHaveText('000200あ');
+  expect(await page.evaluate(() => window.pickerCalls)).toEqual(['source.63']);
+});
+
+test('a late Web save cannot mark another document saved or rename it', async ({ page }) => {
+  await installPicker(page, 'slow');
+  await visit(page);
+  await pick(page, 'source.63', '000200');
+  await expect(title(page)).toHaveText('source.63');
+  await append(page, ' ');
+  await save(page).click();
+  await expect.poll(() => page.evaluate(() => window.writeStarted)).toBe(true);
+  await expect(dirty(page)).toHaveCount(1);
+  page.once('dialog', (dialog) => dialog.accept());
+  await pick(page, 'latest.63', '010200265200');
+  await expect(title(page)).toHaveText('latest.63');
+  await append(page, ' ');
+  await page.evaluate(() => window.finishWrite());
+  await expect(save(page)).toBeEnabled();
+  expect(await confirmedBytes(page)).toBe('000200 ');
+  await expect(title(page)).toHaveText('latest.63');
+  await expect(dirty(page)).toHaveCount(1);
+  await expect(page.locator('.cm-content')).toHaveText('010200265200 ');
+});
 
 declare global {
   interface Window {

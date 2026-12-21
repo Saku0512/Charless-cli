@@ -17,6 +17,10 @@
 #include "cli-version.h"
 #include "vm.h"
 #include "utils.h"
+#include "output_guard.h"
+#ifdef __linux__
+#include "../runtime/linux_input.h"
+#endif
 #include <limits.h>
 #include <stdint.h>
 #include <string.h>
@@ -82,13 +86,6 @@ static Diagnostic parse_source(FILE *file, Program *program) {
     d = parse_program(program, code);
     free(code);
     return d;
-}
-
-static Program load_program(FILE *file) {
-    Program program;
-    Diagnostic d = parse_source(file, &program);
-    if (d.code) fail_at(d.code, d.opcode, d.position);
-    return program;
 }
 
 // Capture identities while input is open. The parser closes its stream.
@@ -202,49 +199,6 @@ static int separate_from_candidates(const SourceFile *dest, SourceChar *const *a
     return 1;
 }
 
-// Lock the entire file, including future appends. Process-owned POSIX locks
-// also exclude siblings that inherited the same open file description.
-static int source_output_lock(FILE *stream, int acquire) {
-#ifdef _WIN32
-    HANDLE out = (HANDLE)_get_osfhandle(_fileno(stream));
-    OVERLAPPED range = {0};
-    if (acquire)
-        return LockFileEx(out, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                          0, MAXDWORD, MAXDWORD, &range);
-    return UnlockFileEx(out, 0, MAXDWORD, MAXDWORD, &range);
-#else
-    struct flock range = {.l_type = acquire ? F_WRLCK : F_UNLCK, .l_whence = SEEK_SET};
-    return fcntl(fileno(stream), F_SETLK, &range) == 0;
-#endif
-}
-
-// Only query the offset and size of a locked regular file. The file may
-// have grown between the identity check and acquisition of the lock.
-static int output_budget(FILE *stream, uintmax_t *budget) {
-    *budget = UINTMAX_MAX;
-#ifdef _WIN32
-    (void)stream;
-#else
-    struct rlimit limit;
-    if (getrlimit(RLIMIT_FSIZE, &limit)) return 0;
-    if (limit.rlim_cur == RLIM_INFINITY) return 1;
-    int fd = fileno(stream);
-    int flags = fcntl(fd, F_GETFL);
-    if (flags < 0) return 0;
-    off_t start;
-    if (flags & O_APPEND) {
-        struct stat st;
-        if (fstat(fd, &st)) return 0;
-        start = st.st_size;
-    } else {
-        start = lseek(fd, 0, SEEK_CUR);
-    }
-    if (start < 0) return 0;
-    *budget = (uintmax_t)start >= limit.rlim_cur ? 0 : limit.rlim_cur - (uintmax_t)start;
-#endif
-    return 1;
-}
-
 // Use the same renderer for the optional size check and the actual write.
 // Subtracting each chunk avoids both overflow and a second copy of the listing.
 static int listing_bytes(uintmax_t *remaining, const char *data, size_t len) {
@@ -321,7 +275,7 @@ static int render_listing(const Program *program, uintmax_t *remaining) {
 static _Noreturn void protected_source_error(Diagnostic d, const SourceFile *input,
                                               const SourceFile *rejected_output, SourceChar *const *args) {
     SourceFile dest = {0};
-    if (!inspect_file(stderr, &dest) || !prepare_source_output(stderr)) exit(EXIT_FAILURE);
+    if (!inspect_file(stderr, &dest)) exit(EXIT_FAILURE);
     if (dest.regular) {
         if (args) {
             if (!separate_from_candidates(&dest, args)) exit(EXIT_FAILURE);
@@ -330,16 +284,10 @@ static _Noreturn void protected_source_error(Diagnostic d, const SourceFile *inp
         }
         // Never retry a rejected output destination via stderr, even if a
         // competing writer has released its lock in the meantime.
-        if ((rejected_output && same_file(rejected_output, &dest)) ||
-            !source_output_lock(stderr, 1)) exit(EXIT_FAILURE);
-        uintmax_t budget;
-        if (!output_budget(stderr, &budget)) exit(EXIT_FAILURE);
-        if (budget != UINTMAX_MAX) {
-            int length = snprintf(NULL, 0, CHARLESS_DIAGNOSTIC_FORMAT, d.code, d.opcode, d.position);
-            if (length < 0 || (uintmax_t)length > budget) exit(EXIT_FAILURE);
-        }
+        if (rejected_output && same_file(rejected_output, &dest)) exit(EXIT_FAILURE);
     }
-    fail_at(d.code, d.opcode, d.position);
+    if (!prepare_diagnostic_stream(d.code, d.opcode, d.position)) exit(EXIT_FAILURE);
+    exit_with_diagnostic(d.code, d.opcode, d.position);
 }
 
 _Noreturn void source_command_error(SourceChar *const *source_args, int code) {
@@ -448,18 +396,52 @@ AssemblyArguments assembly_arguments(SourceChar *const *args) {
     return result;
 }
 
-void guard_assembly_streams(SourceChar *const *paths) {
+// The default native executable is also a candidate on malformed compile
+// arguments, before the frontend knows whether an explicit -o is usable.
+_Noreturn void compile_command_error(SourceChar *const *args, int code) {
+#ifdef _WIN32
+    SourceChar *paths[] = {L"63.out.exe", NULL};
+#else
+    SourceChar *paths[] = {"63.out", NULL};
+#endif
     SourceFile dest = {0};
-    // No diagnostic can safely be written if stderr aliases either path.
-    if (inspect_file(stderr, &dest) && dest.regular) {
-        if (!separate_from_candidates(&dest, paths)) exit(EXIT_FAILURE);
-    }
+    if (inspect_file(stderr, &dest) && dest.regular &&
+        !separate_from_candidates(&dest, paths)) exit(EXIT_FAILURE);
+    source_command_error(args, code);
+}
+
+static int diagnostic_paths_safe(SourceChar *const *paths) {
+    SourceFile dest = {0};
+    return !inspect_file(stderr, &dest) || !dest.regular ||
+           separate_from_candidates(&dest, paths);
+}
+
+void guard_diagnostic_paths(SourceChar *const *paths) {
+    // A command that would otherwise succeed need not emit a diagnostic.
+    // Remember unsafe aliases for any later fail()/fail_at() call.
+    if (!diagnostic_paths_safe(paths)) suppress_diagnostic_output();
+}
+
+void guard_input_streams(FILE *file, int status) {
+    SourceFile input = {0}, dest = {0};
+    int input_ok = inspect_file(file, &input);
+    if (inspect_file(stderr, &dest) && dest.regular &&
+        (!input_ok || same_file(&input, &dest))) suppress_diagnostic_output();
+    if (status && inspect_file(stdout, &dest) && dest.regular &&
+        (!input_ok || same_file(&input, &dest))) fail(ERR_SAME_FILE);
+}
+
+void guard_status_stream(SourceChar *const *paths) {
+    SourceFile dest = {0};
     if (inspect_file(stdout, &dest) && dest.regular &&
         !separate_from_candidates(&dest, paths))
         source_command_error(paths, ERR_SAME_FILE);
-    // A staged write that hits RLIMIT_FSIZE must fail with a numeric
-    // diagnostic and run the exit cleanup, not die from SIGXFSZ.
-    if (!prepare_source_output(stderr)) source_command_error(paths, ERR_WRITE);
+}
+
+void guard_assembly_streams(SourceChar *const *paths) {
+    // Assembly emission has always rejected inherited aliases of either path.
+    if (!diagnostic_paths_safe(paths)) exit(EXIT_FAILURE);
+    guard_status_stream(paths);
 }
 
 // Capture the source identity before parsing consumes/closes its FILE. Only
@@ -631,14 +613,23 @@ static int runtime_stdio_mode(FILE *stream, DWORD standard, int input) {
     return (input && GetConsoleMode(handle, &mode)) || _setmode(fd, _O_BINARY) != -1;
 }
 
-static int read_runtime_char(void) {
-    return runtime_input_ready ? getchar() : EOF;
-}
-
 static int write_runtime_char(int c) {
     return runtime_output_ready ? putchar(c) : EOF;
 }
 #endif
+
+static int read_runtime_char(void) {
+#ifdef __linux__
+    static LinuxInput input;
+    return read_linux_input(&input, read, tcgetattr);
+#else
+#ifdef _WIN32
+    if (!runtime_input_ready) return VM_READ_ERROR;
+#endif
+    int c = getchar();
+    return c == EOF && ferror(stdin) ? VM_READ_ERROR : c;
+#endif
+}
 
 static int flush_runtime_output(void *unused) {
     (void)unused;
@@ -673,14 +664,26 @@ int trace_source(FILE *file) {
 }
 
 int run_source(FILE *file) {
-    Program program = load_program(file);
+    // The parser consumes the stream. Capture its identity before parsing so
+    // both syntax and runtime errors are safe, even with inherited aliases.
+    SourceFile input = {0}, output = {0};
+    int input_ok = capture_input(file, &input);
+    int output_ok = capture_output(file, &output);
+    guard_input_streams(file, 0);
+    Program program;
+    Diagnostic parsed = parse_source(file, &program);
+    if (parsed.code) fail_at(parsed.code, parsed.opcode, parsed.position);
+    if (!input_ok || (output_ok && same_file(&input, &output))) {
+        free_program(&program);
+        fail(input_ok ? ERR_SAME_FILE : ERR_READ);
+    }
 #ifdef _WIN32
     runtime_input_ready = runtime_stdio_mode(stdin, STD_INPUT_HANDLE, 1);
     runtime_output_ready = runtime_stdio_mode(stdout, STD_OUTPUT_HANDLE, 0);
     VM *vm = vm_create(&program, read_runtime_char, write_runtime_char);
 #else
     if (!prepare_source_output(stdout)) fail(ERR_WRITE);
-    VM *vm = vm_create(&program, getchar, putchar);
+    VM *vm = vm_create(&program, read_runtime_char, putchar);
 #endif
     if (!vm) {
         free_program(&program);
@@ -771,18 +774,23 @@ int source_command(int argc, char **argv) {
     int check = !strcmp(argv[1], CHARLESS_CHECK_COMMAND);
     int disassemble = !strcmp(argv[1], CHARLESS_DISASSEMBLE_COMMAND);
     int format = !strcmp(argv[1], CHARLESS_FORMAT_COMMAND);
-    if (!trace && !check && !disassemble && !format && strcmp(argv[1], CHARLESS_RUN_COMMAND))
-        fail(ERR_RUN_MODE);
+    if (!trace && !check && !disassemble && !format && strcmp(argv[1], CHARLESS_RUN_COMMAND)) {
+        if (legacy_assembly_requested(argv + 1)) assembly_command_error(argv + 1, ERR_RUN_MODE);
+        compile_command_error(argv + 1, ERR_RUN_MODE);
+    }
     int write = format && argc > 2 && !strcmp(argv[2], CHARLESS_WRITE_OPTION);
     int first = 2 + write;
-    char **source_args = (trace || check || disassemble || (format && !write)) ? argv + first : NULL;
+    char **source_args = argv + first;
     if (argc <= first) source_command_error(source_args, ERR_NO_INPUT);
     for (int i = first; i < argc; ++i)
         if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "-o") || ends_with(argv[i], ".s"))
             source_command_error(source_args, ERR_RUN_MODE);
     if (argc > first + 1) source_command_error(source_args, ERR_MULTIPLE_INPUTS);
     if (!ends_with(argv[first], ".63")) source_command_error(source_args, ERR_EXTENSION);
-    if (write) return format_in_place(argv[first]);
+    if (write) {
+        guard_diagnostic_paths(source_args);
+        return format_in_place(argv[first]);
+    }
     FILE *input = open_regular_input(argv[first], source_args);
     if (trace) return trace_source(input);
     if (check) return check_source(input);
@@ -793,6 +801,7 @@ int source_command(int argc, char **argv) {
 
 #ifdef CHARLESS_VM_ONLY
 int main(int argc, char **argv) {
+    if (!prepare_source_output(stderr)) fail(ERR_WRITE);
     return source_command(argc, argv);
 }
 #endif

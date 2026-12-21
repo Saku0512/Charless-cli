@@ -36,7 +36,7 @@
   import { type Instruction, createEditor, instructionAt, sourceInstructions } from '../lib/editor';
   import { diagnostic } from '../lib/diagnostic';
   import { samples } from '../lib/samples';
-  import { openSource, saveSource } from '../lib/files';
+  import { openSource, saveSource, supportsSavePicker } from '../lib/files';
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import MemoryInspector from '../lib/MemoryInspector.svelte';
   import wasmUrl from '../lib/charless.wasm?url';
@@ -54,6 +54,8 @@
 
   let desktop = false,
     busy = false,
+    webSaving = false,
+    savePicker = false,
     initialRun = true;
   $: if (desktop) invoke('dirty', { value: modified });
 
@@ -115,6 +117,7 @@
   let timer: ReturnType<typeof setTimeout>;
   let saved = source;
   let openGeneration = 0;
+  let documentGeneration = 0;
   $: modified = source !== saved;
   $: executing = ['starting', 'running', 'waiting'].includes(status);
   $: paused = status === 'paused' || status === 'breakpoint';
@@ -198,6 +201,7 @@
   }
 
   function loadFile(next: SourceFile) {
+    documentGeneration++;
     chooser.open = false;
     reset();
     breakpoints = new Set();
@@ -265,7 +269,7 @@
   }
 
   async function save(saveAs = false) {
-    if (busy) return;
+    if (busy || webSaving) return;
     if (desktop) {
       busy = true;
       try {
@@ -289,12 +293,27 @@
       return;
     }
     invalidateOpen();
+    const generation = documentGeneration;
+    const snapshot = source;
+    webSaving = true;
     try {
-      saveSource(file.name, source);
-      saved = source;
-      notify(file.name + ' をダウンロードしました');
+      const result = await saveSource(file.name, snapshot);
+      // The editor stays usable while a Web write is pending. Only the same
+      // document can adopt this snapshot, and subsequent edits remain dirty.
+      if (generation !== documentGeneration) return;
+      if (result.kind === 'saved') {
+        if (file.name !== result.name) file = { name: result.name };
+        saved = snapshot;
+        notify(result.name + ' を保存しました');
+      } else if (result.kind === 'download-requested') {
+        notify('ダウンロードを要求しました。保存の完了は確認できません。');
+      } else {
+        notify('保存をキャンセルしました');
+      }
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err));
+      if (generation === documentGeneration) notify(err instanceof Error ? err.message : String(err));
+    } finally {
+      webSaving = false;
     }
   }
 
@@ -475,6 +494,7 @@
 
   onMount(() => {
     desktop = isTauri();
+    savePicker = !desktop && supportsSavePicker();
     apple = /Mac|iPhone|iPad/.test(navigator.platform);
     try {
       dark = localStorage.getItem('charless-theme') === 'dark';
@@ -485,6 +505,7 @@
     run();
     return () => {
       invalidateOpen();
+      documentGeneration++;
       stop();
       editor.destroy();
       clearTimeout(timer);
@@ -514,7 +535,7 @@
     if (e.target instanceof Node && !chooser.contains(e.target)) chooser.open = false;
   }}
   on:beforeunload={(event) => {
-    if (modified && !desktop) {
+    if (source !== saved && !desktop) {
       event.preventDefault();
       event.returnValue = true;
     }
@@ -578,8 +599,8 @@
         <button title="開く" disabled={busy} on:click={chooseFile}>
           <FolderOpen size={18} /><span>開く</span>
         </button>
-        <button title="保存" disabled={busy} on:click={() => save()}>
-          {#if desktop}<Save size={17} />{:else}<Download size={17} />{/if}<span>保存</span>
+        <button title="保存" disabled={busy || webSaving} on:click={() => save()}>
+          {#if desktop || savePicker}<Save size={17} />{:else}<Download size={17} />{/if}<span>保存</span>
         </button>
         {#if desktop}
           <button class="save-as" title="名前を付けて保存" disabled={busy} on:click={() => save(true)}>

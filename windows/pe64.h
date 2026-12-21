@@ -2,6 +2,7 @@
 #define CHARLESS_PE64_H
 
 #include <stdio.h>
+#include "../src/input.h"
 
 // Self-contained FASM source. Only the system CRT is needed at run time.
 static void pe_header(FILE *out) {
@@ -23,6 +24,8 @@ static void pe_header(FILE *out) {
           "crt_getchar dq rva n_getchar\n"
           "crt_putchar dq rva n_putchar\n"
           "crt_fflush dq rva n_fflush\n"
+          "crt_iob dq rva n_iob\n"
+          "crt_ferror dq rva n_ferror\n"
           "dq 0\n"
           "kernel_imports:\n"
           "get_std_handle dq rva n_get_std_handle\n"
@@ -50,10 +53,13 @@ static void pe_header(FILE *out) {
           "align 2\nn_getchar dw 0\n db 'getchar',0\n"
           "align 2\nn_putchar dw 0\n db 'putchar',0\n"
           "align 2\nn_fflush dw 0\n db 'fflush',0\n"
+          "align 2\nn_iob dw 0\n db '__iob_func',0\n"
+          "align 2\nn_ferror dw 0\n db 'ferror',0\n"
           "section '.data' data readable writeable\n", out);
     fprintf(out, "memory rb %d\n", MEMORY_SIZE * 8);
     fputs("operand_state rb 24\n"
           "heap_state rb 1040\n"
+          "real_getchar rq 1\n"
           "error_buffer rb 64\n"
           "error_format_ptr dq error_format\n"
           "error_format db '%04d%03d%I64u',10,0\n"
@@ -65,7 +71,7 @@ static void pe_header(FILE *out) {
           "    sub rsp, 48\n"
           // Validate Win32 handles before touching the CRT descriptors. If a
           // stream is missing (or setmode fails), the runtime callback returns
-          // EOF. Input/output-free programs must still run successfully.
+          // a read error or EOF (for output). Unused streams are harmless.
           "    mov ecx, -11\n" // STD_OUTPUT_HANDLE
           "    call [get_std_handle]\n"
           "    mov rcx, rax\n"
@@ -81,6 +87,10 @@ static void pe_header(FILE *out) {
           "    lea rax, [.Lio_unavailable]\n"
           "    mov [crt_putchar], rax\n"
           ".Linput_mode:\n"
+          "    mov rax, [crt_getchar]\n"
+          "    mov [real_getchar], rax\n"
+          "    lea rax, [.Lchecked_getchar]\n"
+          "    mov [crt_getchar], rax\n"
           "    mov ecx, -10\n" // STD_INPUT_HANDLE
           "    call [get_std_handle]\n"
           "    mov [rsp+40], rax\n"
@@ -99,14 +109,34 @@ static void pe_header(FILE *out) {
           "    cmp eax, -1\n"
           "    jne .Lmode_done\n"
           ".Lbad_input:\n"
-          "    lea rax, [.Lio_unavailable]\n"
+          "    lea rax, [.Linput_unavailable]\n"
           "    mov [crt_getchar], rax\n"
           ".Lmode_done:\n"
           "    mov rsp, rbp\n"
           "    jmp .Lstart\n"
           ".Lio_unavailable:\n"
           "    mov eax, -1\n" // EOF
+          "    ret\n"
+          // MSVCRT's getchar returns EOF for both an error and end of input.
+          // __iob_func returns the CRT's standard FILE array (stdin first).
+          ".Lchecked_getchar:\n"
+          "    sub rsp, 40\n"
+          "    call [real_getchar]\n"
+          "    cmp eax, -1\n"
+          "    jne .Linput_done\n"
+          "    call [crt_iob]\n"
+          "    mov rcx, rax\n"
+          "    call [crt_ferror]\n"
+          "    test eax, eax\n"
+          "    mov eax, -1\n"
+          "    jz .Linput_done\n"
+          "    call .Linput_unavailable\n"
+          ".Linput_done:\n"
+          "    add rsp, 40\n"
           "    ret\n", out);
+    fprintf(out, ".Linput_unavailable:\n"
+                 "    mov eax, %d\n"
+                 "    ret\n", VM_READ_ERROR);
 }
 
 // The format pointer gives FASM an absolute address to relocate. An empty

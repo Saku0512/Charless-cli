@@ -38,10 +38,18 @@ int legacy_assembly_requested(SourceChar *const *args);
 SourceChar *assembly_default_output(const SourceChar *input);
 // Also protects every potential implicit basename output on argument errors.
 _Noreturn void assembly_command_error(SourceChar *const *args, int code);
+// Protect explicit and default executable paths on malformed compile arguments.
+_Noreturn void compile_command_error(SourceChar *const *args, int code);
+// Suppress diagnostics if stderr aliases any protected path, and reject a
+// stdout status stream if it aliases one of those paths.
+void guard_diagnostic_paths(SourceChar *const *paths);
+void guard_status_stream(SourceChar *const *paths);
+// Recheck the identity of the opened input, including a changed path.
+void guard_input_streams(FILE *file, int status);
 // Protect input and output paths from inherited diagnostic/status streams.
 // Call before opening or creating files; legacy -s uses the same protection.
 void guard_assembly_streams(SourceChar *const *paths);
-// Pass all read-only command arguments (null terminated), or NULL otherwise.
+// Pass all possible input and output arguments (null terminated).
 _Noreturn void source_command_error(SourceChar *const *source_args, int code);
 // Open only regular files. Nonregular inputs are rejected without waiting for a writer.
 FILE *open_regular_input(const SourceChar *path, SourceChar *const *source_args);

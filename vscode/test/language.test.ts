@@ -1036,3 +1036,54 @@ test('固定seedの数値区切り欠落と後続命令をネイティブCLIで�
   assert(checked > 5000, 'Insufficient malformed numeric coverage');
   assert.equal(await checkSource(cli, results.join('\n'), new AbortController().signal), undefined);
 });
+
+test('範囲外文字コードを含む代替命令列で確定済みの引数境界を狭めない', async () => {
+  const partial = '0120060102003999200020200';
+  const restored = completedSource(partial, 1, '010');
+  assert.equal(restored, '01020060102003999200020200');
+  assert.equal((await checkSource(cli, restored, new AbortController().signal))?.code, '3064');
+  const converted = completedSource(partial, 1, '020');
+  assert.equal(converted, '020200020200');
+  assert.equal(await checkSource(cli, converted, new AbortController().signal), undefined);
+});
+
+test('裸のHALTの直後で区切りと重なる命令の接頭辞を補完する', async () => {
+  const completed = completedSource('0002000000', 4, '210');
+  assert.equal(completed, '000210200000000');
+  assert.equal(await checkSource(cli, completed, new AbortController().signal), undefined);
+  assert.equal(completionRange(scan('000200000'), 4), undefined, 'A valid HALT separator is not a prefix');
+});
+
+test('範囲外の文字列候補が独立した命令とコメントの境界を横切る場合は後続入力を保持する', async () => {
+  const suffix = '804200901200 900200 x 000901200';
+  for (const [prefix, opcode, expected] of [
+    ['0', '020', '020200' + suffix],
+    ['0', '010', '010200297298200' + suffix],
+    ['01', '010', '010200297298200' + suffix],
+  ] as const) {
+    const source = prefix + suffix;
+    assert.equal(completedSource(source, prefix.length, opcode), expected);
+    assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined);
+  }
+});
+
+test('区切り欠落の空文字列はテンプレートとは別の補完として復元できる', async () => {
+  for (const prefix of ['0', '01']) {
+    for (const suffix of ['', '020200', '900200 コメント\n020200', '804200901200 900200 x 000901200']) {
+      const source = prefix + '200' + suffix;
+      const expected = '010200200' + suffix;
+      const edits = completionEdits(scan(source), prefix.length);
+      assert(edits.some((edit) => edit.instruction[0] === '010' && edit.alternative && !edit.snippet &&
+        source.slice(0, edit.start) + edit.text + source.slice(edit.end) === expected), source);
+      assert.equal(await checkSource(cli, expected, new AbortController().signal), undefined);
+    }
+  }
+});
+
+test('区切りのある部分文字列でも無効な推定引数は後続命令とコメントを隠さない', async () => {
+  const suffix = '804200901200 900200 x 000901200';
+  const source = '0200' + suffix;
+  const converted = completedSource(source, 1, '020');
+  assert.equal(converted, '020200' + suffix);
+  assert.equal(await checkSource(cli, converted, new AbortController().signal), undefined);
+});

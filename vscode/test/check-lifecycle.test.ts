@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -125,3 +126,58 @@ test('SIGTERM を無視する CLI もタイムアウトとキャンセルで終�
       }
     }
   });
+
+for (const earlyExit of [false, true]) for (const cancel of [true, false]) {
+  test(`ラッパーが${earlyExit ? '先に終了し' : '待機し'}ても子プロセスを${cancel ? 'キャンセル' : 'タイムアウト'}で終了させる`,
+    { skip: process.platform === 'win32', timeout: 14000 }, async (t) => {
+      const { cli } = await fixture(t, [
+        'sleep 60 &',
+        'printf "%s" "$!" > "$fixture_dir/child-pid"',
+        earlyExit ? 'exit 0' : 'wait',
+      ]);
+      const unrelated = spawn('sleep', ['60'], { stdio: 'ignore' });
+      t.after(() => unrelated.kill('SIGKILL'));
+      const controller = new AbortController();
+      const rejection = assert.rejects(checkSource(cli, '020200', controller.signal),
+        cancel ? { name: 'AbortError' } : /時間内に終了しませんでした/);
+      void rejection.catch(() => {});
+      let pid: number | undefined;
+      try {
+        const deadline = Date.now() + 4000;
+        while (!pid && Date.now() < deadline) {
+          try { pid = Number(await fs.readFile(join(cli, '..', 'child-pid'), 'utf8')); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            await delay(20);
+          }
+        }
+        assert(pid && Number.isSafeInteger(pid), 'The wrapper did not launch its child');
+        assert.equal(unrelated.exitCode, null);
+        if (cancel) controller.abort();
+        await rejection;
+        const stoppedBy = Date.now() + 1000;
+        // A killed orphan may remain a zombie until its new parent reaps
+        // it. It is no longer executing if ps shows Z or no such process.
+        for (;;) {
+          let running: boolean;
+          try {
+            running = !execFileSync('ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8' }).trim().startsWith('Z');
+          } catch (error) {
+            if ((error as { status?: number }).status !== 1) throw error;
+            running = false;
+          }
+          if (!running) { pid = undefined; break; }
+          assert(Date.now() < stoppedBy, 'The wrapper child is still executing');
+          await delay(20);
+        }
+        assert(unrelated.pid);
+        process.kill(unrelated.pid, 0);
+      } finally {
+        controller.abort();
+        if (pid) {
+          try { process.kill(pid, 'SIGKILL'); } catch { /* already exited */ }
+        }
+        await rejection.catch(() => {});
+      }
+    });
+}
